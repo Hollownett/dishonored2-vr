@@ -32,6 +32,15 @@ int main() {
         float x=0,y=1;PossessionMove::orient(x,y,rad(170),rad(-170));
         EXPECT(std::abs(x-std::sin(rad(20)))<1e-5 && std::abs(y-std::cos(rad(20)))<1e-5);   // -20 deg = 20 right
     }
+    {   // rendered_rotation: the stick basis is the drawn view against the host's live yaw (2026-11-27 fix)
+        EXPECT(std::abs(PossessionMove::rendered_rotation(rad(40),0,rad(10),rad(10))-rad(40))<1e-9);          // view follows host: gaze only
+        EXPECT(std::abs(PossessionMove::rendered_rotation(rad(40),rad(40),rad(90),rad(90)))<1e-9);              // entry recenter took the gaze: straight
+        EXPECT(std::abs(PossessionMove::rendered_rotation(rad(0),0,rad(100),rad(80))-rad(20))<1e-9);           // held heading 20 left of the live host
+        EXPECT(std::abs(PossessionMove::rendered_rotation(rad(170),rad(-20),rad(0),0)-rad(-170))<1e-9);        // wraps: 190 -> -170
+        EXPECT(std::isnan(PossessionMove::rendered_rotation(NAN,0,0,0)));
+        // the old basis ignored the held heading: 120 deg of head-follow turn before possessing must not enter the rotation
+        EXPECT(std::abs(PossessionMove::rendered_rotation(rad(120),0,rad(5),rad(5))-rad(120))<1e-9);
+    }
     {   // gate_exit_hold: on at once, off only after 300 ms without the bit; a 100 ms dropout does not exit
         PossessionGate g;
         EXPECT(!g.update(false,1000) && g.entries()==0);

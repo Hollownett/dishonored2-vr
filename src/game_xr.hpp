@@ -7,6 +7,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <functional>
+#include "holster_hint.hpp"
 #include "alternate_eye.hpp"
 #include "frame_pacer.hpp"
 #include "spacewarp_safe_mid.hpp"
@@ -136,6 +137,8 @@ public:
     bool wheel_native_pointer=true; // build/wheel-no-pointer: the wheel selects by stick only (pointer events switch it to keyboard glyphs)
 private:
     XrSwapchain pointer_chain_{};
+    std::array<XrSwapchain,2> holster_chain_{};std::array<std::vector<XrSwapchainImageD3D11KHR>,2> holster_images_;   // 2026-11-27 holster / pouch hint per hand
+    std::array<std::optional<HolsterHint>,2> holster_hint_{};UINT64 holster_hint_tick_{};
     std::vector<XrSwapchainImageD3D11KHR> pointer_images_;
     XrSwapchain hint_chain_{};
     XrSwapchain dot_chain_{};std::vector<XrSwapchainImageD3D11KHR> dot_images_;std::vector<bool> dot_filled_;
@@ -1167,6 +1170,15 @@ private:
         const float width=world_ui_width();
         return {width,width*rows/desc.Width,y,rows,static_cast<double>(y)/desc.Height,static_cast<double>(rows)/desc.Height};
     }
+    // The holster / pouch hint of one hand: a 5.5 cm pouch glyph at the place's centre, facing the head (holster_hint.hpp). Stale after 150 ms.
+    std::optional<XrCompositionLayerQuad> holster_layer(unsigned h) {
+        const auto& hint=holster_hint_[h&1u];
+        if(!hint || !views_valid_ || !holster_chain_[h&1u] || GetTickCount64()-holster_hint_tick_>150 || !finite(hint->centre)) return {};
+        const auto& o=views_[0].pose.orientation;
+        const TrackedPose p{hint->centre,{o.x,o.y,o.z,o.w}};
+        ++holster_hint_layers;
+        return small_quad(holster_chain_[h&1u],holster_images_[h&1u],holster_hint::image(hint->strength,hint->inside),p,hint->inside?.06f:.05f);
+    }
     XrCompositionLayerQuad pointer_layer() {
         const auto view=displayed_menu_view();
         const auto p=menu_pointer_pose(world_ui_kind_?world_ui_pose():native_menu_pose(),{native_menu_input.u,std::clamp((native_menu_input.v-view.v0)/view.vspan,0.,1.)},view.width,view.height);
@@ -1508,7 +1520,7 @@ private:
     // fixed-size panels once, size-dependent panels (world UI, HUD window, wrist) when their size changed or a retirement fence passed.
     void prepare_overlays() {
         if(frame_open_) return;
-        ensure_small_chain(pointer_chain_,pointer_images_);ensure_settings_chain();ensure_hint_chain();ensure_dot_chain();ensure_vignette_chain();
+        ensure_small_chain(pointer_chain_,pointer_images_);for(unsigned h=0;h<2;++h) ensure_small_chain(holster_chain_[h],holster_images_[h]);ensure_settings_chain();ensure_hint_chain();ensure_dot_chain();ensure_vignette_chain();
         ensure_world_ui_chain();ensure_hud_window_chain();ensure_menu_band_chain();ensure_blank_chain();
         for(unsigned side=0;side<2;++side) prepare_wrist(side);
     }
@@ -2696,6 +2708,9 @@ public:
     std::array<XrSpaceLocation,2> grip_locations{},aim_locations{};
     // Wheel pointer dot (local space point, or none): drawn for the next submitted frame only; re-set each frame.
     void wheel_cursor(std::optional<Vec3> point) {wheel_cursor_=point;}
+    // Render thread, each gameplay frame: the hint of each hand in XR local space (holster_hint::pick), or none.
+    void holster_hints(const std::array<std::optional<HolsterHint>,2>& hints) {holster_hint_=hints;holster_hint_tick_=GetTickCount64();}
+    UINT64 holster_hint_layers{};
     bool test_unlock_requested=false; // VR settings "Test: unlock all"; dxgi applies and clears it
     bool cylinder_layers() const noexcept {return cylinder_supported_;} // curved HUD screen in use
     int menu_pointer_hand=1; // native Iggy pointer hand: right, or the wheel cursor hand while the wheel is open
@@ -3758,6 +3773,7 @@ public:
         menu_band_chain_=XR_NULL_HANDLE;menu_band_images_.clear();menu_band_width_=menu_band_height_=0;chain_sizes_.clear();
         pointer_images_.clear();
         if(pointer_chain_ && xrDestroySwapchain) {xrDestroySwapchain(pointer_chain_);pointer_chain_=XR_NULL_HANDLE;}
+        for(unsigned h=0;h<2;++h) {holster_images_[h].clear();holster_hint_[h].reset();if(holster_chain_[h] && xrDestroySwapchain) {xrDestroySwapchain(holster_chain_[h]);holster_chain_[h]=XR_NULL_HANDLE;}}
         hint_images_.clear();hint_revisions_.clear();
         for(unsigned side=0;side<2;++side) {
             wrist_targets_[side].clear();
@@ -4158,8 +4174,8 @@ public:
         // v776: the hand wheel at its hand goes into each eye (no quad layer); wheel_ring is its pose, none = the quad layer as before
         const auto wheel_ring=wheel_eye_ready() && world_scene && !authored_camera && tracked_pair_()?wheel_hand_pose():std::optional<TrackedPose>{};
         std::optional<XrCompositionLayerQuad> hint_panel,dot_panel,vignette_panel;
-        std::array<std::optional<XrCompositionLayerQuad>,2> wrist_panels;
-        std::array<const XrCompositionLayerBaseHeader*,12> menu_layers_with_pointer{};
+        std::array<std::optional<XrCompositionLayerQuad>,2> wrist_panels,holster_panels;
+        std::array<const XrCompositionLayerBaseHeader*,16> menu_layers_with_pointer{};   // 16 = the OpenXR minimum maxLayerCount
         projection.space=local_;projection.viewCount=2;
         std::array<XrCompositionLayerProjectionView,2> layers{};projection.views=layers.data();
         XrFrameEndInfo end{};end.type=XR_TYPE_FRAME_END_INFO;end.displayTime=frame_.predictedDisplayTime;
@@ -4666,6 +4682,8 @@ public:
                 }
                 if((gameplay || world_ui_kind_==1) && wheel_cursor_ && (dot_panel=dot_layer())) // last: drawn over the wheel (open wheel is not gameplay)
                     menu_layers_with_pointer[end.layerCount++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&*dot_panel);
+                if(gameplay) for(unsigned h=0;h<2;++h) if(end.layerCount+2<menu_layers_with_pointer.size() && (holster_panels[h]=holster_layer(h)))
+                    menu_layers_with_pointer[end.layerCount++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&*holster_panels[h]);
                 if(gameplay && (vignette_panel=vignette_layer())) { // submitted last: the ring sits over the HUD panels too
                     menu_layers_with_pointer[end.layerCount++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&*vignette_panel);++vignette_layers;
                     sw_anchor_layer_(menu_layers_with_pointer[end.layerCount-1],1);  // v1432: head-locked

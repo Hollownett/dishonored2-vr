@@ -55,6 +55,7 @@ class NativeTurning {
     PossessionGate possession_gate_;                       // control thread only
     std::atomic<UINT64> possession_frames_{0},possession_paused_{0},possession_entries_{0};
     std::atomic<double> possession_rot_deg_{0};
+    std::atomic<double> possession_view_{0};std::atomic<UINT64> possession_view_tick_{0},possession_rendered_frames_{0}; // render thread: the drawn view vs the host
     std::atomic<UINT> depth_{0};
     std::atomic<UINT64> calls_{0},applied_{0},verified_{0},cancelled_{0},ready_tick_{0},epoch_{0};
     std::mutex log_mutex_;
@@ -173,14 +174,24 @@ public:
         if(!gameplay || !input.active || native_directional_stick(input)) return;
         std::lock_guard<std::mutex> lock(feedback_mutex_);
         if(possessing_.load(std::memory_order_acquire)) {
-            // The host camera's base yaw is the host's heading, so the view's offset from it is the head yaw relative to the anchor.
-            const auto view=head_follow_.view_yaw(now);
+            // The stick turns by the drawn view's yaw against the host camera's live yaw (publish_possession_view, render thread). The old
+            // basis (head yaw minus head-follow compensation) ignored the held heading and the entry recenter: off by every turn made before.
+            const auto tick=possession_view_tick_.load(std::memory_order_acquire);
+            const bool rendered=tick && now>=tick && now-tick<=250;
+            const auto view=rendered?possession_view_.load(std::memory_order_relaxed):head_follow_.view_yaw(now);
+            if(rendered) ++possession_rendered_frames_;
             const auto rot=PossessionMove::rotation(view,0);
             PossessionMove::orient(input.move_x,input.move_y,view,0);
             possession_rot_deg_.store(rot*180./3.14159265358979323846,std::memory_order_relaxed);++possession_frames_;
             return;
         }
         head_directed_stick(input.move_x,input.move_y,head_follow_.relative_yaw(now));
+    }
+    bool possessing() const {return possessing_.load(std::memory_order_acquire);}
+    // Render thread, each possession frame: PossessionMove::rendered_rotation of the view just drawn (NaN = unusable, falls back).
+    void publish_possession_view(double rotation,UINT64 now) {
+        if(!std::isfinite(rotation)) return;
+        possession_view_.store(rotation,std::memory_order_relaxed);possession_view_tick_.store(now,std::memory_order_release);
     }
     // The player camera this hook last verified (guarded reads, any thread): its mode / target mode and Shadow Walk flag.
     std::optional<NativePlayerCamera> camera_snapshot() const {
@@ -197,7 +208,7 @@ public:
     std::string possession_json() const {
         std::ostringstream o;
         o<<"{\"active\":"<<(possessing_.load()?"true":"false")<<",\"entries\":"<<possession_entries_.load()<<",\"stick_rot_deg\":"<<possession_rot_deg_.load()
-         <<",\"frames\":"<<possession_frames_.load()<<",\"head_follow_paused\":"<<possession_paused_.load()<<"}";
+         <<",\"frames\":"<<possession_frames_.load()<<",\"rendered_basis_frames\":"<<possession_rendered_frames_.load()<<",\"head_follow_paused\":"<<possession_paused_.load()<<"}";
         return o.str();
     }
     UINT64 head_applied() const {return head_applied_.load();}

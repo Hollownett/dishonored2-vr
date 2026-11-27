@@ -1,0 +1,47 @@
+// Host check of src/holster_hint.hpp (2026-11-27: a pouch glyph at the body place a hand can use).
+// cl /nologo /std:c++17 /EHsc /W4 /WX /I. tests\holster_hint_check.cpp && holster_hint_check.exe
+#include "src/holster_hint.hpp"
+#include <cstdio>
+
+using namespace d2vr;
+static int failures=0;
+#define EXPECT(c) do{if(!(c)){std::printf("FAIL %s:%d %s\n",__FILE__,__LINE__,#c);++failures;}}while(0)
+
+int main() {
+    BodyFrames f{};f.pelvis={0,0,1};f.pelvis_forward={1,0,0};f.pelvis_left={0,1,0};f.pelvis_valid=true;
+    f.chest={0,0,1.4};f.chest_forward={1,0,0};f.chest_left={0,1,0};f.chest_valid=true;
+    HolsterRig rig;const HolsterConfig cfg;
+    const auto centre=[&](HolsterPlace p){return rig.centre(p,f);};
+    const auto radius=[&](HolsterPlace p){return cfg.places[static_cast<std::size_t>(p)].radius;};
+    const auto for_kind=[&](HeldKind k,bool pouch_item=true){return [=](HolsterPlace p){return holster_hint::usable(k,p,true,true,true,pouch_item);};};
+    const Vec3 hip_l=*centre(HolsterPlace::hip_left),pouch_l=*centre(HolsterPlace::pouch_left);
+    {   // gun: only the left hip; inside = full strength, approach = faint, far = nothing
+        const auto in=holster_hint::pick(hip_l+Vec3{0,0,.05},centre,radius,for_kind(HeldKind::gun));
+        EXPECT(in && in->place==HolsterPlace::hip_left && in->inside && in->strength==1.f);
+        const auto near=holster_hint::pick(hip_l+Vec3{.25,0,0},centre,radius,for_kind(HeldKind::gun));   // .25 m: between .17 and .374
+        EXPECT(near && !near->inside && near->strength>.35f && near->strength<.7f);
+        EXPECT(!holster_hint::pick(hip_l+Vec3{.5,0,0},centre,radius,for_kind(HeldKind::gun)));
+        EXPECT(!holster_hint::pick(*centre(HolsterPlace::hip_right),centre,radius,for_kind(HeldKind::gun)));
+    }
+    {   // a mine in the hand at the pouch: the pouch (nearest), not the hip
+        const auto h=holster_hint::pick(pouch_l,centre,radius,for_kind(HeldKind::gadget));
+        EXPECT(h && h->place==HolsterPlace::pouch_left && h->inside);
+        EXPECT(!holster_hint::pick(pouch_l,centre,radius,[](HolsterPlace p){return holster_hint::usable(HeldKind::gadget,p,false,true,true,true);}));   // stow off
+    }
+    {   // empty hand: a pouch only when it has something to give; swords never get a hint
+        EXPECT(holster_hint::pick(pouch_l,centre,radius,for_kind(HeldKind::empty,true)));
+        EXPECT(!holster_hint::pick(pouch_l,centre,radius,for_kind(HeldKind::empty,false)));
+        EXPECT(!holster_hint::pick(*centre(HolsterPlace::shoulder_left),centre,radius,for_kind(HeldKind::sword)));
+        EXPECT(!holster_hint::pick(Vec3{NAN,0,0},centre,radius,for_kind(HeldKind::gun)));
+    }
+    {   // the glyph: transparent corners, drawn outline, alpha scales with strength, gold when inside
+        const auto dim=holster_hint::image(.4f,false),full=holster_hint::image(1.f,true);
+        EXPECT(full[3]==0);                                               // top-left corner
+        const auto at=[](int x,int y){return static_cast<std::size_t>((y*32+x)*4);};
+        EXPECT(full[at(16,15)+3]>200);                                     // the clasp
+        EXPECT(dim[at(16,15)+3]<full[at(16,15)+3]);
+        EXPECT(full[at(16,15)+2]<dim[at(16,15)+2]);                        // less blue = gold inside
+    }
+    if(failures) return 1;
+    std::printf("holster_hint_check: ok\n");return 0;
+}

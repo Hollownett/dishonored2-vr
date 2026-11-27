@@ -15,6 +15,13 @@ struct PossessionMove {
         if(r<=-pi) r+=2*pi;
         return r;
     }
+    // The rendered view's yaw relative to the host camera's live yaw, exactly as the authored view draws it (authored_head_view with
+    // composed origin yaw(offset)*head_origin): the held heading plus the gaze against the composed origin. hmd_rel = tracked_yaw against
+    // head_origin, recenter_offset = ScriptedRecenter's offset, held = AuthoredHeading's heading, live = the host camera's native yaw.
+    static double rendered_rotation(double hmd_rel,double recenter_offset,double held,double live) {
+        if(!std::isfinite(hmd_rel) || !std::isfinite(recenter_offset) || !std::isfinite(held) || !std::isfinite(live)) return NAN;
+        return rotation(rotation(hmd_rel,recenter_offset)+rotation(held,live),0);
+    }
     static void orient(float& x,float& y,double view_yaw_rad,double host_yaw_rad) {
         const auto r=rotation(view_yaw_rad,host_yaw_rad);
         if(r==0) return;
