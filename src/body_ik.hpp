@@ -213,6 +213,7 @@ class BodySolver {
         Vec3 pole{};
         double swivel{},swivel_residual{};bool swivel_constrained{};
         double roll{},hold_steady{},thumb_applied[3]{},reverse_weight{};
+        double roll_ease_from{},roll_ease_t{1e9};   // a forearm roll jump (> 90 deg in one step) eased out over roll_ease_seconds
         Xf hold{},hold_prev{};
         Vec3 wrap{}; // wrap centre of the native curled fingers in the attachment's parent frame, followed like hold
         std::uint64_t socket_token{};
@@ -372,7 +373,7 @@ public:
     void reset_hold(int i) {arm_state_[i].has_hold=false;}
     void reset() {
         chest_={};feet_valid_=false;has_eye_=false;walk_=0;walk_on_=false;velocity_={};last_native_={};
-        for(int i=0;i<2;++i) {foot_[i]={};arm_state_[i].has_pole=false;arm_state_[i].swivel=0;arm_state_[i].swivel_residual=0;arm_state_[i].swivel_constrained=false;arm_state_[i].has_roll=false;dragged_[i]=false;arm_state_[i].has_hold=false;arm_state_[i].socket_token=0;arm_state_[i].hold_key=0;arm_state_[i].reach={};}
+        for(int i=0;i<2;++i) {foot_[i]={};arm_state_[i].has_pole=false;arm_state_[i].swivel=0;arm_state_[i].swivel_residual=0;arm_state_[i].swivel_constrained=false;arm_state_[i].has_roll=false;arm_state_[i].roll_ease_from=0;arm_state_[i].roll_ease_t=1e9;dragged_[i]=false;arm_state_[i].has_hold=false;arm_state_[i].socket_token=0;arm_state_[i].hold_key=0;arm_state_[i].reach={};}
         for(auto& p:progress_) p=0;
         for(auto& p:path_) p.clear();
     }
@@ -1112,8 +1113,16 @@ private:
         // Forearm twist toward the wrist roll, spread along the helpers.
         const auto wrist_carried=mul(qb,bw.q);
         const auto axis=unit(solved.wrist-solved.elbow);
-        const double roll=forearm_roll(state.roll,state.has_roll,twist_angle(mul(wrist_target.q,conj(wrist_carried)),axis));
-        state.roll=roll;state.has_roll=true;
+        const double target_roll=forearm_roll(state.roll,state.has_roll,twist_angle(mul(wrist_target.q,conj(wrist_carried)),axis));
+        // forearm_roll heals a wound-up or flipped roll in one step (v627); drawn, that is a pop of up to ~180 deg in the helpers (a slow
+        // elbow sweep past the clamp in a fatality clip, 2026-11-28). The jump is kept, its gap eased out (smoothstep: no speed step).
+        constexpr double roll_ease_seconds=.5;
+        {   const double shown=state.roll+state.roll_ease_from*(1-smooth01(state.roll_ease_t/roll_ease_seconds));
+            if(state.has_roll && std::abs(target_roll-state.roll)>kPi/2) {state.roll_ease_from=shown-target_roll;state.roll_ease_t=0;}
+            else state.roll_ease_t+=std::max(dt,0.);
+        }
+        const double roll=target_roll+state.roll_ease_from*(1-smooth01(state.roll_ease_t/roll_ease_seconds));
+        state.roll=target_roll;state.has_roll=true;
         for(size_t j=0;j<s.local.size();++j) if(s.parent[j]==elbow_[i] && static_cast<int>(j)!=wrist_[i]) {
             const double along=std::clamp(dot(w[j].p-be.p,bw.p-be.p)/dot(bw.p-be.p,bw.p-be.p),0.,1.);
             const auto twist=axis_angle(axis,roll*along);

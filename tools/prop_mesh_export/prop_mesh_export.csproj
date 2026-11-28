@@ -10,5 +10,6 @@
   <ItemGroup>
     <Compile Include="..\..\launcher\ArtImport.cs" Link="ArtImport.cs" />
     <Compile Include="..\..\launcher\PropShapes.cs" Link="PropShapes.cs" />
+    <Compile Include="..\..\launcher\GameProfile.cs" Link="GameProfile.cs" />
   </ItemGroup>
 </Project>

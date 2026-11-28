@@ -26,7 +26,27 @@ inline constexpr std::uint64_t absent=0xff;
 inline constexpr std::uint64_t previous_absent=0xffffffff00000000ull;
 inline bool has_previous(std::uint64_t layout) noexcept {return layout && (layout&previous_absent)!=previous_absent;}
 
-inline std::uint64_t reflect(const void* code,SIZE_T size) noexcept {
+// 2026-11-28 (the right forearm Voltaic drawn as the exact mirror of the left one): the same b2 cbuffer's model rows and mirrored-model sign,
+// for a draw the mod places through a reflection. Packed: bytes 0-2 = float4 index of cb_modelmatrix{x,y,z} (0xff absent: world normals,
+// tangents and position come from them), bits 32-47 = byte offset of cb_modelmtxinverted (0xffff absent: the pixel shader's +1/-1 on the
+// normal map's Y; the vertex and pixel shaders of a material declare the same PerInstanceCB, 1637 of 1637 layouts in the shipped cache),
+// bit 63 = recorded. 0 = no layout.
+inline constexpr std::uint64_t mirror_recorded=1ull<<63;
+inline std::uint64_t mirror_rows(ID3D11ShaderReflectionConstantBuffer* cb) noexcept {
+    static constexpr const char* rows[3]={"cb_modelmatrixx","cb_modelmatrixy","cb_modelmatrixz"};
+    std::uint64_t packed=mirror_recorded|0xffffull<<32;
+    for(unsigned k=0;k<3;++k) {
+        D3D11_SHADER_VARIABLE_DESC v{};std::uint64_t row=absent;ID3D11ShaderReflectionVariable* var=cb->GetVariableByName(rows[k]);
+        if(var && SUCCEEDED(var->GetDesc(&v)) && v.StartOffset%16==0 && v.StartOffset/16<absent && v.Size>=16) row=v.StartOffset/16;
+        packed|=row<<(8*k);
+    }
+    packed|=absent<<24;
+    D3D11_SHADER_VARIABLE_DESC v{};ID3D11ShaderReflectionVariable* var=cb->GetVariableByName("cb_modelmtxinverted");
+    if(var && SUCCEEDED(var->GetDesc(&v)) && v.Size==4 && v.StartOffset%4==0 && v.StartOffset<0xffff) packed=(packed&~(0xffffull<<32))|std::uint64_t(v.StartOffset)<<32;
+    return packed;
+}
+inline std::uint64_t reflect(const void* code,SIZE_T size,std::uint64_t* mirror=nullptr) noexcept {
+    if(mirror) *mirror=0;
     // The cheap gate before D3DReflect: only a shader whose bytecode names the current MVP rows can be a layout, and a
     // shader with both row sets names them too (cb_previousmvpmatrix does not contain this substring). This keeps the
     // per-CreateVertexShader cost to one scan of the bytecode for the ~2/3 of vertex shaders that are not model shaders.
@@ -60,13 +80,14 @@ inline std::uint64_t reflect(const void* code,SIZE_T size) noexcept {
         // x, y and w are the rows object motion needs (z may be filled from the eye's VP); without them this is not a
         // layout. The previous bytes stay 0xff when absent, which is exactly the "current-only" encoding.
         if(!have_x || !have_y || !have_w) packed=0;
+        if(packed && mirror && cb) *mirror=mirror_rows(cb);
         break;
     }
     r->Release();
     return packed;
 }
 
-struct Slot {std::atomic<void*> shader{};std::atomic<std::uint64_t> layout{};};
+struct Slot {std::atomic<void*> shader{};std::atomic<std::uint64_t> layout{},mirror{};};
 // Capacity: the shipped shader cache has 6,184 vertex shaders; 2,023 declare the current MVP rows (1,931 current-only,
 // 92 with previous rows), and the v1007 session created 6,251 vertex shaders. 1<<16 slots leave >10x headroom for the
 // whole cache plus runtime variants; stats[2] below is the "not stored (table full)" canary if that ever changes.
@@ -96,9 +117,9 @@ inline HRESULT STDMETHODCALLTYPE create_vs_hook(ID3D11Device* d,const void* code
     const HRESULT hr=create_vs(d,code,size,link,out);
     if(SUCCEEDED(hr) && out && *out && code) {
         stats[0].fetch_add(1,std::memory_order_relaxed);
-        const std::uint64_t layout=reflect(code,size);
+        std::uint64_t mirror=0;const std::uint64_t layout=reflect(code,size,&mirror);
         if(layout) stats[has_previous(layout)?1u:4u].fetch_add(1,std::memory_order_relaxed);
-        if(Slot* s=find(*out,layout!=0)) s->layout.store(layout,std::memory_order_release);
+        if(Slot* s=find(*out,layout!=0)) {s->mirror.store(mirror,std::memory_order_relaxed);s->layout.store(layout,std::memory_order_release);}
         else if(layout) stats[2].fetch_add(1,std::memory_order_relaxed);
     }
     return hr;
@@ -144,6 +165,10 @@ inline bool install() noexcept {
 extern "C" __declspec(dllexport) std::uint64_t WINAPI D2vrVertexShaderLayout(void* shader) {
     const d2vr::vs_layouts::Slot* s=d2vr::vs_layouts::find(shader,false);
     return s?s->layout.load(std::memory_order_acquire):0;
+}
+extern "C" __declspec(dllexport) std::uint64_t WINAPI D2vrVertexShaderMirror(void* shader) {   // 2026-11-28: see mirror_rows
+    const d2vr::vs_layouts::Slot* s=d2vr::vs_layouts::find(shader,false);
+    return s && s->layout.load(std::memory_order_acquire)?s->mirror.load(std::memory_order_relaxed):0;
 }
 extern "C" __declspec(dllexport) void WINAPI D2vrVertexShaderStats(std::uint64_t* out) {
     if(!out) return;

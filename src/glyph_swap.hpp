@@ -29,7 +29,7 @@ namespace d2vr {
 class GlyphSwap {
     friend struct GlyphSwapAsyncCheck;
     template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
-    struct Entry {Ptr<ID3D11ShaderResourceView> source,replacement,wheel,talk;bool pending{};};
+    struct Entry {Ptr<ID3D11ShaderResourceView> source,replacement,wheel,talk,foresight;bool pending{};};
     struct Job {Ptr<ID3D11ShaderResourceView> view;Ptr<ID3D11Texture2D> staging;D3D11_TEXTURE2D_DESC desc{};};
     using SetFn=void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,ID3D11ShaderResourceView* const*);
     // v993: the PS state census observes the FINAL views this hook forwards (after a glyph substitution) and may ask to elide
@@ -71,6 +71,7 @@ class GlyphSwap {
                 if(native_labels.load(std::memory_order_relaxed)) return {}; // menus/notes: buttons are not remapped, keep the game's glyph
                 if(it->second.pending) return transparent_; // being read back (1-2 frames): no raw Xbox glyph flashing in first
                 if(wheel_open.load(std::memory_order_relaxed))return it->second.wheel?it->second.wheel:it->second.replacement;
+                if(foresight.load(std::memory_order_relaxed) && it->second.foresight)return it->second.foresight;
                 const auto talk_context=talk_prompt_context.load(std::memory_order_acquire);
                 if(talk_context && talk_context() && it->second.talk)return it->second.talk;
                 if(it->second.talk && GetTickCount64()<=npc_prompt_until.load(std::memory_order_relaxed))return it->second.talk;
@@ -91,7 +92,7 @@ class GlyphSwap {
         {std::scoped_lock lock(map_mutex_,pending_mutex_);
             if(!enabled.load() || map_.find(view)!=map_.end()) return {};
             if(candidate && pending_count_==pending_.size()) return {}; // Retry the bind after capacity opens.
-            if(candidate) {map_.emplace(view,Entry{{},{},{},{},true});pending_[pending_count_++]=std::move(owned);++pending_readbacks;}
+            if(candidate) {map_.emplace(view,Entry{{},{},{},{},{},true});pending_[pending_count_++]=std::move(owned);++pending_readbacks;}
             else map_.emplace(view,Entry{});
         }
         return {};
@@ -131,6 +132,7 @@ public:
     inline static std::atomic<bool> enabled{false};
     inline static std::atomic<bool> native_labels{false}; // outside gameplay and the wheel: A/B/X/Y act as themselves
     inline static std::atomic<bool> talk_on_trigger{true}; // v963: the Talk prompt says Trig (feature off: Y, the old prompt)
+    inline static std::atomic<bool> foresight{false}; // 2026-11-27: the DOTO Foresight spirit flies (foresight_glyph_label art)
     inline static std::atomic<bool> wheel_open{false}; // Quick Access Wheel held: bind wheel_glyph_label art
     using TalkPromptContext=bool (*)() noexcept;
     inline static std::atomic<TalkPromptContext> talk_prompt_context{};
@@ -236,7 +238,7 @@ public:
         {std::unique_lock<std::shared_mutex> lock(map_mutex_);
             if(map_.size()>16384) for(auto it=map_.begin();it!=map_.end();) {
                 const auto& entry=it->second;
-                it=entry.pending || entry.replacement || entry.wheel || entry.talk || entry.source?std::next(it):map_.erase(it);
+                it=entry.pending || entry.replacement || entry.wheel || entry.talk || entry.foresight || entry.source?std::next(it):map_.erase(it);
             }
         }
         for(auto& job:jobs_) {
@@ -262,7 +264,7 @@ public:
                 const auto result=c->Map(job.staging.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped);
                 if(result==DXGI_ERROR_WAS_STILL_DRAWING) {++deferred;continue;}
                 if(SUCCEEDED(result)) {
-                    Ptr<ID3D11ShaderResourceView> replacement,wheel,talk;bool completion_failed=false;
+                    Ptr<ID3D11ShaderResourceView> replacement,wheel,talk,foresight_view;bool completion_failed=false;
                     const UINT row=((job.desc.Width+3)/4)*16,bh=(job.desc.Height+3)/4;
                     try {
                         if(!mapped.pData || mapped.RowPitch<row)throw std::runtime_error("Invalid glyph readback row");
@@ -285,6 +287,12 @@ public:
                                 if(FAILED(device->CreateTexture2D(&d,&wheel_init,&wheel_painted)) ||
                                    FAILED(device->CreateShaderResourceView(wheel_painted.Get(),&sd,&wheel)))throw std::runtime_error("Cannot create wheel glyph");
                             }
+                            if(const auto label=foresight_glyph_label(*glyph)) {
+                                paint_quest_glyphs(rgba.data(),job.desc.Width,job.desc.Height,label);
+                                const auto fb=encode_bc7_mode6(rgba.data(),job.desc.Width,job.desc.Height);
+                                D3D11_SUBRESOURCE_DATA fi{fb.data(),row,0};Ptr<ID3D11Texture2D> fp;
+                                if(SUCCEEDED(device->CreateTexture2D(&d,&fi,&fp))) device->CreateShaderResourceView(fp.Get(),&sd,&foresight_view);
+                            }
                             if(std::strcmp(glyph->name,"X_XBOX")==0 || std::strcmp(glyph->name,"X_XBOX_s")==0) {
                                 // v963: Talk moved from Y/the grip's Use to the hand's trigger: the native Talk prompt's X glyph
                                 // paints "Trig" in it (the grip's own prompt stays "Grip").
@@ -300,7 +308,7 @@ public:
                     c->Unmap(job.staging.Get(),0);
                     {std::unique_lock<std::shared_mutex> lock(map_mutex_);
                         if(completion_failed) map_.erase(job.view.Get());
-                        else {auto& entry=map_[job.view.Get()];entry.pending=false;entry.replacement=std::move(replacement);entry.wheel=std::move(wheel);entry.talk=std::move(talk);
+                        else {auto& entry=map_[job.view.Get()];entry.pending=false;entry.replacement=std::move(replacement);entry.wheel=std::move(wheel);entry.talk=std::move(talk);entry.foresight=std::move(foresight_view);
                             if(entry.replacement)entry.source=job.view;}
 
                     }

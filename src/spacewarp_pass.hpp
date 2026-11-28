@@ -320,17 +320,25 @@ uint ClassOf(uint2 t,float3 P) {
     if(heldBy<0) heldBy=FarHand(P,d0,d1);
     if(heldBy==0) return 1u|TINT;
     if(heldBy==1) return 2u|TINT;
+    // v1534 (user: "spacewarp makes a lot of artifacts around the hand when I take items from the pouch"; Fable 5.2): a palm's outer shell (past
+    // its inner 12 cm) no longer hides the player's body: the coat and the thigh under a hand at the belt took the hand's step (a bubble up to
+    // 44 cm wide at the hip). In the shell a leg or torso point is the body's when the previous real frame shows it where the BODY's own last
+    // step carries it from and not where the hand's does. The inner 12 cm stays the hand's. misc.w 0 (the v1437 switch): as before.
+    const bool in0=d0<=palm0.w,in1=d1<=palm1.w;
+    const bool shellBody=misc.w>0 && prevFlags.x!=0u && !(in0 && d0<=.12) && !(in1 && d1<=.12);
+    const bool handCarries=(in0 && prevFlags.y!=0u && PrevShows(PH0,P,.015*d0)==1) || (in1 && prevFlags.z!=0u && PrevShows(PH1,P,.015*d1)==1);
     // v1439: the drawn legs, anywhere around the player, above the floor; scenery beside them (still in the world, not carried by the leg's
     // last step) stays
-    if(legs.x>0 && bodyUp.w>0 && d0>palm0.w && d1>palm1.w) {
+    if(legs.x>0 && bodyUp.w>0 && ((!in0 && !in1) || shellBody)) {
         float3 lm,lb;
         if(LegStep(P,lm,lb) && dot(P-bodyAxis.xyz,bodyUp.xyz)>(legs.y>0?legs.w:body.y)) {  // v1460: the legs' own floor (the feet too)
             const bool scenery=prevFlags.x!=0u && PrevShows(PW,P,0)==1 && PrevShows(PW,P-lb,.01+.01*length(P))!=1;
-            if(!scenery) return 5u|LEGW;
+            if(!scenery && ((!in0 && !in1) || (PrevShows(PW,P-lb,.01+.01*length(P))==1 && !handCarries))) return 5u|LEGW;
         }
     }
     // v1432: the player's own body (legs, torso): inside the player's cylinder above the floor (SpacewarpParams::body_on)
-    if(bodyUp.w>0 && d0>palm0.w && d1>palm1.w) {
+    if(bodyUp.w>0 && ((!in0 && !in1) || shellBody)) {
+        const bool shell=in0 || in1;   // v1534: confirmed by the body's own past step below
         const float3 q=P-bodyAxis.xyz; const float h=dot(q,bodyUp.xyz); const float3 hor=q-h*bodyUp.xyz;
         if(h>body.y && h<body.z && dot(hor,hor)<body.x*body.x) {
             if((flags.w&1u)!=0u && terms.z>0 && mo.w>=terms.w) {
@@ -338,7 +346,7 @@ uint ClassOf(uint2 t,float3 P) {
                 // swing in melee range is further off and stays with the other rules below)
                 const float3 rest=flags.z!=0u?Rigid(RR,P)-P:0;
                 const float3 m=float3(dot(W2S[0].xyz,mo.xyz),dot(W2S[1].xyz,mo.xyz),dot(W2S[2].xyz,mo.xyz))*terms.z;
-                if(length(m-rest)<=body.w) return 5u;
+                if(length(m-rest)<=body.w && (!shell || !handCarries)) return 5u;
             } else if(flags.z!=0u) {  // none (the engine draws the player's body without one): the play space's step, unless the previous real
                 // frame shows scenery there (sim 2026-11-20: rubble a few cm above the root inside the cylinder slid with the player): confirmed
                 // still in the world and not where the play space's step puts it. A leg overlapping its own previous place matches both: body.
@@ -346,9 +354,11 @@ uint ClassOf(uint2 t,float3 P) {
                 // v1460: with the torso's own past step known, "carried" means where that step puts it (TorsoPast), not the play space's alone
                 if(prevFlags.x!=0u && carryTerms.z>0) {
                     const bool still=PrevShows(PW,P,0)==1;
-                    const bool scenery=still && (torso.w>0 && torsoPastN.w>0?PrevShows(PW,P-TorsoPast(P),.01+.01*length(P))!=1:
-                                                                            PrevShows(PR,P,carryTerms.y*length(P))!=1);
-                    if(!scenery) return torso.w>0?6u:3u;  // (v1439: the drawn legs are taken above, before the cylinder); v1460: the torso with the head
+                    const bool carried=torso.w>0 && torsoPastN.w>0?PrevShows(PW,P-TorsoPast(P),.01+.01*length(P))==1:
+                                                                   PrevShows(PR,P,carryTerms.y*length(P))==1;
+                    const bool scenery=still && !carried;
+                    // v1534: in a palm's shell only a point the body's own step carried, and not the hand's
+                    if(!scenery && (!shell || (carried && !handCarries))) return torso.w>0?6u:3u;  // (v1439: the drawn legs are taken above, before the cylinder); v1460: the torso with the head
                 }
             }
         }

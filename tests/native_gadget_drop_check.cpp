@@ -102,6 +102,11 @@ int main() {
     assert(std::string(info(Kind::regular_grenade)->pickup_def)=="models/interactive/pickups_entities/ammo_grenade_regular.def" && !info(Kind::regular_grenade)->mine);
     assert(info(Kind::stun_mine)->mine && info(Kind::spring_razor)->mine && !info(Kind::any));
     for(const auto& k:kinds) assert(k.keep || std::string(k.pickup_def).find("pickups_entities/ammo_")!=std::string::npos);
+    for(const auto& k:kinds) {   // v1530: every belt kind has its own plain model (never the outlined pickup def), the Heart none
+        if(k.keep) {assert(!k.belt_model);continue;}
+        const std::string m=k.belt_model?k.belt_model:"";
+        assert(m.rfind("models/weapons/",0)==0 && (m.size()>4 && (m.substr(m.size()-4)==".lwo" || m.substr(m.size()-4)==".md6")));
+    }
 
     // ---- validation ----
     {
@@ -295,6 +300,25 @@ int main() {
         assert(G::drop(Kind::any,{1.f,0,1.f},{0,0,0},up_axis));frames(90);
         f_remove_entity(K_base,last_entity);frames(1);assert(G::published().empty());
         assert(G::take({1.f,0,0},.3f));frames(1);assert(G::take_none==2);
+    }
+
+    // ---- v1514: a thrown mine's stand-in: its flight predicted, stuck where it lands, a refusal leaves it as the mine's pickup ----
+    {
+        reset("models/weapons/gadgets/stun_mine_equipment.def",3);
+        assert(G::throw_visual({0,0,1.2f},{4,0,1},up_axis,7));frames(1);
+        const auto p=G::throw_prediction();
+        assert(p.seq==7 && p.landed && std::abs(p.at[2]-GadgetFlight::stick_lift)<1e-3 && p.normal[2]>.999f && p.at[0]>1.f && p.flight_s>.2 && p.flight_s<2.);
+        assert(spawns==1 && removes==0 && get<std::int32_t>(K_rec+0x20)==3);   // nothing taken by the throw itself
+        frames(static_cast<unsigned>(p.flight_s*60)+10);
+        assert(std::abs(pos3(last_entity)[2]-GadgetFlight::stick_lift)<1e-3 && pos3(last_entity)[0]>1.f);   // v1515: arrived and not replaced: stays stuck where it landed, shown
+        assert(G::convert_visual(7));frames(1);
+        assert(removes==1 && get<std::int32_t>(K_rec+0x20)==2 && G::visuals_converted==1);   // refused: one mine out of the stack, never a second toss
+        const auto pub=G::published();
+        assert(pub.size()==1 && pub[0].resting && std::abs(pub[0].pos[2]-GadgetFlight::stick_lift)<1e-3);   // lying where the throw came down
+        const auto hit=G::take_ticket({pub[0].pos[0],0,.1f},.3f);assert(hit);frames(1);
+        assert(G::take_result().result==1 && get<std::int32_t>(K_rec+0x20)==3);   // and taken back
+        assert(G::throw_visual({0,0,1.2f},{4,0,1},up_axis,8));frames(5);G::end_visuals();frames(1);   // used by the engine: the stand-in ends, nothing taken
+        assert(G::published().empty() && get<std::int32_t>(K_rec+0x20)==3);
     }
     std::cout<<"native_gadget_drop_check: ok\n";
 }

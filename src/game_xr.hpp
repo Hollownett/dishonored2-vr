@@ -8,6 +8,7 @@
 #include <openxr/openxr_platform.h>
 #include <functional>
 #include "holster_hint.hpp"
+#include "slot_icon.hpp"
 #include "alternate_eye.hpp"
 #include "frame_pacer.hpp"
 #include "spacewarp_safe_mid.hpp"
@@ -139,6 +140,9 @@ private:
     XrSwapchain pointer_chain_{};
     std::array<XrSwapchain,2> holster_chain_{};std::array<std::vector<XrSwapchainImageD3D11KHR>,2> holster_images_;   // 2026-11-27 holster / pouch hint per hand
     std::array<std::optional<HolsterHint>,2> holster_hint_{};UINT64 holster_hint_tick_{};
+    // 2026-11-28 the slot icons (slot_icon.hpp): 3 icons x (approach, inside), composed once per art generation in prepare_overlays (~50 ms)
+    std::unique_ptr<std::array<slot_icon::Image,6>> slot_icons_;std::unique_ptr<slot_icon::Image> slot_frame_;std::uint64_t slot_icons_gen_{};
+    std::array<bool,3> slot_ready_{};   // per HintIcon: its art was imported (v1531: no art, no icon)
     std::vector<XrSwapchainImageD3D11KHR> pointer_images_;
     XrSwapchain hint_chain_{};
     XrSwapchain dot_chain_{};std::vector<XrSwapchainImageD3D11KHR> dot_images_;std::vector<bool> dot_filled_;
@@ -1113,12 +1117,12 @@ private:
         }
         return layer;
     }
-    // A 32x32 alpha-blended quad (menu pointer) uploaded every frame.
-    void ensure_small_chain(XrSwapchain& chain,std::vector<XrSwapchainImageD3D11KHR>& images) {
+    // An n x n (32: the menu pointer; holster_hint::side: the slot icons) alpha-blended quad uploaded every frame.
+    void ensure_small_chain(XrSwapchain& chain,std::vector<XrSwapchainImageD3D11KHR>& images,std::uint32_t n=32) {
         if(!chain) {
             XrSwapchainCreateInfo info{};info.type=XR_TYPE_SWAPCHAIN_CREATE_INFO;
             info.usageFlags=XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT|XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-            info.format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;info.width=32;info.height=32;
+            info.format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;info.width=n;info.height=n;
             info.sampleCount=1;info.faceCount=1;info.arraySize=1;info.mipCount=1;
             create_overlay_chain(info,chain,"Create small quad");
             auto enumerate=enumerate_images_();uint32_t count{};
@@ -1129,7 +1133,9 @@ private:
         }
     }
     XrCompositionLayerQuad small_quad(XrSwapchain& chain,std::vector<XrSwapchainImageD3D11KHR>& images,
-        const std::array<std::uint8_t,32*32*4>& pixels,const TrackedPose& p,float size) {
+        const std::array<std::uint8_t,32*32*4>& pixels,const TrackedPose& p,float size) {return small_quad(chain,images,pixels.data(),32,p,size);}
+    XrCompositionLayerQuad small_quad(XrSwapchain& chain,std::vector<XrSwapchainImageD3D11KHR>& images,
+        const std::uint8_t* pixels,std::uint32_t n,const TrackedPose& p,float size) {
         if(!chain) throw std::logic_error("small quad chain is created by prepare_overlays");
         XrSwapchainImageAcquireInfo acquire{};acquire.type=XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO;uint32_t index{};
         checked(xrAcquireSwapchainImage(chain,&acquire,&index),"Acquire small quad");
@@ -1139,16 +1145,16 @@ private:
         XrSwapchainImageReleaseInfo release{};release.type=XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO;
         try {
             D3D11_TEXTURE2D_DESC desc{};images.at(index).texture->GetDesc(&desc);
-            if(!eye_texture_matches(desc,32,32,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
+            if(!eye_texture_matches(desc,n,n,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
                 throw std::runtime_error("XR small quad image differs");
-            context_->UpdateSubresource(images.at(index).texture,0,nullptr,pixels.data(),32*4,0);
+            context_->UpdateSubresource(images.at(index).texture,0,nullptr,pixels,n*4,0);
         } catch(...) {xrReleaseSwapchainImage(chain,&release);throw;}
         checked(xrReleaseSwapchainImage(chain,&release),"Release small quad");
         XrCompositionLayerQuad layer{};layer.type=XR_TYPE_COMPOSITION_LAYER_QUAD;layer.space=local_;
         layer.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT|XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;layer.eyeVisibility=XR_EYE_VISIBILITY_BOTH;
         layer.pose.orientation={static_cast<float>(p.orientation.x),static_cast<float>(p.orientation.y),static_cast<float>(p.orientation.z),static_cast<float>(p.orientation.w)};
         layer.pose.position={static_cast<float>(p.position.x),static_cast<float>(p.position.y),static_cast<float>(p.position.z)};
-        layer.size={size,size};layer.subImage.swapchain=chain;layer.subImage.imageRect.extent={32,32};return layer;
+        layer.size={size,size};layer.subImage.swapchain=chain;layer.subImage.imageRect.extent={static_cast<std::int32_t>(n),static_cast<std::int32_t>(n)};return layer;
     }
 public:
     // Native menus and cutscenes are laid out in the 16:9 middle band of the portrait eye
@@ -1170,14 +1176,32 @@ private:
         const float width=world_ui_width();
         return {width,width*rows/desc.Width,y,rows,static_cast<double>(y)/desc.Height,static_cast<double>(rows)/desc.Height};
     }
-    // The holster / pouch hint of one hand: a 5.5 cm pouch glyph at the place's centre, facing the head (holster_hint.hpp). Stale after 150 ms.
+    // The holster / pouch hint of one hand: the slot's icon (slot_icon.hpp: a gun at a hip, the Heart at the pocket, a grenade at a pouch) at the
+    // place's centre, facing the head, 7 cm on the approach and 8 cm inside. Stale after 150 ms.
     std::optional<XrCompositionLayerQuad> holster_layer(unsigned h) {
         const auto& hint=holster_hint_[h&1u];
-        if(!hint || !views_valid_ || !holster_chain_[h&1u] || GetTickCount64()-holster_hint_tick_>150 || !finite(hint->centre)) return {};
+        const unsigned icon=hint?std::min(static_cast<unsigned>(hint->icon),2u):0u;
+        if(!hint || !views_valid_ || !holster_chain_[h&1u] || !slot_icons_ || !slot_frame_ || !slot_ready_[icon] || GetTickCount64()-holster_hint_tick_>150 || !finite(hint->centre)) return {};
         const auto& o=views_[0].pose.orientation;
         const TrackedPose p{hint->centre,{o.x,o.y,o.z,o.w}};
+        *slot_frame_=(*slot_icons_)[icon*2+(hint->inside?1u:0u)];
+        slot_icon::with_strength(*slot_frame_,hint->inside?1.f:hint->strength);
         ++holster_hint_layers;
-        return small_quad(holster_chain_[h&1u],holster_images_[h&1u],holster_hint::image(hint->strength,hint->inside),p,hint->inside?.06f:.05f);
+        return small_quad(holster_chain_[h&1u],holster_images_[h&1u],slot_frame_->data(),slot_icon::side,p,hint->inside?.08f:.07f);
+    }
+    void ensure_slot_icons() {
+        const auto gen=game_art().generation();
+        if(slot_icons_ && slot_icons_gen_==gen) return;
+        auto icons=std::make_unique<std::array<slot_icon::Image,6>>();auto& art=game_art();
+        const auto plate=art.get("slot_plate"),ring=art.get("slot_ring"),heart=art.get("slot_heart"),gadget=art.get("slot_gadget"),bp=art.get("slot_gun_blueprint");
+        const GameArt gun=bp?slot_icon::pistol_from_blueprint(*bp):GameArt{};   // the user's imported art; a missing key: that slot shows nothing
+        for(unsigned i=0;i<3;++i) {
+            const auto k=static_cast<HintIcon>(i);
+            const GameArt* icon=k==HintIcon::gun?(gun.rgba.empty()?nullptr:&gun):k==HintIcon::heart?heart.get():gadget.get();
+            slot_ready_[i]=true;
+            for(unsigned in=0;in<2;++in) slot_ready_[i]=slot_icon::compose((*icons)[i*2+in],k,in!=0,{plate.get(),ring.get(),icon}) && slot_ready_[i];
+        }
+        slot_icons_=std::move(icons);if(!slot_frame_) slot_frame_=std::make_unique<slot_icon::Image>();slot_icons_gen_=gen;
     }
     XrCompositionLayerQuad pointer_layer() {
         const auto view=displayed_menu_view();
@@ -1520,7 +1544,8 @@ private:
     // fixed-size panels once, size-dependent panels (world UI, HUD window, wrist) when their size changed or a retirement fence passed.
     void prepare_overlays() {
         if(frame_open_) return;
-        ensure_small_chain(pointer_chain_,pointer_images_);for(unsigned h=0;h<2;++h) ensure_small_chain(holster_chain_[h],holster_images_[h]);ensure_settings_chain();ensure_hint_chain();ensure_dot_chain();ensure_vignette_chain();
+        ensure_small_chain(pointer_chain_,pointer_images_);for(unsigned h=0;h<2;++h) ensure_small_chain(holster_chain_[h],holster_images_[h],slot_icon::side);ensure_settings_chain();ensure_hint_chain();ensure_dot_chain();ensure_vignette_chain();
+        try {ensure_slot_icons();} catch(...) {slot_icons_.reset();}   // no icons: no holster hint (never the session)
         ensure_world_ui_chain();ensure_hud_window_chain();ensure_menu_band_chain();ensure_blank_chain();
         for(unsigned side=0;side<2;++side) prepare_wrist(side);
     }
@@ -2363,7 +2388,7 @@ public:
          <<",\"play_mismatch_mm\":"<<spacewarp_play_mismatch_mm<<",\"skip\":\""<<spacewarp_skip<<"\",\"not_kept\":"<<spacewarp_not_kept
          <<",\"not_kept_why\":\""<<spacewarp_not_kept_why<<"\",\"captures\":"<<spacewarp_captures_saved
          <<",\"presents\":"<<spacewarp_presents<<",\"gameplay_presents\":"<<spacewarp_gameplay_presents<<",\"gated\":"<<spacewarp_gated
-         <<",\"held_far_eyes\":"<<spacewarp_held_far_eyes<<",\"weapon_eyes\":"<<spacewarp_weapon_eyes<<",\"soft_edges\":"<<(spacewarp_soft_edges?"true":"false")<<",\"mover_eyes\":"<<spacewarp_mover_eyes
+         <<",\"held_far_eyes\":"<<spacewarp_held_far_eyes<<",\"drawn_steps\":["<<spacewarp_drawn_steps[0]<<","<<spacewarp_drawn_steps[1]<<"]"<<",\"weapon_eyes\":"<<spacewarp_weapon_eyes<<",\"soft_edges\":"<<(spacewarp_soft_edges?"true":"false")<<",\"mover_eyes\":"<<spacewarp_mover_eyes
          <<",\"body\":"<<(spacewarp_body?"true":"false")<<",\"body_eyes\":"<<spacewarp_body_eyes<<",\"resizes\":"<<spacewarp_resizes<<",\"generated_at_last_resize\":"<<spacewarp_resize_settled_at<<",\"leg_eyes\":"<<spacewarp_leg_eyes<<",\"leg_valid\":"<<spacewarp_leg_valid<<",\"leg_interpolated\":"<<spacewarp_leg_interpolated<<",\"leg_insane\":"<<spacewarp_leg_insane<<",\"leg_noshare\":"<<spacewarp_leg_noshare
          <<",\"leg_hip\":["<<spacewarp_leg_hip[0]<<','<<spacewarp_leg_hip[1]<<','<<spacewarp_leg_hip[2]<<"],\"leg_root\":["<<spacewarp_leg_root[0]<<','<<spacewarp_leg_root[1]<<','<<spacewarp_leg_root[2]<<"],\"leg_step_m\":"<<spacewarp_leg_step_m<<",\"leg_why\":\""<<spacewarp_leg_why<<"\""<<",\"legs\":"<<(spacewarp_leg_rule?"true":"false")<<",\"body_eye_height\":"<<spacewarp_body_eye_height
          <<",\"body_up_dot\":"<<spacewarp_body_up_dot
@@ -2543,6 +2568,8 @@ public:
     // sim check shrinks it so the moving hand itself must be found by the held-far-part rule), the rule off (spacewarp-no-held-far), and
     // the pixels it took tinted (spacewarp-tint-held)
     double spacewarp_palm_reach{};bool spacewarp_held_far{true},spacewarp_tint_held{};
+    // v1534: a hand drawn off its controller (WarpCamera::drawn_bits) moves by its drawn grip's step (build/spacewarp-raw-hands = the controller's)
+    bool spacewarp_drawn_step{true};std::array<std::uint64_t,2> spacewarp_drawn_steps{};
     bool spacewarp_soft_edges{true};  // v1424: build/spacewarp-legacy-edges turns the rim / moving-edge handling off
     std::atomic<int> spacewarp_capture_alt{0};  // v1426: `spacewarp capture`'s generated-alt: 0 the other edge rule, 1 without movers, 2 the other resample, 3 v1432 the other body rule
                                                 // (4 no legs, 5 the v1437 crack, 6 the v1437 hand volumes, v1460: 7 the other body2 rule: v1445's or the image's)
@@ -3226,7 +3253,24 @@ public:
                     std::clamp(static_cast<double>(slot_time-display)/static_cast<double>(display-hist[1].time),0.,1.):0.;
                 const SwRigid head=sw_from_pose(at[1][eye].pose)*sw_from_pose(at[0][eye].pose).inverse();
                 if(eye==0) sw_head_step0=head;
-                const auto motion=spacewarp_eye_motion(S,V,locomotion,head,grip_step);
+                // v1534 (user: "spacewarp creates a lot of artifacts around the hand, and weapons render with a lot of artifacts"; Fable 5.2): a hand
+                // drawn off its controller (the weapon grip's steadying filter, the gun's recoil kick, the clamp: drawn_bits) moved in generated frames by
+                // the CONTROLLER's step: the tremor the filter took out of the real frames came back every other frame (a 45 Hz shimmer growing
+                // with the blade or barrel). Such a hand now takes its drawn grip's own step since this eye's previous real frame (play space),
+                // scaled to the slot as the movers are; with no previous real frame, after a cut or past 15 cm / 34 degrees: the controller's.
+                std::array<SwRigid,2> hand_step=grip_step;
+                if(spacewarp_drawn_step && mover_share>0) {
+                    const auto& pr=sw_prev_[eye];
+                    if(pr.valid && pr.frame+1==alternate_frame) for(unsigned side=0;side<2;++side) {
+                        if(!((cam.drawn_bits&cam.hand_bits&pr.hand_bits)>>side&1u)) continue;
+                        const auto& g=cam.hands[side];
+                        const SwRigid now=sw_from_world_camera({g.position.x,g.position.y,g.position.z},
+                            {{{g.basis[0].x,g.basis[0].y,g.basis[0].z},{g.basis[1].x,g.basis[1].y,g.basis[1].z},{g.basis[2].x,g.basis[2].y,g.basis[2].z}}});
+                        const SwRigid d=(O.inverse()*now)*(pr.O.inverse()*pr.grips[side]).inverse();   // local: the drawn grip since the last real frame
+                        if(d.step()<.15 && d.angle()<.6) {hand_step[side]=d.power(mover_share);++spacewarp_drawn_steps[side];}
+                    }
+                }
+                const auto motion=spacewarp_eye_motion(S,V,locomotion,head,hand_step);
                 SpacewarpParams p{};
                 const auto tans=[](const XrFovf& f) {return std::array<double,4>{std::tan(f.angleLeft),std::tan(f.angleRight),std::tan(f.angleUp),std::tan(f.angleDown)};};
                 // The submitted image is the straight view of a canted render (v808: the same eye position, the cant turned back off, the

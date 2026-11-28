@@ -88,7 +88,7 @@ if (Environment.GetEnvironmentVariable("DB") != null)
     }
     return;
 }
-var c = new ArtImport.Containers(game, n => true);
+var c = new ArtImport.Containers(game, n => true, game.Contains("Outsider") ? GameProfile.Doto.ResourceContainers : null);   // DOTO has game1..game3
 var names = c.Names.OrderBy(n => n).ToList();
 var sb = new StringBuilder($"total resources: {names.Count}\n");
 void Pat(string title, string[] pats, Func<string,bool>? extra = null)

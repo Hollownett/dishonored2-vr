@@ -200,7 +200,13 @@ private:
         for(const auto at:components(read,hit.victim)) if(typed(read,base,at,severable_vtable_rva) && value<std::uintptr_t>(read,at+0x10)==hit.victim) {severable=at;break;}
         if(!severable) return 1;
         const int r=sever(base,s,hit,severable,decl);if(r==0) ++chops;
+        // 2026-11-27: the chopped body joins the swing's already-hit list (as invoke does), so the game's own late slash window cannot sever it again
+        if(r==0 && s.weapon) if(const auto id=value<std::uint32_t>(read,hit.victim+0xa8);id && *id) add_hit(base,s.weapon,*id);
         return r;
+    }
+    static void add_hit(std::uintptr_t base,std::uintptr_t weapon,std::uint32_t victim_id) {
+        using HitList=void (__fastcall*)(std::uintptr_t,std::uint32_t);
+        __try {reinterpret_cast<HitList>(base+hitlist_rva)(weapon,victim_id);} __except(EXCEPTION_EXECUTE_HANDLER) {}
     }
     static int sever(std::uintptr_t base,const Sword& s,const MeleeHitRequest& hit,std::uintptr_t severable,std::uintptr_t decl) {
         alignas(16) unsigned char params[0x90]{};

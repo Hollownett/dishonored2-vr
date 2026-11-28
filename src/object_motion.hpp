@@ -389,7 +389,18 @@ public:
     }
     // Every Present: installs once, then polls the knobs and writes the statistics every two seconds.
     static bool install(ID3D11Device* device,const std::filesystem::path& output,const std::filesystem::path& knobs,Read read) noexcept {
-        if(installed_) {poll();return true;}
+        // 2026-11-28 (DOTO sims: no draw was ever placed - the gameplay session is the process's second StartProbe): a session's teardown
+        // disables these hooks (disable()) and the next session found installed_ and left them off, so object motion never saw a vertex
+        // shader, a b2 bind or a cb write again (session_draws: every draw "no VS layout"). Turned back on, with a new epoch: everything a
+        // context tracked before the gap is stale until the game binds or writes it again.
+        if(installed_) {
+            if(disabled_) {
+                epoch_.fetch_add(1,std::memory_order_acq_rel);buffer_views_.clear();   // first: a hook entered after it stamps the new epoch (review)
+                for(unsigned i=0;i<target_count_;++i) MH_EnableHook(targets_[i]);
+                disabled_=false;reenables_.fetch_add(1,std::memory_order_relaxed);
+            }
+            poll();return true;
+        }
         if(tried_ || !device || !read) return false;
         tried_=true;std::error_code error;
         if(std::filesystem::exists(knobs/L"no-object-motion",error)) return false; // on by default since v828 (sim-proven)
@@ -397,6 +408,7 @@ public:
         if(const HMODULE proxy=GetModuleHandleW(L"dinput8.dll")) { // the game folder's proxy, loaded at process start
             layout_=reinterpret_cast<LayoutFn>(reinterpret_cast<void*>(GetProcAddress(proxy,"D2vrVertexShaderLayout")));
             proxy_stats_=reinterpret_cast<StatsFn>(reinterpret_cast<void*>(GetProcAddress(proxy,"D2vrVertexShaderStats")));
+            mirror_fn_=reinterpret_cast<MirrorFn>(reinterpret_cast<void*>(GetProcAddress(proxy,"D2vrVertexShaderMirror")));
         }
         ID3D11DeviceContext* deferred{};
         if(layout_ && SUCCEEDED(device->CreateDeferredContext(0,&deferred))) {
@@ -513,7 +525,7 @@ public:
         if(probe_text_.size()<=(24u<<20)) probe_text_.append(text);
     }
     static void disable() noexcept {
-        mode_=-1;
+        mode_=-1;disabled_=true;
         for(unsigned i=0;i<target_count_;++i) MH_DisableHook(targets_[i]);
         Sleep(50); // the hook bodies are microseconds long
     }
@@ -536,6 +548,7 @@ private:
     static constexpr unsigned matched=1u<<30; // misses of a candidate that matched once: never ignored
     using LayoutFn=std::uint64_t(WINAPI*)(void*);
     using StatsFn=void(WINAPI*)(std::uint64_t*);
+    using MirrorFn=std::uint64_t(WINAPI*)(void*);   // 2026-11-28: the proxy's D2vrVertexShaderMirror (vs_layouts.hpp mirror_rows)
     using Map=HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11Resource*,UINT,D3D11_MAP,UINT,D3D11_MAPPED_SUBRESOURCE*);
     using Unmap=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11Resource*,UINT);
     using Update=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11Resource*,UINT,const D3D11_BOX*,const void*,UINT,UINT);
@@ -549,10 +562,12 @@ private:
     struct EyeView {std::uint32_t frame{};bool valid{};float m[4][16]{};float inv[2][4]{}; // view, view^T, VP, VP^T
         bool receipt{},has_prev{};std::uint32_t prev_frame{},phase{};std::uint64_t display{~0ull};float prev_vp[16]{},jitter[2]{};}; // v1206: alternate receipt record
     static BufferViews<View> buffer_views_; // v1193: per b1 buffer, its last classified view
-    struct Shadow {const void* buffer{};UINT size{};float data[max_floats]{};};
+    struct Shadow {const void* buffer{};UINT size{};unsigned epoch{};float data[max_floats]{};};   // epoch: 2026-11-28 (epoch_)
     struct ContextState { // a context is used by one thread at a time: no locks
         unsigned type{}; // 0 deferred, 1 immediate: whose original methods this context takes
         void* vs{};std::uint64_t layout{};ID3D11Buffer* cb[2]{}; // the bound vertex shader, its rows, b1 and b2 as the game bound them
+        std::uint64_t mirror{};   // 2026-11-28: the bound vertex shader's model rows and mirrored-model sign (0: unknown)
+        unsigned vs_epoch{},cb_epoch[2]{},view_epoch{};   // 2026-11-28: the hook epoch the vs, b1/b2 and view were tracked in (epoch_)
         ID3D11Buffer* pool{};bool pool_failed{};
         View view{};bool view_valid{};std::uint32_t view_frame{~0u}; // the last per-view write recorded here, and the newest frame then
         const void* view_buffer{}; // v1194: the buffer that write went to (the context's own record-time snapshot of that b1)
@@ -654,7 +669,8 @@ private:
     inline static std::array<Map,2> map_{};inline static std::array<Unmap,2> unmap_{};inline static std::array<Update,2> update_{};
     inline static std::array<Update1,2> update1_{};inline static std::array<SetVs,2> set_vs_{};
     inline static std::array<SetCb,2> set_cb_{};inline static std::array<SetCb1,2> set_cb1_{};
-    inline static LayoutFn layout_{};inline static StatsFn proxy_stats_{};
+    inline static LayoutFn layout_{};inline static StatsFn proxy_stats_{};inline static MirrorFn mirror_fn_{};
+    inline static std::atomic<unsigned> epoch_{1};inline static bool disabled_{};inline static std::atomic<std::uint64_t> reenables_{};   // 2026-11-28 (install)
     inline static Read read_{};inline static std::filesystem::path output_,knobs_;
     inline static bool installed_{},tried_{};
     inline static std::uint64_t poll_frames_{},last_poll_qpc_{},last_poll_ticks_{};
@@ -836,6 +852,9 @@ private:
     }
     static void store(unsigned eye,const EyeView& v) noexcept { // under views_mutex_
         auto& ring=eye_records_[eye];auto* slot=&ring[0];
+        // 2026-11-28: the engine's frame stamp starts again with a level (DOTO sim: 19267 in the menu, 417 in the level). The ring replaces its
+        // lowest frame, so the old level's records kept three of the four slots and a frame's records never met its neighbours': cleared.
+        if(newest_eye_frame_[eye].load(std::memory_order_relaxed)>v.frame+1000u) {for(auto& o:ring) o.valid=false;newest_eye_frame_[eye].store(0,std::memory_order_release);frame_resets_.fetch_add(1,std::memory_order_relaxed);}
         for(auto& old:ring) {if(old.valid && old.frame==v.frame) {if(old.receipt && !v.receipt) return; slot=&old;break;} if(!old.valid || old.frame<slot->frame) slot=&old;}
         {const bool same_frame=slot->valid && slot->frame==v.frame,changed=!same_frame || !near16(slot->m[2],v.m[2]);
          if(changed) rec_ver_[v.frame&7].fetch_add(1,std::memory_order_acq_rel);   // v1366: cached Views of this frame are rebuilt (cached_views)
@@ -1290,12 +1309,12 @@ private:
         const unsigned kind=entry.kind.load(std::memory_order_relaxed);
         if(s && kind==cb2_kind && desc.ByteWidth>max_floats*4) {count(oversize);oversize_kb_[std::min<UINT>(desc.ByteWidth/1024,16u)].fetch_add(1,std::memory_order_relaxed);}
         else if(s && kind==cb2_kind) {
-            Shadow& sh=s->shadow(r);sh.buffer=r;sh.size=desc.ByteWidth;std::memcpy(sh.data,data,desc.ByteWidth);count(shadow_writes);
+            Shadow& sh=s->shadow(r);sh.buffer=r;sh.size=desc.ByteWidth;sh.epoch=epoch_.load(std::memory_order_relaxed);std::memcpy(sh.data,data,desc.ByteWidth);count(shadow_writes);
         } else if(s && kind==view_kind && secondary_job()) {   // v1259: a secondary pass's per-view constants name no eye view
             s->view=View{};s->view_valid=false;s->view_buffer=nullptr;s->view_frame=0;s->view_job=0;secondary_writes_.fetch_add(1,std::memory_order_relaxed);
         } else if(s && kind==view_kind) {
             View view{};const bool valid=classify(static_cast<const float*>(data),desc.ByteWidth,view);
-            count(view_writes);s->view=view;s->view_valid=valid;if(valid) buffer_views_.store(r,view); /* v1193 */ s->view_buffer=valid?r:nullptr; /* v1194 */ s->view_frame=valid?view.frame:newest_frame_.load(std::memory_order_acquire);
+            count(view_writes);s->view=view;s->view_valid=valid;s->view_epoch=epoch_.load(std::memory_order_relaxed);if(valid) buffer_views_.store(r,view); /* v1193 */ s->view_buffer=valid?r:nullptr; /* v1194 */ s->view_frame=valid?view.frame:newest_frame_.load(std::memory_order_acquire);
             s->view_job=0;if(const auto source=pass_source_.load(std::memory_order_relaxed)) s->view_job=source().job; // v1199
             if(valid) entry.misses.store(matched,std::memory_order_relaxed);
             else if(entry.misses.fetch_add(1,std::memory_order_relaxed)==15) entry.kind.store(ignored_kind,std::memory_order_relaxed);
@@ -1336,7 +1355,7 @@ private:
         const auto rig_early=[](unsigned why) noexcept {if(alternate() && RigMask::draw_is_rig() && RigMask::target_wanted()) alt_rig_early_[why].fetch_add(1,std::memory_order_relaxed);};
         if(secondary_job()) {rig_early(0);secondary_draws_.fetch_add(1,std::memory_order_relaxed);secondary_eye_draws_[borrowed_eye_.load(std::memory_order_relaxed)%3u].fetch_add(1,std::memory_order_relaxed);return false;}   // v1259: a secondary pass's draw: the engine's rows
         const Shadow* sh=s.cb[1]?&s.shadow(s.cb[1]):nullptr;
-        if(!sh || sh->buffer!=s.cb[1]) {if(s.cb[1]) learn(s.cb[1],cb2_kind);count(no_shadow);rig_early(1);if(alternate() && RigMask::draw_depth() && !RigMask::draw_is_rig()) depth_unread_[1].fetch_add(1,std::memory_order_relaxed);return false;}
+        if(!sh || sh->buffer!=s.cb[1] || sh->epoch!=epoch_.load(std::memory_order_relaxed)) {if(s.cb[1]) learn(s.cb[1],cb2_kind);count(no_shadow);rig_early(1);if(alternate() && RigMask::draw_depth() && !RigMask::draw_is_rig()) depth_unread_[1].fetch_add(1,std::memory_order_relaxed);return false;}
         // v1040: no previous rows and no weapon placement: the draw ends in no_rows below whatever the view says. Skip the view lookup,
         // the pass callback and the row gather (the b1 agree/untagged diagnostics no longer count these draws).
         const bool one_view_place=alt_weapon_place.load(std::memory_order_relaxed) && alternate() && mode_.load(std::memory_order_relaxed)>=1; // v1191
@@ -1401,7 +1420,7 @@ private:
         count(motion);if(have_prev) std::memcpy(engine,prev,64);
         const float near_w=weapon_draw::Place::near_w.load(std::memory_order_relaxed);
         const bool near_draw=cur[15]>0.01f && cur[15]<near_w;
-        if(near_draw) weapon_perf::near_draw();   // v1283 (A1): near draws per render
+        if(near_draw) {weapon_perf::near_draw();session_why(4);}   // v1283 (A1): near draws per render
         const bool alt=alternate(); // v1151: the held-weapon placement is a paired-mode binder; alternate draws take the general path
         // v1238 (user v1235: carried props unstable while moving; status SHADOWS_DYNAMIC near 870k, matched 0): a held thing's shadow-map draws were
         // left at the engine's physics pose, so its shadow (on the hand, the body, the thing itself) moved against the placed thing with every
@@ -1416,7 +1435,7 @@ private:
                 const weapon_draw::Mat vp=weapon_draw::widen(lvp);float placed[16],unused[16];bool own=false;
                 const auto r=weapon_draw::Place::place_one_view(vp,vp,cur,placed,unused,own,nullptr,draw_key(s,*sh));
                 shadow_place_[r.side>=0?1:r.near_side>=0?2:0].fetch_add(1,std::memory_order_relaxed);
-                if(r.side>=0) {weapon_perf::placed_draw();return bind_pool(c,s,*sh,placed,nullptr);}
+                if(r.side>=0) {weapon_perf::placed_draw();return bind_pool(c,s,*sh,placed,nullptr,&r);}
             } else shadow_place_[3].fetch_add(1,std::memory_order_relaxed);
         }
         // v1162: a rig draw (rig_mask.hpp: binds an arm/body skin buffer) keeps the engine's own rows in alternate mode: the mod re-poses
@@ -1508,7 +1527,7 @@ private:
                     // and absent from the target while the body was held - the warp tore them apart). The target gets the placed rows.
                     if(held_mask.load(std::memory_order_relaxed) && !RigMask::draw_is_held() && !RigMask::draw_is_rig()) {alt_held_by_place_[0].fetch_add(1,std::memory_order_relaxed);RigMask::mark_held();if(RigMask::draw_is_held()) alt_held_by_place_[1].fetch_add(1,std::memory_order_relaxed);}
                     if(RigMask::target_wanted()) target_dual(s,sh,placed,&view,false,true); // v1199: the placed rows, both hypotheses (counted above)
-                    if(!bind_pool(c,s,*sh,placed,have_prev?placed_prev:nullptr)) return false;
+                    if(!bind_pool(c,s,*sh,placed,have_prev?placed_prev:nullptr,&r)) return false;
                     count(view.eye?fixed_r:fixed_l);return true;
                 }
                 certainty(cert_placement,cert_na); // v1201: certain view, not a held thing's part
@@ -1569,6 +1588,7 @@ private:
                 }
                 if(timed) count(weapon_ticks,(__rdtsc()-started)*16);
                 if(r.hint>=0) weapon_pass_matched_[pass_index].fetch_add(1,std::memory_order_relaxed);
+                if(r.stage==weapon_draw::no_views) session_why(5); else if(r.side>=0) {session_why(6);if(r.body) session_why(7);}
                 if(r.stage) {count(static_cast<Counter>(weapon_stage+r.stage));if(r.hint>=0) weapon_skip_side_[static_cast<unsigned>(r.hint)][r.stage].fetch_add(1,std::memory_order_relaxed);}
                 if(weapon_probe_on_.load(std::memory_order_relaxed) && have_view && (r.stage || cur[15]<1.5f)) probe_draw(view,cur,*sh,s,r);
                 if(r.side>=0) {
@@ -1584,7 +1604,7 @@ private:
                     weapon_pass_side_[static_cast<unsigned>(r.side)][pass_index].fetch_add(1,std::memory_order_relaxed);
                     weapon_placed_side_[static_cast<unsigned>(r.side)].fetch_add(1,std::memory_order_relaxed);
                     if(r.alt) weapon_alt_side_[static_cast<unsigned>(r.side)].fetch_add(1,std::memory_order_relaxed);
-                    if(!bind_pool(c,s,*sh,placed,placed_prev)) return false;
+                    if(!bind_pool(c,s,*sh,placed,placed_prev,&r)) return false;
                     count(r.eye?fixed_r:fixed_l);
                     return true;
                 }
@@ -1644,7 +1664,30 @@ private:
     }
     // The shadowed cb2 with its previous rows (and, for a placed weapon, its current rows) replaced, in the context's pool buffer.
     // A current-only layout has no previous rows: `prev_rows` may be null and scatter writes nothing there.
-    static bool bind_pool(ID3D11DeviceContext* c,ContextState& s,const Shadow& sh,const float* cur_rows,const float* prev_rows) noexcept {
+public:   // reflect_rows: tests/object_motion_check.cpp
+    // 2026-11-28 (user, DOTO headset v145838: "the Voltaic on the right forearm is still in the wrong place: just mirror the native left forearm's
+    // position"): a rotation cannot mirror a one-sided gun (v145821-v145827 turned it z180 and shifted it 19 mm: the right place for its body,
+    // the wrong side for its rail and bracer). A draw placed through a reflected target (Result::reflect) gets the rest of its model state
+    // reflected the same way: the model rows the vertex shader takes world normals, tangents and position from (cb_modelmatrix * q) and the
+    // material's own mirrored-model sign (cb_modelmtxinverted, the pixel shader's +1/-1 on the normal map's Y, negated); DrawScope flips the
+    // rasterizer's front face around the draw and gives the pixel shader the same copy. Shaders without those rows (depth, shadow) need none.
+    static void reflect_rows(std::uint64_t mirror,const weapon_draw::Mat& q,UINT size,float* out) noexcept {
+        tl_reflected_=true;mirror_stats_[0].fetch_add(1,std::memory_order_relaxed);
+        if(!(mirror&(1ull<<63))) {mirror_stats_[1].fetch_add(1,std::memory_order_relaxed);return;}   // no record of the shader's rows
+        const unsigned rows[3]={static_cast<unsigned>(mirror&255),static_cast<unsigned>(mirror>>8&255),static_cast<unsigned>(mirror>>16&255)};
+        if(rows[0]!=absent && rows[1]!=absent && rows[2]!=absent && (std::max({rows[0],rows[1],rows[2]})+1)*16<=size) {
+            double m[3][4];for(unsigned r=0;r<3;++r) for(unsigned k=0;k<4;++k) m[r][k]=out[rows[r]*4+k];
+            for(unsigned r=0;r<3;++r) for(unsigned k=0;k<4;++k) {
+                double v=m[r][3]*q[static_cast<std::size_t>(12+k)];for(unsigned j=0;j<3;++j) v+=m[r][j]*q[static_cast<std::size_t>(j*4+k)];
+                out[rows[r]*4+k]=static_cast<float>(v);
+            }
+            mirror_stats_[2].fetch_add(1,std::memory_order_relaxed);
+        }
+        const unsigned sign=static_cast<unsigned>(mirror>>32&0xffff);
+        if(sign!=0xffff && sign%4==0 && sign+4<=size) {out[sign/4]=-out[sign/4];mirror_stats_[3].fetch_add(1,std::memory_order_relaxed);}
+    }
+private:
+    static bool bind_pool(ID3D11DeviceContext* c,ContextState& s,const Shadow& sh,const float* cur_rows,const float* prev_rows,const weapon_draw::Result* by=nullptr) noexcept {
         const unsigned t=s.type;
         if(!map_[t] || !unmap_[t] || !set_cb_[t] || (!s.pool && !make_pool(c,s))) return false;
         D3D11_MAPPED_SUBRESOURCE m{};
@@ -1652,6 +1695,7 @@ private:
         auto* out=static_cast<float*>(m.pData);std::memcpy(out,sh.data,sh.size);
         if(cur_rows) scatter_cur(s.layout,cur_rows,out);
         scatter(s.layout,prev_rows,out);
+        if(cur_rows && by && by->reflect) reflect_rows(s.mirror,by->q,sh.size,out);
         unmap_[t](c,s.pool,0);
         // The census must know the pool buffer is now at VS b2 (the draw hook's restore below reports the game's buffer again).
         if(const auto observe=wide_direct_cb_observer.load(std::memory_order_relaxed)) observe(c,2,1,&s.pool);
@@ -1725,13 +1769,33 @@ public:
     static bool draw_unread() noexcept {return tl_unread_;}
     inline static thread_local bool tl_placed_{};   // v1307: this draw was placed in a hand (a held thing's draw, any pass)
     static bool draw_placed() noexcept {return tl_placed_;}
+    inline static thread_local bool tl_reflected_{};   // 2026-11-28: this draw's rows were placed through a reflection (reflect_rows)
+    // [reflected draws, no shader record, model rows rewritten, mirrored sign negated, front face flipped, flip failed, pixel shader given the copy,
+    // pixel shader b2 another buffer]
+    inline static std::array<std::atomic<std::uint64_t>,8> mirror_stats_{};
+    static bool mirror_ready() noexcept {return mirror_fn_!=nullptr;}   // the proxy records the rows a reflected draw needs
+    // 2026-11-28 sim diagnostics (diagnostics on): where this session's draws leave the path, reset at each StartProbe (the DOTO sim's gameplay
+    // session is a second session in the same process). [object motion off, no context slot, no VS layout, prepared, near, no_views, placed,
+    // of them on the body side (belt items, hip guns, parked copies)]
+    inline static std::array<std::atomic<std::uint64_t>,8> session_why_{};inline static std::atomic<std::uint64_t> frame_resets_{};
+    static void session_why(unsigned i) noexcept {if(weapon_perf::enabled()) session_why_[i].fetch_add(1,std::memory_order_relaxed);}
+    static void session_begin() noexcept {for(auto& c:session_why_) c.store(0,std::memory_order_relaxed);}
+    static std::string mirror_json() {std::string o="[";for(unsigned i=0;i<mirror_stats_.size();++i) o+=(i?",":"")+std::to_string(mirror_stats_[i].load());return o+"]";}
     // v1317: the VS this context draws with has a reflected per-instance layout (ObjectMotion can read and retarget its rows); after DrawScope
     static bool draw_has_layout(ID3D11DeviceContext* c) noexcept {const ContextState* s=state(c);return s && s->layout;}
 private:
     static ContextState* before(ID3D11DeviceContext* c) noexcept {
-        tl_unread_=false;tl_placed_=false;
-        if(!on()) return nullptr;
+        tl_unread_=false;tl_placed_=false;tl_reflected_=false;
+        if(!on()) {session_why(0);return nullptr;}
         ContextState* s=state(c);
+        if(s) {   // 2026-11-28: what this context bound while the hooks were off (between sessions) is unknown: forget it until bound again
+            const unsigned ep=epoch_.load(std::memory_order_relaxed);
+            if(s->vs_epoch!=ep) {s->vs=nullptr;s->layout=0;s->mirror=0;}
+            if(s->cb_epoch[0]!=ep) s->cb[0]=nullptr;
+            if(s->cb_epoch[1]!=ep) s->cb[1]=nullptr;
+            if(s->view_epoch!=ep) s->view_valid=false;
+        }
+        if(!s || !s->layout) session_why(s?2u:1u); else session_why(3);
         if(!s || !s->layout) {if(s && alternate() && RigMask::draw_is_rig() && RigMask::target_wanted()) alt_rig_early_[3].fetch_add(1,std::memory_order_relaxed);if(s && alternate() && RigMask::draw_depth() && !RigMask::draw_is_rig()) {depth_unread_[0].fetch_add(1,std::memory_order_relaxed);note_unread_vs(s->vs);tl_unread_=true;}return nullptr;}   // v1295: rig_no_retarget[3]
         const auto t=__rdtsc();
         const bool bound=prepare(c,*s);
@@ -1744,7 +1808,8 @@ private:
         ctx_probe::note(c,ctx_probe::Kind::set_vs,_ReturnAddress());
         // Bookkeeping first (every call, including one the wide filter elides), then the filter on the forwarded arguments.
         const bool skip=observe_then_filter([&] {
-            if(ContextState* s=state(c);s && vs!=s->vs) {s->vs=vs;s->layout=vs?layout_(vs):0;}
+            const unsigned ep=epoch_.load(std::memory_order_relaxed);
+            if(ContextState* s=state(c);s && (vs!=s->vs || s->vs_epoch!=ep)) {s->vs=vs;s->layout=vs?layout_(vs):0;s->mirror=vs && s->layout && mirror_fn_?mirror_fn_(vs):0;s->vs_epoch=ep;}
         },[&] {
             const auto filter=wide_vs_filter.load(std::memory_order_relaxed);
             return filter && filter(c,vs,classes,n);
@@ -1759,7 +1824,7 @@ private:
         for(UINT i=0;i<n;++i) if(start+i==1 || start+i==2) {
             ID3D11Buffer* b=buffers && !(first && first[i])?buffers[i]:nullptr;
             if(start+i==1 && b && b!=s->cb[0] && !learned(b)) learn(b,view_kind);
-            s->cb[start+i-1]=b;
+            s->cb[start+i-1]=b;s->cb_epoch[start+i-1]=epoch_.load(std::memory_order_relaxed);
         }
     }
     template<int I> static void STDMETHODCALLTYPE set_cb_hook(ID3D11DeviceContext* c,UINT start,UINT n,ID3D11Buffer* const* buffers) {
@@ -2128,6 +2193,11 @@ private:
         for(unsigned i=0;i<ticks;++i) json<<",\""<<names[i]<<"\":"<<stats_[i].load();
         json<<",\"weapon_us_per_present\":"<<weapon_us<<",\"weapon_mode\":"<<weapon_mode_.load()<<",\"held_placing\":"<<(held_placing_.load()?1:0)<<",\"weapon_published\":"<<weapon_draw::Place::published()
             <<",\"weapon_status\":"<<weapon_status_json();
+        {unsigned used=0;for(const auto& k:context_keys_) if(k.load(std::memory_order_relaxed)) ++used;   // 2026-11-28 sim diagnostics
+         json<<",\"session_draws\":[";for(unsigned i=0;i<session_why_.size();++i) json<<(i?",":"")<<session_why_[i].load();
+         json<<"],\"session_draws_fields\":\"off,no_context_slot,no_vs_layout,prepared,near,no_views,placed,placed_body\",\"contexts_used\":"<<used<<",\"context_slots\":"<<context_slots
+             <<",\"eye_views\":["<<(eye_views_[0].load()?1:0)<<','<<(eye_views_[1].load()?1:0)<<"],\"alt_view\":"<<(alt_view_.load()?1:0)
+             <<",\"hook_epoch\":"<<epoch_.load()<<",\"reenables\":"<<reenables_.load()<<",\"frame_resets\":"<<frame_resets_.load();}
         json<<",\"record_views\":["<<record_views_[0].load()<<','<<record_views_[1].load()<<']'; // v1226: right-eye views built from the eye's record [built, refused: same VP as the other eye]
         json<<",\"b1_eye_mode\":"<<(b1_eye_on_.load()?1:0)<<",\"taa_b1\":\""; // v950: eyes' TAA b1; sampled draws' VS b1 "buffer:own L/own R/fallback"
         for(unsigned e=0;e<2;++e) for(const auto& p:taa_b1_[e]) json<<(e?'R':'L')<<std::hex<<reinterpret_cast<std::uintptr_t>(p.load())<<std::dec<<' ';
@@ -2152,18 +2222,54 @@ public:
     class DrawScope {
     public:
         // v1210: a draw hook entered from inside another one (RigMask::nested_draw) is the same draw: the outer scope already bound its rows
-        explicit DrawScope(ID3D11DeviceContext* c) noexcept:c_(c),nested_(RigMask::nested_draw()),s_(installed_ && !nested_?before(c):nullptr) {}
+        explicit DrawScope(ID3D11DeviceContext* c) noexcept:c_(c),nested_(RigMask::nested_draw()),s_(installed_ && !nested_?before(c):nullptr) {if(s_ && tl_reflected_) mirror_begin();}
         ~DrawScope() {
             if(nested_) return;
             SkinMotion::restore(c_); // v1182: the engine's previous palette at t0 again
             if(!s_) return;
+            if(mirrored_) mirror_end();
             if(const auto observe=wide_direct_cb_observer.load(std::memory_order_relaxed)) observe(c_,2,1,&s_->cb[1]);
             set_cb_[s_->type](c_,2,1,&s_->cb[1]);
         }
         DrawScope(const DrawScope&)=delete;
         DrawScope& operator=(const DrawScope&)=delete;
     private:
+        // 2026-11-28 (reflect_rows): a reflected draw's triangles wind the other way, so the front face flips (FrontCounterClockwise toggled: culling
+        // and SV_IsFrontFace see the mirrored mesh as the engine sees the original), and its pixel shader reads the reflected copy at b2 too when it
+        // shares the vertex shader's per-instance buffer (it does for every material layout in the shipped cache). Both are restored after the
+        // draw and every replay of it (the rig mask's run inside this scope).
+        void mirror_begin() noexcept {
+            mirrored_=true;
+            c_->RSGetState(&rs_);
+            if(ID3D11RasterizerState* f=flipped_state(c_,rs_)) {c_->RSSetState(f);flipped_=true;mirror_stats_[4].fetch_add(1,std::memory_order_relaxed);}
+            else mirror_stats_[5].fetch_add(1,std::memory_order_relaxed);
+            c_->PSGetConstantBuffers(2,1,&ps_b2_);
+            if(ps_b2_ && ps_b2_==s_->cb[1] && s_->pool) {c_->PSSetConstantBuffers(2,1,&s_->pool);ps_given_=true;mirror_stats_[6].fetch_add(1,std::memory_order_relaxed);}
+            else mirror_stats_[7].fetch_add(1,std::memory_order_relaxed);
+        }
+        void mirror_end() noexcept {
+            if(ps_given_) c_->PSSetConstantBuffers(2,1,&ps_b2_);
+            if(ps_b2_) ps_b2_->Release();
+            if(flipped_) c_->RSSetState(rs_);
+            if(rs_) rs_->Release();
+        }
+        // The engine's state (null = the default) with the front face flipped; the device returns one object per description, kept per thread
+        static ID3D11RasterizerState* flipped_state(ID3D11DeviceContext* c,ID3D11RasterizerState* rs) noexcept {
+            D3D11_RASTERIZER_DESC d{D3D11_FILL_SOLID,D3D11_CULL_BACK,FALSE,0,0.f,0.f,TRUE,FALSE,FALSE,FALSE};
+            if(rs) rs->GetDesc(&d);
+            d.FrontCounterClockwise=!d.FrontCounterClockwise;
+            ID3D11Device* dev{};c->GetDevice(&dev);if(!dev) return nullptr;
+            dev->Release();   // the context holds the device
+            struct Entry {ID3D11Device* dev{};D3D11_RASTERIZER_DESC desc{};ID3D11RasterizerState* state{};};
+            static thread_local std::array<Entry,8> cache{};static thread_local unsigned next{};
+            for(const auto& e:cache) if(e.state && e.dev==dev && !std::memcmp(&e.desc,&d,sizeof d)) return e.state;
+            ID3D11RasterizerState* made{};
+            if(FAILED(dev->CreateRasterizerState(&d,&made)) || !made) return nullptr;
+            Entry& e=cache[next++&7u];if(e.state) e.state->Release();   // ponytail: 8 states a thread; a ninth evicts the oldest
+            e={dev,d,made};return made;
+        }
         ID3D11DeviceContext* c_;bool nested_;ContextState* s_;
+        bool mirrored_{},flipped_{},ps_given_{};ID3D11RasterizerState* rs_{};ID3D11Buffer* ps_b2_{};
     };
 };
 inline weapon_draw::Snap<ObjectMotion::HeldSnap> ObjectMotion::held_{};
@@ -2184,7 +2290,7 @@ inline std::array<ObjectMotion::Mirror,8> ObjectMotion::mirrors_{};
 // that saw a near weapon draw with how many of them were placed (per hand). "near" is the count of candidate draws, not a rejection count.
 inline std::string ObjectMotion::weapon_status_json() {
     std::ostringstream out;
-    out<<"{\"published\":["<<weapon_draw::Place::published(0)<<','<<weapon_draw::Place::published(1)<<']'
+    out<<"{\"published\":["<<weapon_draw::Place::published(0)<<','<<weapon_draw::Place::published(1)<<']'<<",\"mirror\":"<<mirror_json()   // 2026-11-28
        <<",\"placed\":["<<weapon_placed_side_[0].load(std::memory_order_relaxed)<<','<<weapon_placed_side_[1].load(std::memory_order_relaxed)<<']'
        <<",\"alt\":["<<weapon_alt_side_[0].load(std::memory_order_relaxed)<<','<<weapon_alt_side_[1].load(std::memory_order_relaxed)<<']'
        <<",\"prev\":["<<placed_prev_[0].load(std::memory_order_relaxed)<<','<<placed_prev_[1].load(std::memory_order_relaxed)<<']' // v1218: [submitted previous proven, camera-only]

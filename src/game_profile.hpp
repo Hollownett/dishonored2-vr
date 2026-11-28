@@ -29,6 +29,8 @@ inline constexpr const char* sword_copy_def = "models/campaign/dlc01/bank/midnig
 // The grenade Throw frame keeps the launch point 0x20 bytes past the velocity the mod's setter hook receives (D2). DOTO's Throw keeps
 // it 0x10 bytes before (native_grenade_throw.hpp): the hand-throw rewrite stays off until that frame is confirmed.
 inline constexpr bool grenade_spawn_follows_velocity = false;
+inline constexpr bool has_foresight = true;
+inline constexpr const char* wrist_energy_meter = "_masterHUD._artefactMeter";   // 2026-11-27: DOTO hud.iggy hides _manaMeter at setup; Billie's charges live here   // 2026-11-27: Billie's Foresight (the prompt glyphs A/B/X/RT change meaning in its spirit)
 inline constexpr bool has_heart = false;   // 2026-11-26: DOTO has no Heart (native_gadget_drop.hpp): the body holsters' Heart pocket is off
 // The slash perform entry's stolen prologue (native_slash_scene_rate.hpp): DOTO 0x8d7ed0 = mov rax,rsp (3); push rsi (1);
 // sub rsp,0x90 (7) = 11 bytes, so MinHook copies 11. Its unwind info: prolog 11, 3 slots: UWOP_ALLOC_LARGE 0x90/8 at 11,
@@ -50,6 +52,11 @@ inline constexpr std::uintptr_t voltaic_comp_vtable = 0x1c45768, voltaic_decl_vt
 // Billie's own power components (read-only observer, native_power_observer.hpp) and the player-state ids it records (R2/R4 research;
 // DOTO ids >= 74 are +1 vs D2). 0xffffffff = no such state in this game.
 inline constexpr std::uintptr_t power_swapper_vtable = 0x1c44a18, power_theeye_vtable = 0x1c451a8, power_mimic_vtable = 0x1c44518;
+// 2026-11-27: the player controller's list of states that can be entered now (game +0x1f7618 -> +0x13a8 int ids, +0x13b0 count; the HUD's
+// "Despawn marker" prompt reads it at 0x4adfe0) and DespawnSwapper's id (101, entered only by ACTION_INTERACT, controller statesMapping[39])
+// 2026-11-27: arkCpntWeaponGaussGun's loaded-ammo entity (vslot 0x100 = 0x3c1980 keeps it here) and its current ammo entry (0x68f4a0 writes it)
+inline constexpr std::uintptr_t voltaic_loaded_ammo = 0x180, voltaic_ammo_entry = 0xa0;
+inline constexpr std::uintptr_t available_states_owner = 0x1f7618;inline constexpr std::uint32_t state_despawn_swapper = 101;
 inline constexpr std::uintptr_t hook_mine_equipment_vtable = 0x1c43928;   // arkCpntHookMineEquipment (R4 P2, RTTI)
 // The Hook Mine's lethal/non-lethal mode (R7, docs/doto-research/2026-11-25-R7-hook-mine-lethal.md): the mine weapon entity's arkCpntWeaponStates
 // (vtable below, found in the entity's component list at +0x270) m_currentStateIndex +0x20: 0 "non_lethal" (start), 1 "lethal"; +0x24 the pending
@@ -68,7 +75,23 @@ inline constexpr std::uintptr_t voltaic_entity_vtable = 0x1d0dd88;
 // v145744: idEntity spawn id and its flags byte (bit 0 hidden, bit 1 not presented), for new code that must not depend on a port rule
 inline constexpr std::uintptr_t entity_id_offset = 0xb0, entity_flags_offset = 0xd8;
 inline constexpr std::uintptr_t entity_model_offset = 0xf8;   // v145773: the entity's render model (offsets.json entity map 0xf0 -> 0xf8)
+inline constexpr std::uintptr_t entity_bind_list = 0xb8;      // v145814: the entity's bind children (idList: data, packed count +8; idEntity ctor +0xb0 -> +0xb8)
 inline constexpr std::uintptr_t entity_bind_offset = 0x368;   // v145747: the entity's arkCpntReferenceFrame (D2 +0x358; combat-port.md 8.2)
+// v1522: the Hook Mine component's ghost handle (Placeable update 0x49f5db), the throwable's stuck bit (stick 0x515bcd: comp+0x43c |= 0x40)
+inline constexpr std::uintptr_t mine_ghost_handle = 0x178, mine_stuck_offset = 0x43c; inline constexpr unsigned mine_stuck_bit = 0x40;
+// v145824 (static RE, D2 0x451430 = DOTO 0x49f030, both decl = comp+8): range = [decl+0x2b0] + scale*[decl+0x2b4], cone = scale*[decl+0x2b8]
+// (D2 +0x230/+0x234/+0x238: the decl grew by 0x80). Not read live yet: values outside 1-50 m / 2-180 deg keep the feet rule (native_gadget_drop.hpp).
+inline constexpr std::uintptr_t placeable_reach_decl = 0x2b0;
+// v145824: the entity's spawn name (char*; idEntity ctor 0x8e2390 builds its idStr at +0x28, D2 0x874c50 at +0x20). Static RE, not read live yet.
+inline constexpr std::uintptr_t entity_spawn_name = 0x28;
+// v145832 (Fable 5.2 design): the Placeable's sensor acquisition (update 0x49f480 calls it first; the Hook Mine's slot-0x190 override 0x3b1b80 wraps it)
+inline constexpr std::uintptr_t placeable_acquire_rva = 0x49ec20;
+// v145835 (Fable 5.2): idEntity SetModel by name, vtable 0x1d0dd88 slot +0x68 (the game's FindModel(name,1,1) at game vtable +0x98, then the
+// swap 0x8e9620(ent, model, 1, 1)): the belt stand-in's model and the blade copy's.
+inline constexpr std::uintptr_t entity_set_model_by_name = 0x8e90b0;
+// The blade copy def shows the Twin-bladed Knife whatever Billie holds (user: "the thrown sword shows a void blade; it should be the steel blade
+// of the current player sword"): a copy takes the model the player's own sword def names (held_copy::player_weapon_model).
+inline constexpr bool sword_copy_takes_player_model = true;
 // v145745: the Gauss charge (static RE, release 0x8d0bc0 / fire 0x3c1d70 / rebuild 0x68cf80): overcharged byte (charged = voltaic_configure_from),
 // the component flags byte and its charged-mode bit (the charge upgrade owned for the ammo in use)
 inline constexpr std::uintptr_t voltaic_shot_overcharged = 0xe1, voltaic_charge_flags = 0xc8; inline constexpr unsigned voltaic_charge_bit = 4;
@@ -89,6 +112,8 @@ inline constexpr bool billie_avatar = false;
 inline constexpr unsigned note_hand_first_character = 0, note_hand_character_end = 2;   // Corvo (0), Emily (1)
 inline constexpr const char* sword_copy_def = "models/campaign/dunwall/midnightassets/sword_player_midnight.def";
 inline constexpr bool grenade_spawn_follows_velocity = true;
+inline constexpr bool has_foresight = false;
+inline constexpr const char* wrist_energy_meter = "_masterHUD._manaMeter";
 inline constexpr bool has_heart = true;    // the Heart (heart.inventoryitem): the body holsters' chest pocket (holster_rig.hpp)
 // D2 0x86cbf0: mov rax,rsp (3); push rsi (1); sub rsp,0x60 (4) = 8 bytes; UWOP_ALLOC_SMALL 0x60 at 8, UWOP_PUSH_NONVOL rsi at 4.
 inline constexpr double player_blade_length = 0.65;   // Corvo/Emily's sword (its bbox)
@@ -99,6 +124,8 @@ inline constexpr bool ranged_player_weapon_is_voltaic = false;   // the pistol a
 inline constexpr bool bind_any_arm_joint = false;   // D2: hand attachment 59 (and a forearm helper) only, as since v1319
 inline constexpr std::uintptr_t voltaic_comp_vtable = 0, voltaic_decl_vtable = 0;
 inline constexpr std::uintptr_t power_swapper_vtable = 0, power_theeye_vtable = 0, power_mimic_vtable = 0;
+inline constexpr std::uintptr_t voltaic_loaded_ammo = 0, voltaic_ammo_entry = 0;
+inline constexpr std::uintptr_t available_states_owner = 0;inline constexpr std::uint32_t state_despawn_swapper = 0xffffffffu;
 inline constexpr std::uintptr_t hook_mine_equipment_vtable = 0;
 inline constexpr std::uintptr_t weapon_states_vtable = 0, entity_components_offset = 0, weapon_state_current = 0, weapon_state_pending = 0;
 inline constexpr bool gadget_mode_switch = false;  // D2's stun mine / spring razor have no modes
@@ -109,7 +136,19 @@ inline constexpr std::uint32_t state_choke = 41, state_use_power = 63, state_cha
 inline constexpr std::uintptr_t voltaic_entity_vtable = 0;
 inline constexpr std::uintptr_t entity_id_offset = 0xa8, entity_flags_offset = 0xd0;
 inline constexpr std::uintptr_t entity_model_offset = 0xf0;
+inline constexpr std::uintptr_t entity_bind_list = 0xb0;
 inline constexpr std::uintptr_t entity_bind_offset = 0x358;
+// v1522: the Placeable's ghost handle (0x451a07), the throwable's stuck bit (stick 0x4c6e51: comp+0x438 |= 0x80)
+inline constexpr std::uintptr_t mine_ghost_handle = 0x1a0, mine_stuck_offset = 0x438; inline constexpr unsigned mine_stuck_bit = 0x80;
+// v1523: the Placeable's check 0x451430 (decl = comp+8): |hit-eye| <= decl+0x230 + decl+0x234, angle(eye->hit, view forward) <= decl+0x238 degrees
+inline constexpr std::uintptr_t placeable_reach_decl = 0x230;
+// v1524: the entity's spawn name (char*, tools/entities.py E_NAME; the idStr the idEntity ctor 0x874c50 builds at +0x20)
+inline constexpr std::uintptr_t entity_spawn_name = 0x20;
+// v1528 (Fable 5.2 design): the Placeable's sensor acquisition (update 0x4518b0 calls it first; true skips the range/cone check 0x451430)
+inline constexpr std::uintptr_t placeable_acquire_rva = 0x451040;
+// v1530 (Fable 5.2): idEntity SetModel by name, vtable 0x1c87d58 slot +0x68 (FindModel at [0x39a5290] vtable +0x98, then 0x87bcb0(ent, model, 1))
+inline constexpr std::uintptr_t entity_set_model_by_name = 0x87b720;
+inline constexpr bool sword_copy_takes_player_model = false;   // the copy def shows sword_player.md6, the player's own sword
 inline constexpr std::uintptr_t voltaic_shot_overcharged = 0, voltaic_charge_flags = 0; inline constexpr unsigned voltaic_charge_bit = 0;
 inline constexpr bool displaced_sword_stows = false;
 inline constexpr const char* voltaic_copy_def = nullptr;

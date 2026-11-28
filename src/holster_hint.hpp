@@ -10,17 +10,30 @@
 #include <optional>
 
 namespace d2vr {
-struct HolsterHint {Vec3 centre{};float strength{};bool inside{};HolsterPlace place{};};
+// 2026-11-28 (user: "make belt icons slot relative: on a hip a gun icon, on the heart a heart icon, on belt items one mine/grenade icon")
+enum class HintIcon : unsigned char {gadget,gun,heart};
+struct HolsterHint {Vec3 centre{};float strength{};bool inside{};HolsterPlace place{};HintIcon icon{};};
 namespace holster_hint {
 constexpr double approach_scale=2.2;
+// What the slot gives or takes for this hand: a hand putting something back shows that thing (a mine stowed at a hip goes to the belt),
+// an empty hand shows what the place holds (hip: its gun, the pocket: the Heart, a pouch: its gadget).
+inline HintIcon icon_for(HolsterPlace p,HeldKind held) noexcept {
+    switch(held) {
+        case HeldKind::gadget: return HintIcon::gadget;
+        case HeldKind::heart: return HintIcon::heart;
+        case HeldKind::gun: return HintIcon::gun;
+        default: return p==HolsterPlace::hip_left || p==HolsterPlace::hip_right?HintIcon::gun:p==HolsterPlace::heart_pocket?HintIcon::heart:HintIcon::gadget;
+    }
+}
 // Which places a hand holding `held` can use: the same table as HolsterRig::classify (sword: shoulders, gun: hips, gadget / Heart: any,
 // empty: pouches and the pocket), narrowed by what is switched on. Swords get no hint (the shoulder is behind the head).
-inline bool usable(HeldKind held,HolsterPlace p,bool stow_on,bool heart_on,bool draw_on,bool have_pouch_item) {
+// gun_hip: the hip a gun goes to (0 left, 1 right: the gun hand's own side, dxgi_probe active_hip_side).
+inline bool usable(HeldKind held,HolsterPlace p,bool stow_on,bool heart_on,bool draw_on,bool have_pouch_item,unsigned gun_hip=0) {
     const bool shoulder=p==HolsterPlace::shoulder_left || p==HolsterPlace::shoulder_right;
     const bool hip=p==HolsterPlace::hip_left || p==HolsterPlace::hip_right;
     const bool pouch=p==HolsterPlace::pouch_left || p==HolsterPlace::pouch_right;
     switch(held) {
-        case HeldKind::gun: return p==HolsterPlace::hip_left;   // the gun holster is the left hip (GunGrip, the drawn hip copy)
+        case HeldKind::gun: return gun_hip<2 && p==(gun_hip==1?HolsterPlace::hip_right:HolsterPlace::hip_left);   // 2 = its hip is full   // the gun hand's own hip (GunGrip, the drawn hip copy)
         case HeldKind::gadget: return stow_on && (pouch || hip);   // a mine / grenade goes back to the belt
         case HeldKind::heart: return heart_on && (p==HolsterPlace::heart_pocket || pouch);
         case HeldKind::empty: return draw_on && ((pouch && have_pouch_item) || (p==HolsterPlace::heart_pocket && heart_on));
@@ -46,26 +59,6 @@ std::optional<HolsterHint> pick(Vec3 hand,Centre centre,Radius radius,Usable usa
     }
     return best;
 }
-// A pouch: a rounded bag outline with a flap and a button, cream (gold when inside), alpha = strength. Straight alpha, sRGB.
-inline std::array<std::uint8_t,32*32*4> image(float strength,bool inside) {
-    std::array<std::uint8_t,32*32*4> px{};
-    const auto box=[](double x,double y,double cx,double cy,double hx,double hy,double r) {   // signed distance to a rounded box
-        const double qx=std::fabs(x-cx)-hx+r,qy=std::fabs(y-cy)-hy+r;
-        return std::hypot(std::max(qx,0.),std::max(qy,0.))+std::min(std::max(qx,qy),0.)-r;
-    };
-    for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
-        const double fx=x+.5,fy=y+.5;
-        const double bag=std::fabs(box(fx,fy,16,18,11,10,4))-1.3;                     // body outline
-        const double flap=std::fabs(box(fx,fy,16,11,11,3.2,2))-1.1;                    // flap across the top
-        const double button=std::hypot(fx-16,fy-15.5)-2.2;                             // the clasp
-        const double fill=box(fx,fy,16,18,11,10,4);                                    // faint inside so it reads on dark scenes
-        double a=std::clamp(.5-std::min({bag,flap,button}),0.,1.);
-        if(fill<0) a=std::max(a,.22);
-        const auto i=static_cast<std::size_t>((y*32+x)*4);
-        px[i]=inside?255:236;px[i+1]=inside?204:228;px[i+2]=inside?92:210;
-        px[i+3]=static_cast<std::uint8_t>(std::clamp(a*strength*255.,0.,255.));
-    }
-    return px;
-}
+// The image: slot_icon.hpp (2026-11-28; the pouch glyph that stood here for every place is gone).
 } // namespace holster_hint
 } // namespace d2vr

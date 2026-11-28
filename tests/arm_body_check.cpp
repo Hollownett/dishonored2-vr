@@ -63,7 +63,24 @@ int main() {
         assert(std::abs(2*std::acos(sw.w)-20*deg)<1e-6);
         assert(std::abs(2*std::acos(r::clavicle_swing({0,0,0},{.1,0,0},{.1,0,.01},20*deg).w)-std::atan2(.01,.1))<1e-6);
     }
-    // 3: elbow defaults down/out, rises overhead, palm-up turns it inward, no flip on a slow sweep, bounded step.
+    // 3b (default since 2026-11-28): the reference VRArmIK elbow: back and out, never forward, mirrored per side, down near full reach.
+    {
+        const Vec3 f{1,0,0},out{0,1,0},up{0,0,1};const double L=.62;
+        const auto show=[](const char* n,Vec3 p) {std::cout<<n<<" "<<p.x<<" "<<p.y<<" "<<p.z<<std::endl;};
+        const auto rest=r::boneworks_elbow_pole({.3,.1,-.4},f,out,up,L,0);show("rest",rest);
+        const auto front=r::boneworks_elbow_pole({.45,.05,0},f,out,up,L,0);show("front",front);
+        const auto high=r::boneworks_elbow_pole({.1,.1,.55},f,out,up,L,0);show("high",high);
+        const auto across=r::boneworks_elbow_pole({.3,-.3,-.1},f,out,up,L,0);show("across",across);
+        const auto straight=r::boneworks_elbow_pole({.6,.05,-.05},f,out,up,L,0);show("straight",straight);
+        const auto mirror=r::boneworks_elbow_pole({.3,-.1,-.4},f,out*-1,up,L,0);
+        assert(std::abs(mirror.x-rest.x)<1e-9 && std::abs(mirror.y+rest.y)<1e-9 && std::abs(mirror.z-rest.z)<1e-9);
+        for(const auto& p:{rest,front,high,across,straight}) assert(std::abs(d2vr::length(p)-1)<1e-9 && p.x<1e-6);   // never forward
+        assert(rest.x<-.6 && rest.y>-.05);   // a low hand tucks the elbow back at the side, never into the body
+        assert(front.y>.3 && high.y>.6);     // a raised hand swings it out
+        assert(straight.z<-.5);          // a straight arm hangs its elbow
+    }
+    // 3: (build/legacy-elbow-pole) elbow defaults down/out, rises overhead, palm-up turns it inward, no flip on a slow sweep, bounded step.
+    r::legacy_elbow_pole=true;
     {
         const Vec3 f{1,0,0},out{0,1,0},up{0,0,1};const double L=.62;
         const auto rest=r::boneworks_elbow_pole({.3,.1,-.4},f,out,up,L,0);

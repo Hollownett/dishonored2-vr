@@ -35,7 +35,9 @@ inline std::array<PlaceSpec,static_cast<std::size_t>(HolsterPlace::count)> defau
 }
 struct HolsterConfig {
     std::array<PlaceSpec,static_cast<std::size_t>(HolsterPlace::count)> places=holster_detail::default_places();
-    double pull_commit=.07,pull_seconds=1.2,cooldown=.6,stow_max_speed=1.0;
+    // v1516 (user, headset v1515: "a huge delay picking it up from the holster ... I just click, grab, and I pick it up"; all 7 cancelled draws
+    // held the grip with the hand 2-6 cm from where it closed, waiting): pull_commit 0 = the squeeze itself draws. > 0: the old squeeze-and-pull.
+    double pull_commit=0,pull_seconds=1.2,cooldown=.6,stow_max_speed=1.0;
 };
 // Lines `name fwd side up radius` (names: shoulder hip pouch heart_pocket; both sides of a pair), `#` comments, blank lines. Any bad line -> nullopt.
 inline std::optional<HolsterConfig> parse_holster_places(std::string_view text,const HolsterConfig& base) noexcept {
@@ -139,7 +141,9 @@ public:
         if(edge && draw_place && in.empty_hand && !in.suspended && !cooling(hand,in.now)) {
             out.place=in.place;
             if(!in.have_item) {out.empty=true;return out;}
-            d.armed=true;d.origin=in.hand;d.t0=in.now;d.place=in.place;out.armed=true;
+            out.armed=true;
+            if(!(cfg_.pull_commit>0)) {out.committed=true;cool_[hand]=in.now+cfg_.cooldown;return out;}   // v1516: drawn on the squeeze
+            d.armed=true;d.origin=in.hand;d.t0=in.now;d.place=in.place;
         }
         return out;
     }

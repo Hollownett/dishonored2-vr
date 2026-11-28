@@ -20,12 +20,14 @@ struct HwcSide {
     Vec3 vel[2]{};                  // m/s of each part
     bool has_forearm{};             // the other side's hand/weapon must not pass through this forearm
     HwcCapsule forearm{};           // taken as still (no velocity): a forearm pair moves only the hand/weapon side
+    bool forearm_weapon{};          // 2026-11-28: a gun worn on this forearm (DOTO's Voltaic): the forearm capsule is that gun, a weapon for clashes
 };
 struct HwcEvent { Vec3 point; Vec3 normal; double rel_speed{}; bool clash{}; };   // normal points side 0 -> side 1
 struct HwcResult {
     Vec3 correction[2]{};           // add to side 0 / side 1 hand (and its weapon); each <= max_correction
     bool contact{};
     bool forearm{};                 // the resolved pair involved a forearm (the hand/weapon side takes the whole correction)
+    bool weapons{};                 // the resolved pair is weapon against weapon (diagnostics)
     double depth{};
     std::optional<HwcEvent> event;  // first frame of a contact only (re-armed after rearm_seconds)
 };
@@ -33,7 +35,8 @@ struct HwcResult {
 class HandWeaponContact {
 public:
     static constexpr double max_correction=.05, rearm_seconds=.08, hysteresis=.001, clash_speed=1.5;
-    HwcResult update(const HwcSide (&s)[2],double dt) noexcept {
+    // weapon_pairs false (build/no-weapon-pair-collision): two weapons pass through each other (hands and forearms still meet them)
+    HwcResult update(const HwcSide (&s)[2],double dt,bool weapon_pairs=true) noexcept {
         HwcResult out;
         if(!finite_side(s[0]) || !finite_side(s[1]) || !std::isfinite(dt)) return out;   // NaN frame: ignored, state kept
         cooldown_=std::max(0.,cooldown_-std::max(0.,dt));
@@ -42,6 +45,7 @@ public:
         // part index: 0 hand, 1 weapon, 2 forearm. Forearm-vs-forearm is not a pair; every other side-0 x side-1 combo is.
         for(int i=0;i<3;++i) for(int j=0;j<3;++j) {
             if((i==2&&j==2) || !has_part(s[0],i) || !has_part(s[1],j)) continue;
+            if(!weapon_pairs && is_weapon(s[0],i) && is_weapon(s[1],j)) continue;
             const HwcCapsule& A=part_of(s[0],i);const HwcCapsule& B=part_of(s[1],j);
             Vec3 c0,c1;closest(A,B,c0,c1);
             const double pen=A.radius+B.radius-length(c1-c0);
@@ -49,6 +53,7 @@ public:
         }
         if(bi<0) {in_contact_=false;return out;}
         const bool fa=bi==2||bj==2;   // a forearm pair
+        out.weapons=is_weapon(s[0],bi) && is_weapon(s[1],bj);
         if(in_contact_ && std::fabs(best-last_depth_)<hysteresis) {   // resting: keep last correction
             out.correction[0]=last_[0];out.correction[1]=last_[1];out.contact=true;out.forearm=last_forearm_;out.depth=last_depth_;return out;
         }
@@ -62,7 +67,9 @@ public:
         last_[0]=out.correction[0];last_[1]=out.correction[1];last_depth_=best;last_forearm_=fa;
         if(!in_contact_ && cooldown_<=0) {
             const double rel=length(vel_of(s[0],bi)-vel_of(s[1],bj));
-            out.event=HwcEvent{(p0+p1)*.5,n,rel,s[0].weapon_is_blade && s[1].weapon_is_blade && bi==1 && bj==1 && rel>=clash_speed};
+            // 2026-11-28: a clash is a blade meeting any weapon (a sword on a pistol, a crossbow, a worn Voltaic), not only another blade
+            const bool blade=(bi==1 && s[0].weapon_is_blade) || (bj==1 && s[1].weapon_is_blade);
+            out.event=HwcEvent{(p0+p1)*.5,n,rel,is_weapon(s[0],bi) && is_weapon(s[1],bj) && blade && rel>=clash_speed};
             cooldown_=rearm_seconds;
         }
         in_contact_=true;
@@ -72,6 +79,7 @@ public:
 private:
     bool in_contact_{},last_forearm_{};double cooldown_{},last_depth_{};Vec3 last_[2]{};
     static bool has_part(const HwcSide& s,int k) noexcept {return k==0||(k==1&&s.has_weapon)||(k==2&&s.has_forearm);}
+    static bool is_weapon(const HwcSide& s,int k) noexcept {return k==1 || (k==2 && s.forearm_weapon);}
     static const HwcCapsule& part_of(const HwcSide& s,int k) noexcept {return k==2?s.forearm:s.part[k];}
     static Vec3 vel_of(const HwcSide& s,int k) noexcept {return k==2?Vec3{}:s.vel[k];}
     static bool finite_side(const HwcSide& s) noexcept {

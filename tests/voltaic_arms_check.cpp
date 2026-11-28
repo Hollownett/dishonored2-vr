@@ -17,8 +17,15 @@ struct Sim {
 };
 
 int main() {
-    {   // right hand's wheel brings the gun: right only
-        Sim s;s.commit(1);s.step(100);s.equip_gun();EXPECT(s.step(100)==2u);EXPECT(s.v.take_arrival()==2u);EXPECT(s.v.take_gain()==2u);
+    {   // v145818 default (keep_on_other): an arm keeps its forearm gun whatever its hand chooses next
+        Sim s;s.commit(1);s.step(100);s.equip_gun();EXPECT(s.step(100)==2u);
+        s.commit(0);EXPECT(s.step(1000)==3u);                                       // left chooses the gun too: both
+        s.commit(0);s.step(100);s.equip_other();EXPECT(s.step(100)==3u);EXPECT(s.v.keeps==1);   // left takes a mine: both keep their guns
+        s.commit(1);s.step(100);s.equip_other();EXPECT(s.step(2000)==3u);          // the right (a copy) chooses another power: still both
+        Sim r;r.commit(0);r.equip_gun();r.step();r.commit(0);r.step(100);r.equip_other();EXPECT(r.step(100)==1u);   // the only gun arm keeps it
+    }
+    {   // right hand's wheel brings the gun: right only (v145745 rule, keep_on_other off)
+        Sim s;s.v.keep_on_other=false;s.commit(1);s.step(100);s.equip_gun();EXPECT(s.step(100)==2u);EXPECT(s.v.take_arrival()==2u);EXPECT(s.v.take_gain()==2u);
         // left chooses the same gun: both
         s.commit(0);EXPECT(s.step(1000)==3u);
         // left chooses a power: the right keeps its copy
@@ -30,8 +37,8 @@ int main() {
         Sim s;s.commit(0);s.equip_gun();EXPECT(s.step()==1u);
         s.commit(1);s.step(100);s.equip_other();EXPECT(s.step(100)==1u);
     }
-    {   // a copy hand chooses the gun itself, its equip slower than the displacement test: it keeps (gets back) the gun
-        Sim s;s.commit(0);s.equip_gun();s.step();s.commit(1);s.step(1000);EXPECT(s.step()==3u);   // both
+    {   // a copy hand chooses the gun itself, its equip slower than the displacement test: it keeps (gets back) the gun (keep_on_other off)
+        Sim s;s.v.keep_on_other=false;s.commit(0);s.equip_gun();s.step();s.commit(1);s.step(1000);EXPECT(s.step()==3u);   // both
         s.commit(0);s.equip_other();EXPECT(s.step()==2u);                                          // left took a power, right copy
         s.commit(1);++s.rev;s.step(1800);s.native=true;EXPECT(s.step()==2u);                       // right chose the gun again, slow equip
         EXPECT(s.v.native);

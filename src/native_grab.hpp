@@ -208,6 +208,10 @@ struct CorpseOptions {bool enabled=true;GrabTuning tuning{};bool from_file=false
 struct HoldAnchorView {bool active{};Vec3 anchor{};std::uint64_t tick{};bool capped{},corpse{}; // capped: a motor-held corpse or prop (a living guard's yank hold is active but not capped); corpse: a corpse limb or collar
     std::uintptr_t entity{};int bone{-1},layer{-1};std::uint64_t serial{};bool living{};};   // living (G6, Task 14): the hand seats on a living NPC's bone. B16: what is held (a corpse's limb bone, -1 for a prop), its collision layer (pool record +0x6c & 0x1f; -1 unreadable) and this hold's serial
 class NativeGrab {
+public:
+    static void ignore_entities(std::uintptr_t a,std::uintptr_t b) noexcept {ignore_entity_[0].store(a,std::memory_order_relaxed);ignore_entity_[1].store(b,std::memory_order_relaxed);}   // v1516: both belt pouches
+private:
+    inline static std::array<std::atomic<std::uintptr_t>,2> ignore_entity_{};
     friend struct NativeGrabCheck;
 public:
     // v1436 (main-thread frame time): the hover/grab discovery's registry scan reads each 1024-slot slice in bulk and each entity's class
@@ -534,7 +538,8 @@ private:
         if(contact_required_)for(const auto& candidate:candidates)if(acquisition_contact(lane,candidate,now))touching.push_back(candidate);
         const auto& all=contact_required_?touching:candidates;
         std::vector<NativeRigidBody> list,props;
-        for(const auto& candidate:all) (candidate.bone<0?props:list).push_back(candidate);
+        const std::uintptr_t ignore0=ignore_entity_[0].load(std::memory_order_relaxed),ignore1=ignore_entity_[1].load(std::memory_order_relaxed);   // v1515: a belt stand-in is never a grab (the pouch draw gives it)
+        for(const auto& candidate:all) {if((ignore0 && candidate.entity==ignore0) || (ignore1 && candidate.entity==ignore1)) continue;(candidate.bone<0?props:list).push_back(candidate);}
         const auto previous=lane.focus?palm_body_id(*lane.focus):0;
         PalmPick pick{};lane.score.reset();lane.palm_dot=0;
         lane.living_focus.reset();

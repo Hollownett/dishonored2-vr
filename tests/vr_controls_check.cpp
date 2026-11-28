@@ -1061,6 +1061,21 @@ std::printf("PASS: X wheel open/close/cancel/no-reopen/late-press, "
         r=run(true,true,1390,other,d2vr::NpcAction::loot);assert(r.owned && r.interact && r.consume_trigger);   // v1141 (user feedback 2026-11-11: "grabbing an enemy and a lying body are different controls"): loot offer + trigger = the game's Use
         r=run(true,true,1700,other,d2vr::NpcAction::loot);assert(r.owned && !r.interact);   // one 220 ms press, then only consumed
         assert(d2vr::npc_trigger_owns_hand(true,false,false,false,true) && !d2vr::npc_trigger_owns_hand(true,false,false,true,true));   // a body's loot offer owns the trigger, never a weapon hand's
+        {   // v1523: an offer that drops for a moment keeps the claim (grace 250 ms); one showing within 250 ms of the press is taken; the same NPC's
+            // other offer component (loot -> carry) continues it; gone longer than the grace releases it
+            d2vr::NpcTriggerOwner c;const d2vr::TalkYOwner::Target body{0x7000,3,45,0x8000},body2{0x7100,4,45,0x8000};
+            const auto go=[&](bool p,std::uint64_t now,d2vr::TalkYOwner::Target t,d2vr::NpcAction a) {return c.update(p,true,3,now,t,a);};
+            auto q=go(false,4000,body,d2vr::NpcAction::loot);
+            q=go(true,4010,{},d2vr::NpcAction::none);assert(!q.owned);                    // pressed before the offer shows
+            q=go(true,4100,body,d2vr::NpcAction::loot);assert(q.owned && q.interact);     // ...taken 90 ms later
+            q=go(true,4150,{},d2vr::NpcAction::none);assert(q.owned);                     // a dropped cycle keeps the claim
+            q=go(true,4200,body2,d2vr::NpcAction::carry);assert(q.owned);                 // the same NPC's carry offer
+            q=go(true,4600,{},d2vr::NpcAction::none);assert(!q.owned);                    // gone for 400 ms: released
+            d2vr::NpcTriggerOwner::grace=false;d2vr::NpcTriggerOwner v;   // build/no-npc-trigger-grace: v1522, the press frame only
+            auto w=v.update(false,true,3,5000,body,d2vr::NpcAction::loot);w=v.update(true,true,3,5010,{},d2vr::NpcAction::none);
+            w=v.update(true,true,3,5100,body,d2vr::NpcAction::loot);assert(!w.owned);
+            d2vr::NpcTriggerOwner::grace=true;
+        }
         {   // v1392: trigger on a body = the game's carry (held Use); a lootable body: loot tap, then the carry while still held
             d2vr::NpcTriggerOwner c;const d2vr::TalkYOwner::Target body{0x5000,9,44,0x6000};
             const auto go=[&](bool p,std::uint64_t now,d2vr::TalkYOwner::Target t,d2vr::NpcAction a) {return c.update(p,true,3,now,t,a);};

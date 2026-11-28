@@ -154,6 +154,7 @@ class NativeShotAim {
         if(nested) ++self.overlap_;
         const auto caller=reinterpret_cast<std::uintptr_t>(_ReturnAddress());
         Plan plan{};ShotAimSave saved{};bool saved_ok=false,routed=false;std::uint64_t result{};
+        const bool own=ranged_fire_own_launch();const unsigned charge=nested || own?0u:self.charge_of(weapon);   // as the launch starts
         const bool candidate=!nested && self.plan(origin,axis,plan);
         const int reason=nested?2:self.last_reason_.load(); // why a row was not routed, for the log
         if(!candidate && !nested && self.active_.load() && self.route_.load()) ++self.rejected_;
@@ -163,6 +164,8 @@ class NativeShotAim {
                 shot_aim_apply(origin,axis,plan.planned);routed=true;++self.routed_;
             }
             result=self.original_(weapon,target,origin,axis,a5,a6,a7,a8,a9,a10,a11,a12);
+            if(!nested && !own) {shot_charge.store(charge,std::memory_order_relaxed);shot_weapon.store(reinterpret_cast<std::uintptr_t>(weapon),std::memory_order_relaxed);
+                shot_seq.fetch_add(1,std::memory_order_release);}   // after the shot left: the recoil reader (dxgi_probe) kicks the gun hand
             self.record(caller,routed,plan,reason);
         } __finally {
             // Nothing was written unless the save completed, so a fault while
@@ -172,7 +175,20 @@ class NativeShotAim {
         }
         return result;
     }
+    // DOTO's Voltaic charge bytes of the launching component (game_traits::voltaic_configure_from charged, voltaic_shot_overcharged): bit 0
+    // charged, bit 1 overcharged. 0 in D2 (no such bytes) or when unreadable.
+    unsigned charge_of(void* weapon) noexcept {
+        if constexpr(game_traits::voltaic_configure_from==0 || game_traits::voltaic_shot_overcharged==0) {(void)weapon;return 0;}
+        else {
+            std::uint8_t c{},o{};const auto w=reinterpret_cast<std::uintptr_t>(weapon);
+            if(!w || !read_ || !read_(w+game_traits::voltaic_configure_from,&c,1) || !read_(w+game_traits::voltaic_shot_overcharged,&o,1)) return 0;
+            return (c?1u:0u)|(o?2u:0u);
+        }
+    }
 public:
+    // 2026-11-28 recoil (gun_recoil.hpp): the last launch that was not one of the mod's own (ranged_fire_own_launch): its weapon component and
+    // charge bits, published after the game's own launch returned. Any launcher: the reader keeps the player's own guns (powers, NPCs: never).
+    inline static std::atomic<std::uint64_t> shot_seq{};inline static std::atomic<std::uintptr_t> shot_weapon{};inline static std::atomic<unsigned> shot_charge{};
     void publish(const WorldTrackedPose& hand,std::uint64_t epoch,std::uint64_t tick,bool active) {
         std::lock_guard<std::mutex> lock(mutex_);hand_={tick,epoch,hand,active};
     }

@@ -492,12 +492,15 @@ std::vector<Scene> snapshot_scenes(const std::string& spec,const Refit& refit) {
 int run(int argc,char** argv) {
     if(argc<2) {std::cerr<<"usage: hand_pose_lab <out.json> [corvo|emily] [--snapshot FILE[:index]]\n";return 2;}
     std::string character="corvo",snapshot_spec,palette_spec,write_palette,write_geometry;Refit refit;
+    unsigned rest_side=r::no_rest_pose; // --rest: the game's rest pose for this (right) arm; --rest-side 0|1: either hand's finger_rest_degrees on it
     for(int i=2;i<argc;++i) {
         const std::string a=argv[i];
         if(a=="--snapshot" && i+1<argc) snapshot_spec=argv[++i];
         else if(a=="--only" && i+1<argc) only_prefix=argv[++i];
         else if(a.rfind("--snapshot=",0)==0) snapshot_spec=a.substr(11);
         else if(a=="--refit") refit.on=true;
+        else if(a=="--rest") rest_side=1;
+        else if(a=="--rest-side" && i+1<argc) rest_side=static_cast<unsigned>(std::min(2,std::max(0,std::atoi(argv[++i]))));
         else if(a=="--sphere") snapshot_sphere=true;
         else if(a=="--no-seat") no_seat=true;
         else if(a=="--no-fit") grip_fit=false;                                // the knuckle shift of v532 and before (held_knuckle_shift), to compare against
@@ -758,7 +761,7 @@ int run(int argc,char** argv) {
         for(unsigned i=0;i<4;++i) knuckles[i]=bind[sk.find(std::string("right_")+knuckle_names[i]+"_02_jnt")];
         const auto bind_grip=r::hand_bind_grip(bind[wrist],knuckles);
         const r::HandJoints palm_helpers{static_cast<unsigned>(sk.find("right_helper_underwrist_jnt")),static_cast<unsigned>(sk.find("right_helper_upperwrist_jnt"))};
-        const auto geometry=r::hand_geometry(bind,parents,chains,palm_helpers,static_cast<unsigned>(wrist),bind_grip);
+        const auto geometry=r::hand_geometry(bind,parents,chains,palm_helpers,static_cast<unsigned>(wrist),bind_grip,rest_side);
         if(!write_geometry.empty() && index==0) {
             std::ofstream out(write_geometry,std::ios::binary|std::ios::trunc);
             out<<r::geometry_json(1,geometry,r::hinge_axes(geometry,bind_grip),bind_grip,{bind[wrist],bind[chains[0][0]],bind[chains[0][1]],bind[chains[0][2]]})<<"\n";

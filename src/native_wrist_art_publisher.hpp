@@ -1,5 +1,6 @@
 #pragma once
 #include "native_hud_child_draw.hpp"
+#include "game_profile.hpp"
 
 namespace d2vr {
 struct NativeWristArtPublication {
@@ -20,7 +21,7 @@ public:
     using Read=NativeInteractionPrompt::Read;
     using Api=NativeInteractionPrompt::Api;
     static constexpr std::array<const char*,3> paths{
-        "_masterHUD._healthMeter","_masterHUD._manaMeter","_masterHUD._equipmentIcon"};
+        "_masterHUD._healthMeter",game_traits::wrist_energy_meter,"_masterHUD._equipmentIcon"};   // the energy meter per game (DOTO: the charges)
     static constexpr std::array<NativeHudChildKind,3> kinds{
         NativeHudChildKind::health,NativeHudChildKind::mana,NativeHudChildKind::equipment};
 

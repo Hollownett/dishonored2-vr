@@ -19,6 +19,10 @@ namespace d2vr {
 // Pure state: the caller feeds the engine truth each control frame (update) and the wheel's events (commit, same).
 struct VoltaicArms {
     static constexpr std::uint64_t commit_window_ms=4000,same_after_ms=900,displace_after_ms=1500,restore_window_ms=2500;
+    // v145818 (user, DOTO headset v145816: "the Voltaic Gun model on my left arm can be rendered always"; it vanished when that hand chose a mine
+    // or a power): the gun sits on the FOREARM, the hand's choice is the hand's: an arm keeps its gun whatever its hand then chooses (it shows as the
+    // forearm copy while slot 1 holds the other item). false = v145745: the choosing arm gave the gun up.
+    bool keep_on_other=true;
     unsigned arms=0u,pref=1u;bool native=false;
     int commit_hand=-1;std::uint64_t commit_tick=0,commit_rev=0;bool commit_native=false,commit_handled=false;
     std::uint64_t restore_until=0;
@@ -32,7 +36,7 @@ struct VoltaicArms {
     void same(unsigned h) noexcept {
         h&=1u;if(commit_hand!=static_cast<int>(h)) return;
         if(native && commit_native) {if(!(arms&(1u<<h))) {arms|=1u<<h;wheel_gain|=1u<<h;++same_adds;}}
-        else if(!commit_native && !commit_handled && (arms&(1u<<h))) {arms&=~(1u<<h);++displaced;commit_handled=true;return;}   // a copy hand chose slot 1's item (a power): it comes to this hand
+        else if(!commit_native && !commit_handled && (arms&(1u<<h))) {if(!keep_on_other) {arms&=~(1u<<h);++displaced;}commit_handled=true;return;}   // a copy hand chose slot 1's item (a power): it comes to this hand
         commit_hand=-1;if(arms) pref=arms;
     }
     void restore(std::uint64_t now) noexcept {restore_until=now+restore_window_ms;}
@@ -50,7 +54,7 @@ struct VoltaicArms {
             commit_hand=-1;
         } else if(!native_now && native) {   // the gun left slot 1
             if(now<restore_until) {restore_until=0;}   // the other arm's item equipped again: every arm keeps what it has
-            else if(committed && commit_native) {arms&=~cb;++keeps;}   // that hand chose another item: the other arm keeps the gun
+            else if(committed && commit_native) {if(!keep_on_other) arms&=~cb;++keeps;}   // that hand chose another item: the other arm keeps the gun (v145818: this one too)
             else {if(arms) pref=arms;arms=0;++game_aways;}
             commit_hand=-1;
         }
@@ -63,7 +67,7 @@ struct VoltaicArms {
             } else if(!commit_handled && now-commit_tick>=(rev!=commit_rev?displace_after_ms:same_after_ms)) {
                 // the gun not native: a copy hand that chose anything but the gun loses its copy. The commit stays open for the rest of its
                 // window, so a gun arriving late (its equip slower than this) still comes to this arm (above).
-                if(arms&cb) {arms&=~cb;++displaced;}
+                if((arms&cb) && !keep_on_other) {arms&=~cb;++displaced;}
                 commit_handled=true;
             }
         }

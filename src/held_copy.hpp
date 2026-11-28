@@ -11,9 +11,19 @@
 #include <cmath>
 #include <cstddef>
 #include <mutex>
+#include <string>
 #include <string_view>
 
 namespace d2vr::held_copy {
+// v145835: the model a player weapon def names, by the games' own naming: every DOTO player weapon def is .../ply_<x>.def with the model
+// .../ply_<x>.md6 (ply_billie_assassinsword01, ply_billie_knife01, ply_billie_gaussgun01: resource decls 2026-11-28). Empty for anything else.
+inline std::string player_weapon_model(std::string_view decl) {
+    constexpr std::string_view head="models/weapons/",tail=".def";
+    if(decl.size()<=head.size()+tail.size() || decl.substr(0,head.size())!=head || decl.substr(decl.size()-tail.size())!=tail) return {};
+    const auto slash=decl.rfind('/');
+    if(decl.substr(slash+1,4)!="ply_") return {};
+    return std::string(decl.substr(0,decl.size()-tail.size()))+".md6";
+}
 using Pose=WorldTrackedPose;
 inline bool pose_finite(const Pose& p) noexcept {return finite(p.position) && finite(p.basis[0]) && finite(p.basis[1]) && finite(p.basis[2]);}
 // Finite, unit, orthogonal and right handed: what the engine's frames are, and the only thing worth teleporting to.
@@ -24,6 +34,21 @@ inline bool valid(const Pose& p) noexcept {
         for(unsigned j=0;j<i;++j) if(std::abs(dot(p.basis[i],p.basis[j]))>.02) return false;
     }
     return dot(cross(p.basis[0],p.basis[1]),p.basis[2])>.98;
+}
+// v1530 (user: "the mine is stored half in the player avatar body; flip it flat to the body, like it hangs on a belt"): a model resting on the
+// body at a belt point. frame: the point on the body, basis rows out of the body / along it / up. b: the model's bounds (min xyz, max xyz,
+// model space, metres). Its thinnest axis points out of the body, the longer of the other two up, and the centre of its body-side face sits
+// clearance out from the point: a mine lies flat on the hip, a grenade hangs upright against it. The entity pose (basis rows = model x, y, z).
+inline Pose rest_on_body(const Pose& frame,const std::array<float,6>& b,double clearance=.01) noexcept {
+    const double size[3]{b[3]-b[0],b[4]-b[1],b[5]-b[2]};
+    unsigned o=0;for(unsigned i=1;i<3;++i) if(size[i]<size[o]) o=i;
+    const unsigned a=(o+1)%3,c=(o+2)%3,up=size[a]>=size[c]?a:c,third=3-o-up;
+    Vec3 w[3]{};w[o]=frame.basis[0];w[up]=frame.basis[2];
+    w[third]=(up==(o+1)%3)?cross(w[o],w[up]):cross(w[up],w[o]);   // right handed: x cross y = z, cyclically
+    Pose out{};for(unsigned i=0;i<3;++i) out.basis[i]=w[i];
+    Vec3 at=frame.position+frame.basis[0]*clearance;
+    for(unsigned k=0;k<3;++k) at=at-w[k]*(k==o?static_cast<double>(b[k]):(static_cast<double>(b[k])+b[k+3])/2);   // the face's centre onto the point
+    out.position=at;return out;
 }
 // A frame as the game stores it: origin[3] and axis rows (forward, left, up), as entity+0x300/+0x30c or model+0x1860/+0x186c.
 inline Pose from_rows(const float* origin,const float* rows) noexcept {

@@ -658,8 +658,26 @@ enum Stage:unsigned {rejected,no_views,no_certificate,far_away,ambiguous,unbound
 // alt (v1072): placed from the previous read F. extra (v1237): matched one of the held thing's attached children's frames.
 // near_side/near_like (v1237 census, unplaced draws only): the draw's model origin is within a published side's reach (of F, the previous
 // read or a child); like = its axes are also within 0.1 rad of that frame (the held thing composed at another pose, a part we did not place).
-struct Result {int side{-1},eye{-1},hint{-1};Stage stage{rejected};bool alt{},extra{};int near_side{-1};bool near_like{};bool predicted{};int age{};}; // v1239: predicted match / ring age
+// 2026-11-28 (body side): side / hint / near_side stay hand indices (0/1) for the callers' per-hand tables: a body-side draw reports
+// Sides::hands-1 there, with body = true; place / near_place = the true side (0..2), which Place's own census uses.
+struct Result {int side{-1},eye{-1},hint{-1};Stage stage{rejected};bool alt{},extra{};int near_side{-1};bool near_like{};bool predicted{};int age{};   // v1239: predicted match / ring age
+    int place{-1},near_place{-1};bool body{};
+    // 2026-11-28: the placed draw's model matrix is a reflection of the engine's (a reflected target: the right forearm Voltaic as the exact mirror
+    // of the left one); q = inverse(engine model) * placed model, the model-space correction its other model rows take (ObjectMotion::reflect_rows)
+    bool reflect{};Mat q{};};
+inline double det3(const Mat& a) noexcept {
+    return a[0]*(a[5]*a[10]-a[6]*a[9])-a[1]*(a[4]*a[10]-a[6]*a[8])+a[2]*(a[4]*a[9]-a[5]*a[8]);
+}
+// A placed draw whose world matrix `placed` flips the handedness of the engine's own `engine` (both world, column vectors): result.reflect, q
+inline void note_reflection(Result& result,const Mat& engine,const Mat& placed) noexcept {
+    if(!(det3(engine)*det3(placed)<0)) return;
+    Mat inv{};if(!inverse(engine,inv)) return;
+    result.reflect=true;result.q=mul(inv,placed);
+}
 
+// 2026-11-28 (body side): side 0/1 = the hands (unchanged), side 2 = the things worn on the body (hip gun, parked copies, belt items), published
+// every render whatever the hands hold. Everything hand-specific (side^1, kept clusters, hand lock, certificates, instanced records) stays on 0/1.
+struct Sides {static constexpr unsigned hands=2,all=3,body=2;};
 struct Side {
     bool valid{},have_prev{},bound{},rigid{};   // rigid (v1223): a held thing (reach > 0): its draws use RigidLocal's settled L
     bool provisional{};   // v1284 (plan C2): a weapon published at its engine frame (B = F) while its G is not known yet
@@ -678,14 +696,18 @@ struct Side {
     // v1237 (user v1233: "the helmet was completely out of place" on a carried severed head): entities the engine binds to the held thing
     // (its +0xb0 children: a helmet, a hat) follow F rigidly but have their own model frame, so a draw of one never matched F's axes and stayed
     // at the engine's lagging pose beside the placed thing. Their frames are matched too; delta is the held thing's (B * inverse(F)).
-    static constexpr unsigned max_extra=8;   // v1290: a crossbow's bolt + its upgrades' parts (was 4)
-    unsigned extras{};std::array<Mat,max_extra> extra{};
+    static constexpr unsigned max_extra=8;   // v1290: a crossbow's bolt + its upgrades' parts (was 4); a HAND side's limit
+    static constexpr unsigned body_extra=24,cap=body_extra;   // the body side's limit (every item and its parts) = the arrays' size
+    unsigned extras{};std::array<Mat,cap> extra{};
     // v1304 (user: a summoned copy crossbow's bolt and attachments ghost, the native's do not): a copy has no animation component, so its parts
     // are bound at a fixed offset (native_weapon_hands upgrades_sync) and the engine can move them from the copy's PREVIOUS frame: E_k lags F by
     // one frame of the hand's motion and B * inverse(F) * E_k put the part beside the placed body. extra_r[k] = L_k * inverse(E_k), L_k = the
     // part's place on the weapon (relative to this F or to the previous F, whichever agrees with the place learned while the weapon stood
     // still): a part draw composed from E_k goes to B * L_k. build/legacy-child-place = v1303.
-    std::array<Mat,max_extra> extra_r{};std::array<bool,max_extra> extra_rok{};
+    std::array<Mat,cap> extra_r{};std::array<bool,cap> extra_rok{};
+    // v145818 (review of v145817): a child with its own target (Place::stage targets) moves with ITS motion: extra_prevr[k] = its previous target *
+    // inverse(E_k), used for its previous-frame rows instead of the lead's (B_prev * extra_r), which put the hand's motion on a forearm gun.
+    std::array<Mat,cap> extra_prevr{};std::array<bool,cap> extra_tgt{};
     // v1239 (held things only): the publisher's earlier distinct reads of the thing (ages 1..7, the previous read included), each an exact
     // match of the tick it was read at (frame index 2+max_extra+j), and the predicted-match gates from the thing's speed (0.05 s of motion).
     static constexpr unsigned max_hist=7;
@@ -693,7 +715,7 @@ struct Side {
     double gate_m{},gate_rad{};
     std::array<Mat,2> src{};unsigned nsrc{};   // v1258 one-pose source probe: the pose the engine was last given, the physics body (model frames)
 };
-struct Slot {std::atomic<std::uint32_t> ready{};std::array<Side,2> side{};std::array<Sphere,12> sph{};unsigned nsph{};};   // v1284 (B1): the sides' match spheres
+struct Slot {std::atomic<std::uint32_t> ready{};std::array<Side,Sides::all> side{};std::array<Sphere,24> sph{};unsigned nsph{};};   // v1284 (B1): the sides' match spheres
 
 // v1223 (user: "I need loose props behave same as bodies (zero ghosting)"): a held thing's draw is placed at B * L, L = inverse(F) * M its
 // transform in the thing's frame. For a rigid part L is a constant, but measured per draw it is inverse(F_read) * F_draw * L: a carried physics
@@ -710,18 +732,19 @@ class RigidLocal {
 public:
     inline static std::atomic<bool> on{true};
     static constexpr double agree_m=.0005,agree_rad=.0035,gate_m=.12; // gate: a draw one or two 16 ms ticks off at 3 m/s is still the same draw
-    static constexpr unsigned settle_n=3,early_n=2,cands=6,window=45,clusters=8,max_age=240,paths=5; // window: ~0.5 s at 90 Hz
-    enum Path:unsigned {path_unknown,path_physical,path_use,path_bind,path_severed}; // v1237: severed = a physically held arkSeveredLimb part
+    static constexpr unsigned settle_n=3,early_n=2,cands=6,window=45,clusters=8,max_age=240,paths=6; // window: ~0.5 s at 90 Hz
+    static constexpr unsigned body_clusters=96;   // the body side: every item's and part's draw keys (a hand side keeps `clusters`)
+    enum Path:unsigned {path_unknown,path_physical,path_use,path_bind,path_severed,path_body}; // v1237: severed = a physically held arkSeveredLimb part
     static constexpr unsigned bins=11; // deviation histogram edges in mm: .05 .1 .2 .5 1 2 5 10 20 50, then above
-    static void set_path(unsigned side,unsigned path) noexcept {if(side<2) path_[side].store(path<paths?path:0u,std::memory_order_relaxed);}
+    static void set_path(unsigned side,unsigned path) noexcept {if(side<Sides::all) path_[side].store(path<paths?path:0u,std::memory_order_relaxed);}
     // Draw time: the L to place this draw with; false = none (place with the measured one). Records the render's sample.
     // v1239: ref = the frame L is relative to (0 the thing, 2+k its child k); draw_m = the draw's model: this exact match takes the cluster
     // for this render (a predicted draw of another object is then refused).
     static bool use(unsigned side,std::uint64_t key,std::uint32_t frame,const Mat& measured,Mat& out,unsigned ref=0,const Mat* draw_m=nullptr) noexcept {
-        if(side>1 || !on.load(std::memory_order_relaxed)) return false;
+        if(side>=Sides::all || !on.load(std::memory_order_relaxed)) return false;
         const weapon_perf::Timer timer(weapon_perf::b_rigid_local);   // v1283
         weapon_perf::Counted<std::mutex> lock(mutex_,weapon_perf::l_rigid);
-        auto& cs=side_[side];Cluster* best=nullptr;double best_d=gate_m;Cluster* free_slot=nullptr;
+        const Span cs=cl(side);Cluster* best=nullptr;double best_d=gate_m;Cluster* free_slot=nullptr;
         for(auto& c:cs) {
             if(!c.active) {if(!free_slot) free_slot=&c;continue;}
             if(c.key!=key || c.ref!=ref) continue;
@@ -732,16 +755,16 @@ public:
         // rest of the hold (a cluster was freed only after 240 renders unused). The cluster unused longest (not drawn for >= 2 renders) is recycled.
         if(!best && !free_slot) {
             for(auto& c:cs) if(c.active && c.age>=2 && (!free_slot || c.age>free_slot->age)) free_slot=&c;
-            if(free_slot) ++evictions_;
+            if(free_slot) {++evictions_;++evictions_side_[side];}
         }
-        if(!best) {if(!free_slot) {out=canonical(side,frame,ref,measured);++unsettled_;++unsettled_why_[0];return false;} *free_slot=Cluster{};free_slot->active=true;free_slot->key=key;free_slot->ref=ref;free_slot->anchor=measured;best=free_slot;}
+        if(!best) {if(!free_slot) {out=canonical(side,frame,ref,measured);++unsettled_;++unsettled_why_[0];++unsettled_side_[side];return false;} *free_slot=Cluster{};free_slot->active=true;free_slot->key=key;free_slot->ref=ref;free_slot->anchor=measured;best=free_slot;}
         best->age=0;
         if(draw_m) {
             if(best->taken_frame!=frame+1) {best->taken_frame=frame+1;best->taken_m=*draw_m;}
             else if(!best->taken_exact && !same_object(best->taken_m,*draw_m)) {remember(side,key,frame,best->taken_m);best->taken_m=*draw_m;} // a predicted taker was another object
             best->taken_exact=true;
         }
-        unsigned active=0;for(const auto& c:cs) active+=c.active?1u:0u;if(active>active_max_) active_max_=active;
+        unsigned active=0;for(const auto& c:cs) active+=c.active?1u:0u;if(active>active_max_) active_max_=active;if(active>active_max_side_[side]) active_max_side_[side]=active;
         if(best->pending_frame!=frame+1) {best->pending=measured;best->pending_frame=frame+1;}
         const auto used=[&](const Mat& l) { // v1237 diagnostics: a draw placed >5 mm from its own measured L (out of step, or a key shared by two parts),
             if(distance(l,measured)>.005 || angle(l,measured)>.0175) ++far_uses_;   // and draws of one cluster in one render placed with different L
@@ -751,15 +774,15 @@ public:
         // v1241: one bitwise L for every pass of a mesh (depth and colour passes are different keys, so different clusters whose L agree only to float
         // noise; a forward pass testing depth against a prepass placed one ulp nearer loses those pixels). The value used is canonical: the
         // earliest-settled cluster of this side and frame whose settled L agrees with it, else the first value used this render that agrees.
-        if(best->settled_ok) {out=canonical(side,frame,ref,best->settled);++settled_uses_;used(out);return true;}
+        if(best->settled_ok) {out=canonical(side,frame,ref,best->settled);++settled_uses_;++settled_side_[side];used(out);return true;}
         if(const Cand* c=best->top();c && c->hits>=early_n) {out=canonical(side,frame,ref,c->value);++early_uses_;used(out);return true;}
         out=canonical(side,frame,ref,measured);   // v1241: unsettled, out is still the L to place with (this render's shared sample)
-        ++unsettled_;++unsettled_why_[1];used(out);return false;
+        ++unsettled_;++unsettled_why_[1];++unsettled_side_[side];used(out);return false;
     }
     // v1241 counter: a placed draw of a held side (its L, the view-projection it was placed with, the 16 floats written). Two draws of one render
     // with the same VP and agreeing L (the passes of one mesh) must have written bit-identical rows; pass_spread_renders counts renders where not.
     static void note_placed(unsigned side,unsigned ref,std::uint32_t frame,const Mat& l,const Mat& vp,const float* out) noexcept {
-        if(side>1) return;
+        if(side>=Sides::all) return;
         weapon_perf::Counted<std::mutex> lock(mutex_,weapon_perf::l_rigid);
         if(placed_frame_!=frame+1) {placed_frame_=frame+1;placed_n_=0;placed_spread_=false;}
         for(unsigned i=0;i<placed_n_;++i) {
@@ -781,11 +804,11 @@ public:
     template<class RefOf>
     static Prediction predict(unsigned side,std::uint64_t key,std::uint32_t frame,const Mat& m,double gate,double gate_rad,RefOf&& ref_of) noexcept {
         Prediction p;
-        if(side>1 || !on.load(std::memory_order_relaxed)) return p;
+        if(side>=Sides::all || !on.load(std::memory_order_relaxed)) return p;
         const weapon_perf::Timer timer(weapon_perf::b_rigid_local);   // v1283
         weapon_perf::Counted<std::mutex> lock(mutex_,weapon_perf::l_rigid);
         Cluster* best=nullptr;Mat best_ref{};double best_d=0,best_a=0;
-        for(auto& c:side_[side]) {
+        for(auto& c:cl(side)) {
             if(!c.active || !c.settled_ok || c.key!=key) continue;
             const Mat* r=ref_of(c.ref);Mat il{};
             if(!r || !inverse(c.settled,il)) continue;
@@ -808,7 +831,7 @@ public:
     }
     // v1239: an unplaced draw near a held thing (another object, or the thing itself at a pose no read or prediction accepted).
     static void other(unsigned side,std::uint64_t key,std::uint32_t frame,const Mat& m) noexcept {
-        if(side>1) return;
+        if(side>=Sides::all) return;
         weapon_perf::Counted<std::mutex> lock(mutex_,weapon_perf::l_rigid);remember(side,key,frame,m);
     }
     // Publish time (render boundary): the last render's samples into each cluster's consensus; a changed held thing resets the side.
@@ -816,18 +839,18 @@ public:
     // only a settled L places): L is the mesh's place in the THING's frame, the same in either hand, so the thing's clusters are kept when its hold
     // ends and a hold of it in either hand within keep_folds folds (~3 s) starts with them (v1360: ~0.3 s of those draws at the engine's pose).
     static void fold(unsigned side,std::uintptr_t id) noexcept {
-        if(side>1) return;
+        if(side>=Sides::all) return;
         weapon_perf::Counted<std::mutex> lock(mutex_,weapon_perf::l_rigid);
         ++folds_;
         if(id!=id_[side]) {
-            if(id_[side]) {++resets_;keep(side);}
-            id_[side]=id;side_[side]={};others_[side]={};render_l_[side]={};
-            if(id) take(side,id);
+            if(id_[side]) {++resets_;if(side<Sides::hands) keep(side);}   // kept clusters, and a take from the other side: hands only
+            id_[side]=id;for(auto& c:cl(side)) c=Cluster{};others_[side]={};render_l_[side]={};
+            if(id && side<Sides::hands) take(side,id);
             hold_path_[side]=path_[side].load(std::memory_order_relaxed);   // v1362: the path this hold's clusters were learned on
             return;
         }
         const unsigned path=path_[side].load(std::memory_order_relaxed);
-        for(auto& c:side_[side]) {
+        for(auto& c:cl(side)) {
             if(!c.active) continue;
             ++c.renders;
             if(!c.pending_frame) {if(++c.age>max_age) c=Cluster{};continue;}
@@ -853,24 +876,24 @@ public:
             else if(const Cand* t2=c.top()) c.anchor=t2->value;
         }
     }
-    static void clear() noexcept {std::lock_guard<std::mutex> lock(mutex_);side_={};id_={};others_={};render_l_={};placed_frame_=0;placed_n_=0;kept_={};hold_path_={};}
+    static void clear() noexcept {std::lock_guard<std::mutex> lock(mutex_);side_={};body_={};id_={};others_={};render_l_={};placed_frame_=0;placed_n_=0;kept_={};hold_path_={};}
     // v1258 one-pose census: a draw with the vertex shader + cb2 size of a part this hold has placed (any pose, any render)
     static bool has_key(unsigned side,std::uint64_t key) noexcept {
-        if(side>1) return false;
+        if(side>=Sides::all) return false;
         weapon_perf::Counted<std::mutex> lock(mutex_,weapon_perf::l_rigid);
-        for(const auto& c:side_[side]) if(c.active && c.key==key) return true;
+        for(const auto& c:cl(side)) if(c.active && c.key==key) return true;
         return false;
     }
     static bool settled_l(unsigned side,std::uint64_t key,Mat& out) noexcept {   // v1258 source probe: the first settled L of this key relative to the thing
-        if(side>1) return false;
+        if(side>=Sides::all) return false;
         weapon_perf::Counted<std::mutex> lock(mutex_,weapon_perf::l_rigid);
-        for(const auto& c:side_[side]) if(c.active && c.settled_ok && c.key==key && c.ref==0) {out=c.settled;return true;}
+        for(const auto& c:cl(side)) if(c.active && c.settled_ok && c.key==key && c.ref==0) {out=c.settled;return true;}
         return false;
     }
     static unsigned settled_ls(unsigned side,Mat* out,unsigned max) noexcept {   // v1363: every settled L relative to the thing (any key), at most max
-        if(side>1) return 0;
+        if(side>=Sides::all) return 0;
         weapon_perf::Counted<std::mutex> lock(mutex_,weapon_perf::l_rigid);
-        unsigned n=0;for(const auto& c:side_[side]) if(n<max && c.active && c.settled_ok && c.ref==0) out[n++]=c.settled;
+        unsigned n=0;for(const auto& c:cl(side)) if(n<max && c.active && c.settled_ok && c.ref==0) out[n++]=c.settled;
         return n;
     }
     static std::uint64_t settles() noexcept {std::lock_guard<std::mutex> lock(mutex_);return settles_;}
@@ -885,7 +908,10 @@ public:
             +",\"render_disagree\":"+std::to_string(render_disagree_)+",\"render_disagree_mm\":"+std::to_string(render_disagree_mm_)
             +",\"pass_pairs\":"+std::to_string(pass_pairs_)+",\"pass_spread_renders\":"+std::to_string(pass_spread_renders_)   // v1241: agreeing draws of one render compared / renders where they differed
             +",\"kept_takes\":"+std::to_string(kept_takes_);   // v1361: holds that started with the thing's clusters from its last hold
-        static constexpr const char* path_names[paths]={"unknown","physical","use","bind","severed"};
+        // 2026-11-28: per side [left hand, right hand, body]: draws placed with a settled L / without one, clusters recycled, the most clusters in use
+        const auto by_side=[&](const char* name,const auto& a) {o+=std::string(",\"")+name+"\":[";for(unsigned i=0;i<Sides::all;++i) o+=(i?",":"")+std::to_string(a[i]);o+="]";};
+        by_side("side_settled",settled_side_);by_side("side_unsettled",unsettled_side_);by_side("side_evictions",evictions_side_);by_side("side_active_max",active_max_side_);
+        static constexpr const char* path_names[paths]={"unknown","physical","use","bind","severed","body"};
         o+=",\"in_step\":{";   // per publisher path: samples [agreeing with the settled L, not] = read and draw in step / out of step
         for(unsigned p=0;p<paths;++p) o+=std::string(p?",":"")+"\""+path_names[p]+"\":["+std::to_string(step_seen_[p][0])+","+std::to_string(step_seen_[p][1])+"]";
         o+="}";
@@ -910,12 +936,15 @@ private:
         std::uint64_t settled_seq{};   // v1241: settle order (the earliest-settled agreeing cluster's L is the canonical one)
         const Cand* top() const noexcept {const Cand* t=nullptr;for(const auto& k:cand) if(k.hits && (!t || k.hits>t->hits || (k.hits==t->hits && k.last>t->last))) t=&k;return t;}
     };
+    // a side's clusters: a hand's `clusters`, the body side's `body_clusters`
+    struct Span {Cluster* first;Cluster* last;Cluster* begin() const noexcept {return first;}Cluster* end() const noexcept {return last;}};
+    static Span cl(unsigned side) noexcept {return side<Sides::hands?Span{side_[side].data(),side_[side].data()+clusters}:Span{body_.data(),body_.data()+body_clusters};}
     static bool agree(const Mat& a,const Mat& b) noexcept {return distance(a,b)<=agree_m && angle(a,b)<=agree_rad;}
     // v1241 (mutex_ held): the L every pass of this render places with when it agrees with `l`: the earliest-settled cluster of the side and frame
     // ref whose settled L agrees, else the first L used this render (same side and ref) that agrees, else `l` itself (then the render's first).
     static Mat canonical(unsigned side,std::uint32_t frame,unsigned ref,const Mat& l) noexcept {
         const Cluster* first=nullptr;
-        for(const auto& c:side_[side]) if(c.active && c.settled_ok && c.ref==ref && agree(c.settled,l) && (!first || c.settled_seq<first->settled_seq)) first=&c;
+        for(const auto& c:cl(side)) if(c.active && c.settled_ok && c.ref==ref && agree(c.settled,l) && (!first || c.settled_seq<first->settled_seq)) first=&c;
         if(first) return first->settled;
         auto& r=render_l_[side];
         if(r.frame!=frame+1) {r.frame=frame+1;r.n=0;}
@@ -923,8 +952,8 @@ private:
         if(r.n<r.l.size()) {r.ref[r.n]=ref;r.l[r.n++]=l;}
         return l;
     }
-    struct RenderL {std::uint32_t frame{};unsigned n{};std::array<unsigned,16> ref{};std::array<Mat,16> l{};};
-    static std::array<RenderL,2> render_l_;
+    struct RenderL {std::uint32_t frame{};unsigned n{};std::array<unsigned,48> ref{};std::array<Mat,48> l{};};   // 48: the body side's items and parts (was 16)
+    static std::array<RenderL,Sides::all> render_l_;
     inline static std::uint64_t settle_seq_{};
     struct Placed {unsigned side{},ref{};Mat l{},vp{};std::array<float,16> out{};};
     static std::array<Placed,32> placed_;inline static unsigned placed_n_{};inline static std::uint32_t placed_frame_{};inline static bool placed_spread_{};
@@ -948,7 +977,7 @@ private:
     }
     struct Other {std::uint64_t key{};std::uint32_t frame{};Mat m{};};   // frame = render + 1 (0 = empty)
     static constexpr unsigned others_n=24;
-    static std::array<std::array<Other,others_n>,2> others_;
+    static std::array<std::array<Other,others_n>,Sides::all> others_;
     static void remember(unsigned side,std::uint64_t key,std::uint32_t frame,const Mat& m) noexcept {
         Other* slot=&others_[side][0];
         for(auto& o:others_[side]) {
@@ -969,7 +998,7 @@ private:
     // v1362: only between holds on the same publisher path (a cluster's ref names a child of the hold's kids list, whose make-up the path decides).
     static constexpr std::uint64_t keep_folds=540;   // two folds a render: ~3 s at 90 Hz
     struct Kept {std::uintptr_t id{};std::uint64_t at{};unsigned path{};std::array<Cluster,clusters> c{};};
-    static std::array<Kept,2> kept_;inline static std::uint64_t folds_{},kept_takes_{};inline static std::array<unsigned,2> hold_path_{};
+    static std::array<Kept,2> kept_;inline static std::uint64_t folds_{},kept_takes_{};inline static std::array<unsigned,Sides::all> hold_path_{};
     static void keep(unsigned side) noexcept {
         Kept* k=&kept_[0];
         for(auto& e:kept_) {if(e.id==id_[side]) {k=&e;break;}if(e.at<k->at) k=&e;}
@@ -983,9 +1012,11 @@ private:
         side_[side]=*from;for(auto& c:side_[side]) c.pending_frame=0;++kept_takes_;
     }
     inline static std::mutex mutex_;
-    static std::array<std::array<Cluster,clusters>,2> side_;
-    inline static std::array<std::uintptr_t,2> id_{};
-    inline static std::array<std::atomic<unsigned>,2> path_{};
+    static std::array<std::array<Cluster,clusters>,2> side_;   // the hands
+    static std::array<Cluster,body_clusters> body_;   // the body side
+    inline static std::array<std::uintptr_t,Sides::all> id_{};
+    inline static std::array<std::atomic<unsigned>,Sides::all> path_{};
+    inline static std::array<std::uint64_t,Sides::all> settled_side_{},unsettled_side_{},evictions_side_{};inline static std::array<unsigned,Sides::all> active_max_side_{};
     inline static std::array<std::array<std::uint64_t,2>,paths> step_seen_{};
     inline static std::uint64_t samples_{},settles_{},settled_uses_{},early_uses_{},unsettled_{},outliers_{},follows_{},resets_{};
     inline static std::array<std::uint64_t,2> unsettled_why_{};inline static std::uint64_t evictions_{},far_uses_{},render_disagree_{};
@@ -993,11 +1024,12 @@ private:
     inline static std::array<std::uint64_t,bins> dev_{},step_{};
     inline static std::uint64_t dev_max_um_{},dev_max_mdeg_{},step_max_um_{},step_max_mdeg_{};
 };
-inline std::array<RigidLocal::RenderL,2> RigidLocal::render_l_{};
+inline std::array<RigidLocal::RenderL,Sides::all> RigidLocal::render_l_{};
 inline std::array<RigidLocal::Placed,32> RigidLocal::placed_{};
-inline std::array<std::array<RigidLocal::Other,RigidLocal::others_n>,2> RigidLocal::others_{};
+inline std::array<std::array<RigidLocal::Other,RigidLocal::others_n>,Sides::all> RigidLocal::others_{};
 inline std::array<RigidLocal::Kept,2> RigidLocal::kept_{};
 inline std::array<std::array<RigidLocal::Cluster,RigidLocal::clusters>,2> RigidLocal::side_{};
+inline std::array<RigidLocal::Cluster,RigidLocal::body_clusters> RigidLocal::body_{};
 
 class Place {
 public:
@@ -1016,18 +1048,26 @@ public:
         if(now_s<0) now_s=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         Slot& slot=ring_[frame%slots];
         slot.ready.store(0,std::memory_order_release);
-        for(unsigned s=0;s<2;++s) {
+        const BodyStage bs=body_staged_;body_staged_=BodyStage{};   // the body side's input this render (stage_body), else none
+        for(unsigned s=0;s<Sides::all;++s) {
             roll_census(s,frame);kind_[s].store(0,std::memory_order_relaxed);cert_pending_[s].valid=false;
             Side& out=slot.side[s];out=Side{};
             Mat model{},inverse_model{};
             Read& rd=reads_[s];
-            RigidLocal::fold(s,raw[s] && side_reach[s]>0?ids[s]:0);   // v1223: the last render's L samples; a new held thing resets
-            if(!raw[s]) {last_[s]={};rd={};continue;}
-            model=model_of(raw[s]);
+            // side 2 (the body): a frame of its own that nothing is drawn with (the pelvis point, a fixed skew orientation), B = F, one constant id
+            const bool body=s==Sides::body;
+            const bool in_ok=body?bs.valid:raw[s]!=nullptr;
+            const double reach_s=body?body_reach:side_reach[s];
+            const std::uintptr_t id_s=body?body_id:ids[s];
+            const Mat* bound_s=body?&bs.model:bound[s];
+            const float* read_s=body?nullptr:body_read[s];
+            RigidLocal::fold(s,body?body_id:in_ok && reach_s>0?id_s:0);   // v1223: the last render's L samples; a new held thing resets (the body side's clusters stay: its id never changes)
+            if(!in_ok) {last_[s]={};rd={};continue;}
+            model=body?bs.model:model_of(raw[s]);
             if(!finite(model) || !inverse(model,inverse_model)) {last_[s]={};rd={};continue;}
             if(rd.cur_ok && rd.cur_frame!=frame) {rd.prior=rd.cur;rd.prior_id=rd.cur_id;rd.prior_ok=true;}   // a republish of the same render keeps its prior
-            rd.cur=model;rd.cur_id=ids[s];rd.cur_frame=frame;rd.cur_ok=true;
-            if(rd.ring_id!=ids[s] || !ids[s]) {rd.ring_n=0;rd.ring_id=ids[s];}   // v1239: the ring holds one thing's distinct reads
+            rd.cur=model;rd.cur_id=id_s;rd.cur_frame=frame;rd.cur_ok=true;
+            if(rd.ring_id!=id_s || !id_s) {rd.ring_n=0;rd.ring_id=id_s;}   // v1239: the ring holds one thing's distinct reads
             if(!rd.ring_n || distance(rd.ring[0],model)>1e-7 || frame_angle(rd.ring[0],model)>1e-7) {
                 for(unsigned k=std::min<unsigned>(rd.ring_n,Side::max_hist);k>0;--k) {rd.ring[k]=rd.ring[k-1];rd.ring_t[k]=rd.ring_t[k-1];}
                 rd.ring[0]=model;rd.ring_t[0]=now_s;rd.ring_n=std::min<unsigned>(rd.ring_n+1,Side::max_hist+1);
@@ -1038,8 +1078,8 @@ public:
             // stayed at the trailing body, and the next render put it back on the hand - the flip. The body frame native_grab sampled for this hold is
             // published as one more earlier read of the same thing: a draw composed from it matches an exact historical read (base B, L relative to
             // that read), so it is placed on the hand like every other frame.
-            if(body_read[s] && ids[s] && rd.ring_n) {
-                const Mat body_model=model_of(body_read[s]);
+            if(read_s && id_s && rd.ring_n) {
+                const Mat body_model=model_of(read_s);
                 if(finite(body_model) && distance(body_model,model)<=alt_max_m &&
                    (distance(rd.ring[0],body_model)>1e-7 || frame_angle(rd.ring[0],body_model)>1e-7)) {
                     const unsigned last=std::min<unsigned>(rd.ring_n,Side::max_hist);
@@ -1047,19 +1087,34 @@ public:
                     rd.ring[1]=body_model;rd.ring_t[1]=now_s;rd.ring_n=std::min<unsigned>(rd.ring_n+1,Side::max_hist+1);
                 }
             }
-            out.valid=true;out.model=model;out.reach=side_reach[s];out.rigid=side_reach[s]>0;out.src=staged_[s].src;out.nsrc=staged_[s].nsrc;
-            if(!bound[s] || !finite(*bound[s])) {last_[s]={};continue;}   // no G yet: no placement, no previous chain
-            out.bound=true;out.bound_frame=*bound[s];out.provisional=staged_[s].provisional;
+            out.valid=true;out.model=model;out.reach=reach_s;out.rigid=reach_s>0;out.src=staged_[s].src;out.nsrc=staged_[s].nsrc;
+            if(!bound_s || !finite(*bound_s)) {last_[s]={};continue;}   // no G yet: no placement, no previous chain
+            out.bound=true;out.bound_frame=*bound_s;out.provisional=staged_[s].provisional;
             if(out.provisional) provisional_renders_.fetch_add(1,std::memory_order_relaxed);
-            out.delta=mul(*bound[s],inverse_model);
+            out.delta=mul(*bound_s,inverse_model);
             {   // v1304: each part's place on the weapon (see Side::extra_r)
-                const bool prior_same=rd.prior_ok && rd.prior_id==ids[s];Mat inv_prior{};const bool have_prior=prior_same && inverse(rd.prior,inv_prior);
+                const bool prior_same=rd.prior_ok && rd.prior_id==id_s;Mat inv_prior{};const bool have_prior=prior_same && inverse(rd.prior,inv_prior);
                 const bool still_f=prior_same && distance(rd.prior,model)<1e-5 && frame_angle(rd.prior,model)<1e-5;
-                if(kid_owner_[s]!=ids[s]) {kid_owner_[s]=ids[s];kidk_[s]={};}
-                for(unsigned k=0;k<staged_[s].extras && out.extras<Side::max_extra;++k) {
+                if(kid_owner_[s]!=id_s) {kid_owner_[s]=id_s;kidk_[s]={};}
+                for(unsigned k=0;k<staged_[s].extras && out.extras<extra_cap(s);++k) {
                     const Mat& e=staged_[s].extra[k];
                     if(!finite(e) || distance(e,model)>alt_max_m) continue;
                     const unsigned i=out.extras++;out.extra[i]=e;
+                    if(staged_[s].extra_has_target[k]) {   // v145817: its own target this render, not the lead's motion
+                        Mat inv_b{},inv_t{};const Mat& target=staged_[s].extra_target[k];const std::uintptr_t tid=staged_[s].extra_id[k];
+                        if(finite(target) && inverse(*bound_s,inv_b) && inverse(e,inv_t)) {
+                            out.extra_r[i]=mul(mul(inv_b,target),inv_t);out.extra_rok[i]=true;child_targets_.fetch_add(1,std::memory_order_relaxed);
+                            // v145818: its previous rows from its own previous target (the same child id last publish; none yet: no motion)
+                            TgtPrev* tp=nullptr;for(auto& c:tgt_prev_[s]) if(tid && c.id==tid) {tp=&c;break;}
+                            // 2026-11-28: only the target of this side's PREVIOUS publish is a previous pose (a child that skipped renders - a body
+                            // item culled or put back - kept its target from before the gap and showed that jump as motion): else no motion
+                            const bool tp_prev=tp && last_[s].valid && tp->frame==last_[s].frame;
+                            out.extra_tgt[i]=true;out.extra_prevr[i]=mul(tp_prev?tp->t:target,inv_t);
+                            if(!tp && tid) {tp=&tgt_prev_[s][0];for(auto& c:tgt_prev_[s]) if(c.stamp<tp->stamp) tp=&c;tp->id=tid;}   // the oldest entry
+                            if(tp) {tp->t=target;tp->stamp=++tgt_clock_;tp->frame=frame;}
+                        }
+                        continue;
+                    }
                     const std::uintptr_t id=staged_[s].extra_id[k];Mat inv_e{};
                     if(!child_rebase.load(std::memory_order_relaxed) || !id || !inverse(e,inv_e)) continue;
                     KidK* kk=nullptr;for(auto& c:kidk_[s]) if(c.id==id) {kk=&c;break;}
@@ -1100,12 +1155,12 @@ public:
             else {out.prev=out.delta;out.relative=identity();}
             out.prev_eye[0]=out.prev_eye[1]=out.prev;
             out.prev_eye_ok[0]=out.prev_eye_ok[1]=out.have_prev;
-            if(Mat inverse_prior{};ids[s] && rd.prior_ok && rd.prior_id==ids[s] && distance(rd.prior,model)<=alt_max_m &&
+            if(Mat inverse_prior{};id_s && rd.prior_ok && rd.prior_id==id_s && distance(rd.prior,model)<=alt_max_m &&
                (distance(rd.prior,model)>1e-7 || angle(rd.prior,model)>1e-7) && inverse(rd.prior,inverse_prior)) {
-                out.alt=true;out.alt_model=rd.prior;out.alt_delta=mul(*bound[s],inverse_prior);
+                out.alt=true;out.alt_model=rd.prior;out.alt_delta=mul(*bound_s,inverse_prior);
                 out.alt_prev_eye[0]=out.alt_prev_eye[1]=mul(mul(out.prev,model),inverse_prior);   // B_prev * inverse(F_prior)
             }
-            if(out.rigid && ids[s]) {   // v1239: the earlier distinct reads (exact matches of their ticks) and the predicted-match gates
+            if(out.rigid && id_s) {   // v1239: the earlier distinct reads (exact matches of their ticks) and the predicted-match gates
                 for(unsigned k=1;k<rd.ring_n && out.hists<Side::max_hist;++k) {
                     const Mat& h=rd.ring[k];
                     if(distance(h,model)>alt_max_m || (out.alt && distance(h,out.alt_model)<=1e-7 && frame_angle(h,out.alt_model)<=1e-7)) continue;
@@ -1116,12 +1171,13 @@ public:
                 out.gate_m=std::min(.05+mps*.05,out.reach);
                 out.gate_rad=std::min((10.+rps*57.29577951308232*.05)/57.29577951308232,45./57.29577951308232);
             }
-            l={true,out.have_prev,frame,out.prev_frame,model,*bound[s],out.prev,out.relative};
+            if(body) {out.hists=0;out.alt=false;}   // nothing is drawn with the body side's own frame: only its children are matched (the gates stay: the pelvis' speed)
+            l={true,out.have_prev,frame,out.prev_frame,model,*bound_s,out.prev,out.relative};
             published_side_[s].fetch_add(1,std::memory_order_relaxed);
-            if(staged_[s].kind>=kind_prop) {auto& c=cert_pending_[s];c.valid=true;c.f=model;c.b=*bound[s];c.bucket=staged_[s].bucket;c.kind=staged_[s].kind;c.id=ids[s];c.src=staged_[s].src;c.nsrc=staged_[s].nsrc;c.rig_mm=staged_[s].rig_mm;c.rig_deg=staged_[s].rig_deg;}   // v1258
+            if(staged_[s].kind>=kind_prop && !body) {auto& c=cert_pending_[s];c.valid=true;c.f=model;c.b=*bound_s;c.bucket=staged_[s].bucket;c.kind=staged_[s].kind;c.id=id_s;c.src=staged_[s].src;c.nsrc=staged_[s].nsrc;c.rig_mm=staged_[s].rig_mm;c.rig_deg=staged_[s].rig_deg;}   // v1258
         }
         slot.nsph=0;   // v1284 (B1): a sphere per published frame (F, previous read, children, earlier reads), merged when within 2 cm
-        for(unsigned s=0;s<2;++s) {
+        for(unsigned s=0;s<Sides::all;++s) {
             const Side& w=slot.side[s];if(!w.valid) continue;
             const double r=reach_of(w)*(w.rigid?2.:1.)+.05;   // a held thing's predicted match: the part within reach of a raw pose within reach of F
             for(int h=0;h<frames_end(w);++h) if(has_frame(w,h)) add_sphere(slot.sph,slot.nsph,frame_of(w,h),r);
@@ -1145,12 +1201,42 @@ public:
     // renders in which it was placed somewhere AND a near draw of the same axes stayed unplaced (mixed: two images of one thing), renders placed
     // without any draw carrying previous rows (no motion vector of its own: the TAA/upscaler reprojects it as background), renders with no draw
     // placed at all; and per draw placed / with previous rows / child-matched / unplaced near-like / unplaced near-other.
-    enum Kind:unsigned {kind_none,kind_weapon,kind_prop,kind_use,kind_bind,kind_severed,kinds};
+    enum Kind:unsigned {kind_none,kind_weapon,kind_prop,kind_use,kind_bind,kind_severed,kind_body,kinds};   // kind_body: the body side (2026-11-28)
     // Publisher, before publish_bound: what this side holds and the frames of the entities bound to it (children, max Side::max_extra).
-    static void stage(unsigned s,unsigned kind,const Mat* extra=nullptr,unsigned n=0,bool provisional=false,const std::uintptr_t* ids=nullptr) noexcept {
-        if(s>1) return;
+    // v145817 (user, DOTO headset v145816: "with any second weapon the Voltaic becomes unstable"): targets[k] (with has_target[k]) is where child k's
+    // entity frame belongs this render (the forearm gun under the hand's mine: its own forearm, not the hand's motion); its draws go there
+    // (extra_r = inverse(B) * target * inverse(E_k)) instead of riding the lead with its learned place.
+    static void stage(unsigned s,unsigned kind,const Mat* extra=nullptr,unsigned n=0,bool provisional=false,const std::uintptr_t* ids=nullptr,
+                      const Mat* targets=nullptr,const bool* has_target=nullptr) noexcept {
+        if(s>=Sides::all) return;
         staged_[s].kind=kind<kinds?kind:0u;staged_[s].provisional=provisional;   // v1284 (C2)
-        for(unsigned k=0;extra && k<n && staged_[s].extras<Side::max_extra;++k) {staged_[s].extra_id[staged_[s].extras]=ids?ids[k]:0;staged_[s].extra[staged_[s].extras++]=extra[k];}
+        for(unsigned k=0;extra && k<n && staged_[s].extras<extra_cap(s);++k) {
+            const unsigned j=staged_[s].extras;staged_[s].extra_id[j]=ids?ids[k]:0;
+            staged_[s].extra_has_target[j]=targets && has_target && has_target[k];if(staged_[s].extra_has_target[j]) staged_[s].extra_target[j]=targets[k];
+            staged_[s].extra[staged_[s].extras++]=extra[k];}
+    }
+    // 2026-11-28 (user, D2 headset v1532: "belt items render very unstable when I move, and still fall behind"; DOTO: never placed at all - no
+    // free hand side). The body side: publisher, before publish_bound, each render the body items are drawn. at = the drawn pelvis (world);
+    // frames[k] = an item's (or one of its parts') model frame as read now, targets[k] = where that frame belongs on the body as it is drawn
+    // this render, ids[k] = its entity. Every frame is a child with its own target (v145817): a draw composed from frames[k] goes to
+    // targets[k] * inverse(frames[k]) * M, whatever the other items do and whatever the hands hold; its previous rows from its own previous
+    // target. The side's own frame is the pelvis point with a fixed skew orientation that no draw carries, so nothing is ever matched to it,
+    // and its id is constant, so the learned places (RigidLocal) outlive any item coming or going. Not staged = the side is not published.
+    static constexpr double body_reach=.3;static constexpr std::uintptr_t body_id=1;   // never an entity's address (decimal: the DOTO port translates hex literals)
+    static constexpr unsigned extra_cap(unsigned s) noexcept {return s==Sides::body?Side::body_extra:Side::max_extra;}
+    static Mat body_frame(const double at[3]) noexcept {
+        Mat m=identity();   // an orthonormal, right-handed frame no model is authored in (rows .36 .48 .8 / -.8 .6 0 / -.48 -.64 .6)
+        m[0]=.36;m[1]=.48;m[2]=.8;m[4]=-.8;m[5]=.6;m[6]=0;m[8]=-.48;m[9]=-.64;m[10]=.6;m[3]=at[0];m[7]=at[1];m[11]=at[2];return m;
+    }
+    static unsigned stage_body(const double at[3],const Mat* frames,const Mat* targets,const std::uintptr_t* ids,unsigned n) noexcept {
+        const Mat model=body_frame(at);
+        if(!finite(model) || !frames || !targets || !n) return 0;
+        std::array<bool,Side::cap> has{};has.fill(true);
+        staged_[Sides::body]=Staged{};
+        stage(Sides::body,kind_body,frames,std::min<unsigned>(n,Side::body_extra),false,ids,targets,has.data());
+        RigidLocal::set_path(Sides::body,RigidLocal::path_body);
+        body_staged_.valid=true;body_staged_.model=model;
+        return staged_[Sides::body].extras;
     }
     // v1258 one-pose certificate (status weapon_draw.place.one_pose). Publisher, before publish_bound: the player's motion this render (bucket
     // still / walk / turn) and the engine-side poses an unplaced draw of the thing could have been composed from, as model frames: [0] the pose the
@@ -1159,7 +1245,7 @@ public:
     static unsigned bucket_of(double player_mps,double yaw_dps) noexcept {return std::abs(yaw_dps)>=20.?b_turn:player_mps>=2.5?b_run:player_mps>=.3?b_walk:b_still;}
     // v1262 rig_mm / rig_deg (>= 0): the rig the drawn hold was noted with (its image's publication) against the same reading at this begin.
     static void stage_motion(unsigned s,double player_mps,double yaw_dps,const Mat* given=nullptr,const Mat* body=nullptr,double rig_mm=-1,double rig_deg=-1) noexcept {
-        if(s>1) return;
+        if(s>=Sides::all) return;
         staged_[s].bucket=bucket_of(player_mps,yaw_dps);staged_[s].rig_mm=rig_mm;staged_[s].rig_deg=rig_deg;
         staged_[s].nsrc=0;
         if(given && finite(*given)) staged_[s].src[staged_[s].nsrc++]=*given;else staged_[s].src[staged_[s].nsrc++]=Mat{};
@@ -1173,7 +1259,7 @@ public:
     // ObjectMotion, per draw that reached the placement (rig draws excluded): its result and whether previous rows were written for it.
     // frame: the publish the draw was placed from (paired passes; 0 = not recorded).
     static void census(const Result& r,bool with_prev,std::uint32_t frame=0) noexcept {
-        const int s=r.side>=0?r.side:r.near_side;if(s<0 || s>1) return;
+        const int s=r.side>=0?(r.place>=0?r.place:r.side):(r.near_place>=0?r.near_place:r.near_side);if(s<0 || s>=static_cast<int>(Sides::all)) return;   // the true side (a body draw reports a hand index in side)
         const unsigned k=kind_[static_cast<unsigned>(s)].load(std::memory_order_relaxed);
         auto& d=draws_[k];
         if(r.side>=0) {
@@ -1190,7 +1276,7 @@ public:
     // its axis lengths / orthogonality (a degenerate or non-rigid L) and, per render, the largest spread between the L of different keys
     // (depth pass vs colour pass placed apart: the colour pass then fails the depth test the placed depth pass wrote).
     static void severed_draw(const Result& r,std::uint64_t key,std::uint64_t layout,unsigned size,unsigned pass) noexcept {
-        if(r.side<0 || r.side>1 || kind_[static_cast<unsigned>(r.side)].load(std::memory_order_relaxed)!=kind_severed) return;
+        if(r.side<0 || r.side>1 || r.body || kind_[static_cast<unsigned>(r.side)].load(std::memory_order_relaxed)!=kind_severed) return;
         const Mat l=last_l_;
         weapon_perf::Counted<std::mutex> lock(sev_mutex_,weapon_perf::l_severed);
         SevDraw* d=nullptr;
@@ -1228,7 +1314,7 @@ public:
         return o+"]}";
     }
     static std::string census_json() {
-        static constexpr const char* names[kinds]={"none","weapon","prop","use","bind","severed"};
+        static constexpr const char* names[kinds]={"none","weapon","prop","use","bind","severed","body"};
         std::string o="{";
         for(unsigned k=1;k<kinds;++k) {
             o+=std::string(k>1?",":"")+"\""+names[k]+"\":{\"renders\":"+std::to_string(renders_[k][0].load())+",\"mixed\":"+std::to_string(renders_[k][1].load())
@@ -1241,7 +1327,7 @@ public:
         // v1239: predicted matches, how far the draw's implied pose was from the latest read (mm edges 1 2 5 10 20 50 100 200; deg .25 .5 1 2 5 10 20 45)
         o+=",\"predicted_offset\":{\"mm\":[";for(unsigned i=0;i<9;++i) o+=(i?",":"")+std::to_string(pred_mm_[i].load());
         o+="],\"deg\":[";for(unsigned i=0;i<9;++i) o+=(i?",":"")+std::to_string(pred_deg_[i].load());
-        o+="]},\"children_published\":"+std::to_string(children_.load());
+        o+="]},\"children_published\":"+std::to_string(children_.load())+",\"children_targeted\":"+std::to_string(child_targets_.load());
         // v1259: renders with a held thing placed, by eye [both, eye 0 only, eye 1 only, both from one publish], with / without a secondary pass
         return o+",\"eyes\":"+eyes_json()+'}';
     }
@@ -1252,7 +1338,7 @@ public:
     }
     // v1258 status weapon_draw.place.one_pose: per held kind (renders > 0) and bucket still / walk / turn; source = [F, B, given, body] (mm).
     static std::string one_pose_json() {
-        static constexpr const char* kn[kinds]={"none","weapon","prop","use","bind","severed"};
+        static constexpr const char* kn[kinds]={"none","weapon","prop","use","bind","severed","body"};
         static constexpr const char* bn[buckets]={"still","walk","run","turn"};
         static constexpr const char* sn[4]={"F","B","given","body"};
         std::lock_guard<std::mutex> lock(cert_mutex_);
@@ -1275,10 +1361,10 @@ public:
         return o+"}";
     }
     static void clear() noexcept {RigidLocal::clear();for(auto& s:ring_) s.ready.store(0,std::memory_order_release);last_={};older_={};older2_={};reads_={};latest_frame_.store(0,std::memory_order_relaxed);
-        cert_pending_={};cert_prev_={};}   // v1258
+        cert_pending_={};cert_prev_={};body_staged_=BodyStage{};}   // v1258
     static std::uint64_t published() noexcept {return published_.load(std::memory_order_relaxed);}
-    static std::uint64_t published(unsigned side) noexcept {return side<2?published_side_[side].load(std::memory_order_relaxed):0;}
-    static unsigned kind(unsigned side) noexcept {return side<2?kind_[side].load(std::memory_order_relaxed):0u;}   // v1283: what the last publish placed (0 none)
+    static std::uint64_t published(unsigned side) noexcept {return side<Sides::all?published_side_[side].load(std::memory_order_relaxed):0;}
+    static unsigned kind(unsigned side) noexcept {return side<Sides::all?kind_[side].load(std::memory_order_relaxed):0u;}   // v1283: what the last publish placed (0 none)
     // v1284 (B1): may this draw (MVP rows `cur` under `vp`) belong to anything the latest render published? false = no matrix work, no lock.
     // With the cull off (build/no-weapon-near-cull) always true: the callers take v1283's path.
     static bool near_any(const Mat& vp,const float* cur) noexcept {
@@ -1316,6 +1402,21 @@ public:
         for(int r=0;r<3;++r) for(int c=0;c<4;++c) {double t=a[static_cast<std::size_t>(r*4+3)]*(c==3?1.0:0.0);for(int k=0;k<3;++k) t+=a[static_cast<std::size_t>(r*4+k)]*m[static_cast<std::size_t>(k*4+c)];o[static_cast<std::size_t>(r*4+c)]=t;}
         return o;
     }
+    // 2026-11-28 (body side): Views carries the previous render's views for two sides (ObjectMotion builds it from two frame numbers). The body
+    // side's previous publish is asked for in the slot of a hand side that is not published, and found in whichever slot holds that frame
+    // (view_of: -1 = none, e.g. both hands published from other frames: the body draw then gets the camera-only previous of its own target).
+    static void prev_request(const Slot& slot,std::uint32_t& p0,std::uint32_t& p1) noexcept {
+        p0=slot.side[0].valid?slot.side[0].prev_frame:0;p1=slot.side[1].valid?slot.side[1].prev_frame:0;
+        const Side& b=slot.side[Sides::body];const std::uint32_t pb=b.valid?b.prev_frame:0;
+        if(pb && p0!=pb && p1!=pb) {if(!slot.side[0].valid) p0=pb;else if(!slot.side[1].valid) p1=pb;}
+    }
+    static int view_of(const Slot& slot,unsigned s) noexcept {
+        if(s<Sides::hands) return static_cast<int>(s);
+        std::uint32_t p0=0,p1=0;prev_request(slot,p0,p1);
+        const Side& b=slot.side[Sides::body];const std::uint32_t pb=b.valid?b.prev_frame:0;
+        return !pb?-1:p0==pb?0:p1==pb?1:-1;
+    }
+    static constexpr int report(int s) noexcept {return s>=static_cast<int>(Sides::hands)?static_cast<int>(Sides::hands)-1:s;}   // Result::side for a true side
     static double reach_of(const Side& w) noexcept {const double r=reach.load(std::memory_order_relaxed);return w.reach>0?std::min(w.reach,r):r;}
     static Mat full(const Rows& m) noexcept {Mat o=identity();for(std::size_t i=0;i<12;++i) o[i]=m[i];return o;}
 
@@ -1329,7 +1430,8 @@ public:
         if(!(cur[15]>0.01f && cur[15]<near_w.load(std::memory_order_relaxed))) return result;
         const Slot* slot=slot_of(frame);
         if(!slot) return result;
-        const Views* views_ptr=get_views(frame,slot->side[0].valid?slot->side[0].prev_frame:0,slot->side[1].valid?slot->side[1].prev_frame:0);
+        std::uint32_t req0=0,req1=0;prev_request(*slot,req0,req1);
+        const Views* views_ptr=get_views(frame,req0,req1);
         if(!views_ptr) {result.stage=no_views;return result;}
         const Views& views=*views_ptr;
         if(!views.ok[0] || !views.ok[1]) {result.stage=no_views;return result;}
@@ -1342,8 +1444,8 @@ public:
         }
         Rows cur_model[2]{};
         for(unsigned e=0;e<2;++e) if(views.ok[e] && (!pass_eye_ok || static_cast<int>(e)==pass_eye)) cur_model[e]=model_rows(views.inv[e].data(),cur);
-        double side_distance[2]={-1,-1};bool side_oriented=false;int hit[2]={0,0};   // hit: frame_of index (0 F, 1 previous read, 2+k child k)
-        for(unsigned s=0;s<2;++s) {
+        double side_distance[Sides::all]={-1,-1,-1};bool side_oriented=false;int hit[Sides::all]={0,0,0};   // hit: frame_of index (0 F, 1 previous read, 2+k child k)
+        for(unsigned s=0;s<Sides::all;++s) {
             const Side& w=slot->side[s];
             if(!w.valid) continue;
             for(unsigned e=0;e<2;++e) {
@@ -1360,14 +1462,17 @@ public:
             }
         }
         int candidate=-1;
-        if(side_distance[0]>=0 && side_distance[1]>=0) {
-            if(std::abs(side_distance[0]-side_distance[1])<=origin_tie.load(std::memory_order_relaxed)) {
-                result.stage=ambiguous;result.hint=side_distance[1]<side_distance[0]?1:0;return result;
+        {   // the nearest matching side; two within origin_tie of each other: ambiguous (the lower side wins an exact tie, as before)
+            int second=-1;
+            for(int s=0;s<static_cast<int>(Sides::all);++s) {
+                if(side_distance[s]<0) continue;
+                if(candidate<0 || side_distance[s]<side_distance[candidate]) {second=candidate;candidate=s;}
+                else if(second<0 || side_distance[s]<side_distance[second]) second=s;
             }
-            candidate=side_distance[1]<side_distance[0]?1:0;
+            if(candidate>=0 && second>=0 && std::abs(side_distance[candidate]-side_distance[second])<=origin_tie.load(std::memory_order_relaxed)) {
+                result.stage=ambiguous;result.hint=report(candidate);return result;
+            }
         }
-        else if(side_distance[0]>=0) candidate=0;
-        else if(side_distance[1]>=0) candidate=1;
         // v1320 (user, v1319 stereo: a carried whale-oil tank "strongly doubles"; sims: a game-carried bottle was placed in ~9 % of its draws, the
         // others refused as not rigid, and 895 of 898 unplaced renders decoded onto the thing's frame through this eye's PREVIOUS view-projection -
         // the engine composed them with the stale view, so the draw alternated between the hand and the game's pose): a held thing's draw that
@@ -1385,14 +1490,14 @@ public:
         if(candidate<0 && pass_eye_ok && stale_view_match.load(std::memory_order_relaxed)) {
             const unsigned e=static_cast<unsigned>(pass_eye);
             const bool wide=stale_view_history.load(std::memory_order_relaxed);
-            for(unsigned s=0;s<2 && candidate<0;++s) {
-                const Side& w=slot->side[s];
-                if(!w.valid || !w.bound || !w.rigid || !views.prev_ok[s][e]) continue;
+            for(unsigned s=0;s<Sides::all && candidate<0;++s) {
+                const Side& w=slot->side[s];const int vi=view_of(*slot,s);
+                if(!w.valid || !w.bound || !w.rigid || vi<0 || !views.prev_ok[vi][e]) continue;
                 std::array<Mat,8> ls{};unsigned nl=0;bool own=false;
                 if(Mat l{};RigidLocal::settled_l(s,draw_key,l)) {ls[nl++]=l;own=true;}
                 else if(wide) nl=RigidLocal::settled_ls(s,ls.data(),static_cast<unsigned>(ls.size()));
                 if(!nl) continue;
-                const Rows pm=model_rows(views.prev_inv[s][e].data(),cur);const Mat got=full(pm);
+                const Rows pm=model_rows(views.prev_inv[vi][e].data(),cur);const Mat got=full(pm);
                 for(int h=0;h<frames_end(w) && candidate<0;++h) {
                     if(!has_frame(w,h) || (h>1 && h<hist0) || (h && !wide)) continue;
                     const Mat& fh=frame_of(w,h);
@@ -1415,8 +1520,9 @@ public:
             if(predict_place(*slot,full(cur_model[pass_eye]),draw_key,frame,candidate,ref,predicted_x,predicted_l)) {predicted=true;hit[candidate]=ref;}
         }
         if(candidate<0) {result.stage=side_oriented?far_away:rejected;return result;}
-        result.hint=candidate;
+        result.hint=report(candidate);
         const Side& w=slot->side[static_cast<unsigned>(candidate)];
+        const int cv=view_of(*slot,static_cast<unsigned>(candidate));   // this side's previous views in Views (-1: none)
         if(!w.bound) {result.stage=unbound;return result;}
         int eye=-1;bool tagged=false,last_frame=false;
         if(pass_eye_ok) eye=pass_eye;
@@ -1431,10 +1537,10 @@ public:
             };
             if(same_orientation(cur_model[1],w.model,tol) && worst(cur_model[1],prev_in_view[0])<=id) certify(1,false);
             if(same_orientation(cur_model[0],w.model,tol) && worst(cur_model[0],prev_in_view[1])<=id) certify(0,false);
-            const bool previous=w.have_prev && views.prev_frame[candidate]==w.prev_frame && views.prev_ok[candidate][0] && views.prev_ok[candidate][1];
+            const bool previous=w.have_prev && cv>=0 && views.prev_frame[cv]==w.prev_frame && views.prev_ok[cv][0] && views.prev_ok[cv][1];
             if(previous && (eye<0 || eye==-2)) {
-                for(unsigned src=0;src<2;++src) if(views.prev_ok[candidate][src]) {
-                    const Rows before=model_rows(views.prev_inv[candidate][src].data(),prev);
+                for(unsigned src=0;src<2;++src) if(views.prev_ok[cv][src]) {
+                    const Rows before=model_rows(views.prev_inv[cv][src].data(),prev);
                     for(unsigned e=0;e<2;++e) if(same_orientation(cur_model[e],w.model,tol) && worst(before,product(w.relative,cur_model[e]))<=id) certify(static_cast<int>(e),true);
                 }
             }
@@ -1449,7 +1555,7 @@ public:
         if(!predicted && !(origin_distance(model,matched)<=reach_of(w))) {result.stage=far_away;return result;}
         const Mat m=full(model);
         const Mat vp=views.vp[eye];
-        const bool previous=w.have_prev && w.prev_eye_ok[eye] && views.prev_frame[candidate]==w.prev_frame && views.prev_ok[candidate][eye];
+        const bool previous=w.have_prev && w.prev_eye_ok[eye] && cv>=0 && views.prev_frame[cv]==w.prev_frame && views.prev_ok[cv][eye];
         Mat hist_delta{},hist_prev{};
         if(use_hist && !rebase(w,h,static_cast<unsigned>(eye),hist_delta,hist_prev)) {result.stage=rejected;return result;}
         // v1320: a part through its place on the weapon (B * L_k, previous B_prev * L_k), as place_one_view and the shadow pass place it since
@@ -1457,7 +1563,8 @@ public:
         // body there - and since v1318 every part of a held weapon is a plain draw placed here.
         const bool use_kid=!use_alt && !use_hist && h>1 && w.extra_rok[static_cast<std::size_t>(h-2)];
         Mat kid_delta{},kid_prev{};
-        if(use_kid) {const Mat& r=w.extra_r[static_cast<std::size_t>(h-2)];kid_delta=mul(w.bound_frame,r);kid_prev=mul(mul(w.prev_eye[static_cast<unsigned>(eye)],w.model),r);}
+        if(use_kid) {const std::size_t k=static_cast<std::size_t>(h-2);const Mat& r=w.extra_r[k];kid_delta=mul(w.bound_frame,r);
+            kid_prev=w.extra_tgt[k]?w.extra_prevr[k]:mul(mul(w.prev_eye[static_cast<unsigned>(eye)],w.model),r);}   // v145818: a targeted child's own previous pose
         const Mat& delta=use_alt?w.alt_delta:use_hist?hist_delta:use_kid?kid_delta:w.delta;
         const Mat& prev_eye=use_alt?w.alt_prev_eye[static_cast<unsigned>(eye)]:use_hist?hist_prev:use_kid?kid_prev:w.prev_eye[static_cast<unsigned>(eye)];
         Mat l=predicted_l;const unsigned lref=predicted?static_cast<unsigned>(h):l_ref(h);
@@ -1466,16 +1573,17 @@ public:
         const Mat x=predicted?predicted_x:rigid?mul(matched,l):m;   // v1223: F_used * settled L (else M); v1239: predicted = F * L
         note_l(matched,x,frame);   // v1240 severed diagnostic (L relative to the matched frame)
         const Mat now=rigid?rigid_now(w,vp,lref,l):mul(mul(vp,delta),x);   // v1241: a held part: one product for every pass and match kind
-        const Mat before=previous?mul(mul(views.prev_vp[candidate][eye],prev_eye),x):mul(mul(vp,prev_eye),x);
+        const Mat before=previous?mul(mul(views.prev_vp[cv][eye],prev_eye),x):mul(mul(vp,prev_eye),x);
         for(std::size_t i=0;i<16;++i) {cur_out[i]=static_cast<float>(now[i]);prev_out[i]=static_cast<float>(before[i]);}
         if(rigid && weapon_perf::enabled()) RigidLocal::note_placed(static_cast<unsigned>(candidate),lref,frame,l,vp,cur_out);   // v1241 pass_spread_renders (v1284 B6: diagnostics)
         if(still_out) {
-            const bool view_before=views.prev_frame[candidate]==w.prev_frame && w.prev_frame && views.prev_ok[candidate][eye];
-            const Mat still=view_before?mul(mul(views.prev_vp[candidate][eye],delta),x):now;
+            const bool view_before=cv>=0 && views.prev_frame[cv]==w.prev_frame && w.prev_frame && views.prev_ok[cv][eye];
+            const Mat still=view_before?mul(mul(views.prev_vp[cv][eye],delta),x):now;
             for(std::size_t i=0;i<16;++i) still_out[i]=static_cast<float>(still[i]);
         }
         if(!still(*slot,frame)) {result.stage=rejected;return result;}
-        result.side=candidate;result.eye=eye;result.alt=use_alt;result.extra=h>1 && h<hist0;result.predicted=predicted;result.age=age_of(w,h);
+        note_reflection(result,m,mul(views.inv[eye],now));
+        result.side=report(candidate);result.place=candidate;result.body=candidate==static_cast<int>(Sides::body);result.eye=eye;result.alt=use_alt;result.extra=h>1 && h<hist0;result.predicted=predicted;result.age=age_of(w,h);
         result.stage=pass_eye_ok?placed_pass:tagged?placed_tagged:last_frame?placed_last_frame:placed_same_frame;
         if(weapon_perf::enabled()) note_match(static_cast<unsigned>(candidate),result);   // v1284 (B6)
         return result;
@@ -1486,7 +1594,8 @@ public:
         Result r=place(frame,get_views,cur,prev,cur_out,prev_out,tag_eye,pass_eye,still_out,draw_key);
         if(!census_near || r.stage==no_views || !(cur[15]>0.01f && cur[15]<near_w.load(std::memory_order_relaxed))) return r;
         const Slot* slot=slot_of(frame);if(!slot) return r;
-        const Views* v=get_views(frame,slot->side[0].valid?slot->side[0].prev_frame:0,slot->side[1].valid?slot->side[1].prev_frame:0);
+        std::uint32_t req0=0,req1=0;prev_request(*slot,req0,req1);
+        const Views* v=get_views(frame,req0,req1);
         const unsigned e=pass_eye==0 || pass_eye==1?static_cast<unsigned>(pass_eye):tag_eye==1?1u:0u;
         if(v && v->ok[e]) trace(*slot,*v,e,cur,draw_key,frame,r);   // v1363 diagnostics
         if(r.side>=0) return r;
@@ -1502,14 +1611,16 @@ public:
     static std::int64_t now_us() noexcept {return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
     static void trace(const Slot& slot,const Views& v,unsigned e,const float* cur,std::uint64_t key,std::uint32_t frame,const Result& r) noexcept {
         const bool placed=r.side>=0;
-        if(placed && !slot.side[static_cast<unsigned>(r.side)].rigid) return;   // weapons: not traced
+        const int placed_side=r.place>=0?r.place:r.side;   // the true side
+        if(placed && !slot.side[static_cast<unsigned>(placed_side)].rigid) return;   // weapons: not traced
         {std::lock_guard<std::mutex> lock(trace_m_);if(placed?(++trace_placed_%32u)!=1u:trace_unplaced_>=3000u) return;}
         if(!placed && !in_any(slot.sph,slot.nsph,v.vp[e],cur)) return;   // near nothing published
-        for(unsigned s=0;s<2;++s) {
-            const Side& w=slot.side[s];if(!w.valid || !w.bound || !w.rigid || (placed && r.side!=static_cast<int>(s))) continue;
+        for(unsigned s=0;s<Sides::all;++s) {
+            const Side& w=slot.side[s];if(!w.valid || !w.bound || !w.rigid || (placed && placed_side!=static_cast<int>(s))) continue;
+            const int vi=view_of(slot,s);
             Mat l=identity();const bool own=RigidLocal::settled_l(s,key,l);if(!own) RigidLocal::settled_ls(s,&l,1);
             const Mat cm=full(model_rows(v.inv[e].data(),cur));
-            const bool prev_ok=v.prev_ok[s][e];const Mat pm=prev_ok?full(model_rows(v.prev_inv[s][e].data(),cur)):Mat{};
+            const bool prev_ok=vi>=0 && v.prev_ok[vi][e];const Mat pm=prev_ok?full(model_rows(v.prev_inv[vi][e].data(),cur)):Mat{};
             bool near_thing=false;
             const auto res=[&](const Mat& got,const Mat* f,char* out,std::size_t n) {   // "mm,deg" of got against f * L
                 if(!f || (*f)[15]!=1.) {std::snprintf(out,n,"-1,-1");return;}
@@ -1604,19 +1715,19 @@ public:
     // Which bound side's F / previous read / child this unplaced draw's model is within reach of (nearest), and whether its axes nearly agree.
     static void near_of(const Slot& slot,const Rows& m,Result& r) noexcept {
         double best=-1;const Mat mm=full(m);
-        for(unsigned s=0;s<2;++s) {
+        for(unsigned s=0;s<Sides::all;++s) {
             const Side& w=slot.side[s];if(!w.valid || !w.bound) continue;
             for(int h=0;h<2+static_cast<int>(w.extras);++h) {
                 if(h==1 && !w.alt) continue;
                 const Mat& f=frame_of(w,h);const double d=origin_distance(m,f);
                 if(d>reach_of(w) || (best>=0 && d>=best)) continue;
-                best=d;r.near_side=static_cast<int>(s);r.near_like=axes_angle(mm,f)<.1;
+                best=d;r.near_side=report(static_cast<int>(s));r.near_place=static_cast<int>(s);r.near_like=axes_angle(mm,f)<.1;
             }
         }
     }
     // The angle between two frames' rotations with each axis normalised (model frames carry scales).
     static double axes_angle(const Mat& a,const Mat& b) noexcept {return frame_angle(a,b);}
-    static constexpr int hist0=2+static_cast<int>(Side::max_extra);   // v1239: frame index of the first earlier read
+    static constexpr int hist0=2+static_cast<int>(Side::cap);   // v1239: frame index of the first earlier read (after the children's slots)
     static const Mat& frame_of(const Side& w,int h) noexcept {return h<=0?w.model:h==1?w.alt_model:h<hist0?w.extra[static_cast<std::size_t>(h-2)]:w.hist[static_cast<std::size_t>(h-hist0)];}
     static int frames_end(const Side& w) noexcept {return hist0+static_cast<int>(w.hists);}
     static bool has_frame(const Side& w,int h) noexcept {return h<=0 || (h==1 && w.alt) || (h>1 && h<hist0 && h-2<static_cast<int>(w.extras)) || (h>=hist0 && h<frames_end(w));}
@@ -1645,7 +1756,7 @@ public:
     // v1239 status: per kind, placed draws by match (now, earlier read by age 1..7, predicted) and predicted refusals
     enum MatchSlot:unsigned {m_now,m_age1,m_predicted=8,m_refused,m_slots=m_refused+4};
     static void note_match(unsigned side,const Result& r) noexcept {
-        if(side>1) return;
+        if(side>=Sides::all) return;
         const unsigned k=kind_[side].load(std::memory_order_relaxed);
         match_[k][r.predicted?m_predicted:std::min(static_cast<unsigned>(r.age),7u)].fetch_add(1,std::memory_order_relaxed);
     }
@@ -1659,7 +1770,7 @@ public:
     }
     // the matching side's predicted placement for place(): x = ref_latest * L, the thing's delta and previous binding
     static bool predict_place(const Slot& slot,const Mat& m,std::uint64_t key,std::uint32_t frame,int& side_out,int& ref_out,Mat& x,Mat& l) noexcept {
-        for(unsigned s=0;s<2;++s) {   // ponytail: side 0 first; two hands holding twins within each other's gate would need a nearest-of-both pick
+        for(unsigned s=0;s<Sides::all;++s) {   // ponytail: side 0 first; two hands holding twins within each other's gate would need a nearest-of-both pick
             const auto p=predicted(slot.side[s],s,key,frame,m);
             if(p.ok) {side_out=static_cast<int>(s);ref_out=static_cast<int>(p.ref);x=p.x;l=p.l;return true;}
         }
@@ -1694,6 +1805,7 @@ public:
         const Slot* b=side<2?slot_of(to):nullptr;if(!b) return 1;
         const Side& wb=b->side[side];if(!wb.valid || !wb.bound) return 2;
         if(distance(wb.model,model)>alt_max_m) return 3;
+        if(det3(wb.bound_frame)*det3(wb.model)<0) return 2;   // 2026-11-28: a reflected binding is not drawn through instance records
         const Mat placed=mul(wb.bound_frame,local);Mat prev=placed;
         for(const std::uint32_t back:{2u,1u}) if(const Slot* ps=to>back?slot_of(to-back):nullptr) {
             const Side& pw=ps->side[side];
@@ -1706,6 +1818,7 @@ public:
         const Slot* a=side<2?slot_of(from):nullptr;const Slot* b=side<2?slot_of(to):nullptr;if(!a || !b) return false;
         const Side& wa=a->side[side];const Side& wb=b->side[side];
         if(!wa.valid || !wa.bound || !wb.valid || !wb.bound || distance(wa.model,wb.model)>alt_max_m) return false;
+        if(det3(wb.bound_frame)*det3(wb.model)<0) return false;   // 2026-11-28: as at_hand
         Mat inv_a{},inv_b{};if(!inverse(wa.bound_frame,inv_a) || !inverse(wb.bound_frame,inv_b)) return false;
         const Mat placed=mul(wb.bound_frame,mul(inv_a,m));Mat prev=placed;
         for(const std::uint32_t back:{2u,1u}) if(const Slot* ps=to>back?slot_of(to-back):nullptr) {
@@ -1735,6 +1848,7 @@ public:
         // one-view frames, the v1191/C5 rule every other placed draw uses). v1308 took the previous frame's delta (the other eye's render) applied
         // to the engine's previous rows: one frame of hand motion short, a trail on the rings and mechanism. Now the part's place on the hand
         // (inverse(B) * placed now) carried by this eye's previous drawn hand: prev = B_prev * inverse(B) * placed.
+        if(det3(delta)<0) return -1;   // 2026-11-28: a reflected target (the mirrored forearm gun) has no front-face flip in instance records
         const Mat placed=mul(delta,m);Mat inverse_b{};
         Mat prev_placed=placed;const bool have_inverse=inverse(w.bound_frame,inverse_b);
         unsigned prev_kind=2;
@@ -1798,7 +1912,7 @@ public:
         if(culled) {miss_probe(*slot,m,0);return result;}   // v1305 diagnostics: a culled draw near a held weapon
         const double tol=axes_tol.load(std::memory_order_relaxed);
         int candidate=-1,hit=0;double best=-1;
-        for(unsigned side=0;side<2;++side) {
+        for(unsigned side=0;side<Sides::all;++side) {
             const Side& w=slot->side[side];if(!w.valid || !w.bound) continue;
             for(int h=0;h<frames_end(w);++h) {   // F, the previous read, v1237: the children, v1239: the earlier reads
                 if(!has_frame(w,h)) continue;
@@ -1829,7 +1943,9 @@ public:
         Mat inverse_f{};const Mat& f_used=use_alt || use_hist?matched:w.model;
         const bool inv_ok=use_kid?(inverse_f=w.extra_r[static_cast<std::size_t>(hit-2)],true):inverse(f_used,inverse_f);   // v1304: previous B * L_k * inverse(E_k)
         unsigned gap_slot=5;
-        if(prev_frame && prev_frame!=frame && inv_ok) if(const Slot* ps=slot_of(prev_frame)) {   // v1284 (C5): this eye's previous render
+        const bool kid_target=use_kid && w.extra_tgt[static_cast<std::size_t>(hit-2)];   // v145818: a targeted child's previous pose is its own
+        if(kid_target) {before=mul(mul(prev_vp,w.extra_prevr[static_cast<std::size_t>(hit-2)]),model);own_prev=true;gap_slot=0;}
+        if(!own_prev && prev_frame && prev_frame!=frame && inv_ok) if(const Slot* ps=slot_of(prev_frame)) {   // v1284 (C5): this eye's previous render
             const Side& pw=ps->side[static_cast<unsigned>(candidate)];
             if(pw.valid && pw.bound && distance(pw.model,w.model)<=alt_max_m) {
                 const Mat b_prev=pw.bound_frame;
@@ -1841,7 +1957,8 @@ public:
         for(std::size_t i=0;i<16;++i) {cur_out[i]=static_cast<float>(now[i]);prev_out[i]=static_cast<float>(before[i]);}
         if(rigid && weapon_perf::enabled()) RigidLocal::note_placed(static_cast<unsigned>(candidate),lref,frame,l,vp,cur_out);   // v1241 pass_spread_renders (v1284 B6: diagnostics)
         if(!still(*slot,frame)) {result.stage=rejected;if(weapon_perf::enabled()) miss_probe(*slot,m,2);return result;}
-        result.side=candidate;result.eye=-1;result.alt=use_alt;result.extra=hit>1 && hit<hist0;result.predicted=predicted;result.age=age_of(w,hit);result.stage=placed_pass;
+        note_reflection(result,full(m),mul(inv,now));
+        result.side=report(candidate);result.place=candidate;result.body=candidate==static_cast<int>(Sides::body);result.eye=-1;result.alt=use_alt;result.extra=hit>1 && hit<hist0;result.predicted=predicted;result.age=age_of(w,hit);result.stage=placed_pass;
         if(weapon_perf::enabled()) note_match(static_cast<unsigned>(candidate),result);   // v1284 (B6)
         return result;
     }
@@ -1852,7 +1969,7 @@ public:
     // render's shared sample); false = place the draw's own model rows (not a held thing, build/no-rigid-local, a degenerate frame).
     static bool rigid_part(const Side& w,unsigned side,const Mat& f,std::uint64_t key,std::uint32_t frame,const Mat& m,int h,Mat& l) noexcept {
         Mat inv_f{};
-        if(!w.rigid || side>1 || !RigidLocal::on.load(std::memory_order_relaxed) || !inverse(f,inv_f)) return false;
+        if(!w.rigid || side>=Sides::all || !RigidLocal::on.load(std::memory_order_relaxed) || !inverse(f,inv_f)) return false;
         RigidLocal::use(side,key,frame,mul(inv_f,m),l,l_ref(h),&m);
         return true;
     }
@@ -1893,10 +2010,12 @@ private:
     struct SevDraw {std::uint64_t key{},layout{},passes{},placed{};unsigned size{};double scale_min{1e9},scale_max{},ortho_max{};std::array<double,3> l_mm{};};
     inline static std::mutex sev_mutex_;static std::array<SevDraw,8> sev_;inline static unsigned sev_n_{};
     inline static std::uint32_t last_frame_l_{};inline static Mat sev_first_{};inline static std::uint64_t sev_first_key_{},sev_pairs_{},sev_apart_{};inline static double sev_spread_um_{};
-    struct Staged {unsigned kind{},extras{};std::array<Mat,Side::max_extra> extra{};std::array<std::uintptr_t,Side::max_extra> extra_id{};unsigned bucket{};std::array<Mat,2> src{};unsigned nsrc{};double rig_mm{-1},rig_deg{-1};bool provisional{};};   // v1258: motion bucket, source poses
-    static std::array<Staged,2> staged_;
+    struct Staged {unsigned kind{},extras{};std::array<Mat,Side::cap> extra{};std::array<std::uintptr_t,Side::cap> extra_id{};unsigned bucket{};std::array<Mat,2> src{};unsigned nsrc{};double rig_mm{-1},rig_deg{-1};bool provisional{};
+        std::array<Mat,Side::cap> extra_target{};std::array<bool,Side::cap> extra_has_target{};};   // v1258: motion bucket, source poses; v145817: a child's own target
+    static std::array<Staged,Sides::all> staged_;
+    struct BodyStage {bool valid{};Mat model{};};inline static BodyStage body_staged_{};   // publisher thread (stage_body -> publish_bound)
     struct KidK {std::uintptr_t id{};Mat k{},e{},l0{},l1{};bool ok{},have_e{},have_l{};};   // v1304 (publisher thread): a part's place on the weapon (v1317: + its two candidates last publish)
-    static std::array<std::array<KidK,16>,2> kidk_;inline static std::array<std::uintptr_t,2> kid_owner_{};
+    static std::array<std::array<KidK,16>,Sides::all> kidk_;inline static std::array<std::uintptr_t,Sides::all> kid_owner_{};
     inline static std::atomic<std::uint64_t> kid_lagged_{},kid_current_{},kid_unlearned_{};inline static std::array<std::atomic<std::uint64_t>,3> kid_learn_{};   // v1317: learned [at rest, in motion lagged, in motion current]
     static constexpr double kid_learn_m=1e-4;   // v1317: a step change under 0.1 mm teaches nothing (both candidates agree to a hair)
 public:
@@ -1921,13 +2040,15 @@ public:
     static std::string kid_json() {return "{\"lagged\":"+std::to_string(kid_lagged_.load())+",\"current\":"+std::to_string(kid_current_.load())+",\"unlearned\":"+std::to_string(kid_unlearned_.load())+
         ",\"learned\":["+std::to_string(kid_learn_[0].load())+","+std::to_string(kid_learn_[1].load())+","+std::to_string(kid_learn_[2].load())+"]}";}
 private:
-    inline static std::array<std::atomic<unsigned>,2> kind_{},bits_{};
-    inline static std::array<std::uint32_t,2> census_frame_{};
-    inline static std::atomic<bool> secondary_next_{};inline static std::array<bool,2> census_secondary_{};   // v1259 (publisher thread)
-    inline static std::array<std::array<std::atomic<std::uint32_t>,2>,2> eye_frame_{};inline static std::array<std::array<std::atomic<std::uint64_t>,4>,2> eyes_{};
+    inline static std::array<std::atomic<unsigned>,Sides::all> kind_{},bits_{};
+    inline static std::array<std::uint32_t,Sides::all> census_frame_{};
+    inline static std::atomic<bool> secondary_next_{};inline static std::array<bool,Sides::all> census_secondary_{};   // v1259 (publisher thread)
+    inline static std::array<std::array<std::atomic<std::uint32_t>,2>,Sides::all> eye_frame_{};inline static std::array<std::array<std::atomic<std::uint64_t>,4>,2> eyes_{};
     inline static std::array<std::array<std::atomic<std::uint64_t>,5>,kinds> renders_{};   // [renders, mixed, no_mv, unplaced, unplaced without any draw]
     inline static std::array<std::array<std::atomic<std::uint64_t>,5>,kinds> draws_{};     // [placed, with_prev, child, near_like, near_other]
-    inline static std::atomic<std::uint64_t> children_{};
+    inline static std::atomic<std::uint64_t> children_{},child_targets_{};   // v145817: children placed at their own target
+    struct TgtPrev {std::uintptr_t id{};Mat t{};std::uint64_t stamp{};std::uint32_t frame{};};   // v145818: a targeted child's last target, per side (publisher thread)
+    inline static std::array<std::array<TgtPrev,Side::cap>,Sides::all> tgt_prev_{};inline static std::uint64_t tgt_clock_{};
     inline static std::array<std::array<std::atomic<std::uint64_t>,m_slots>,kinds> match_{};   // v1239
     inline static std::array<std::atomic<std::uint64_t>,9> pred_mm_{},pred_deg_{};
     // v1258 one-pose certificate. Per held kind and motion bucket, per render: shown = where the thing was drawn against the placed B (0 when a draw
@@ -1951,10 +2072,10 @@ public:
     static void reset_one_pose() {std::lock_guard<std::mutex> lock(cert_mutex_);cert_={};cert_prev_={};cert_pending_={};for(auto& s:src_min_um_) for(auto& v:s) v.store(0);}
 private:
     struct CertRender {bool valid{};Mat f{},b{};unsigned bucket{},kind{};std::uintptr_t id{};std::array<Mat,2> src{};unsigned nsrc{};double rig_mm{-1},rig_deg{-1};};
-    static std::array<CertRender,2> cert_pending_;
-    inline static std::array<std::array<std::atomic<std::uint64_t>,4>,2> src_min_um_{};
+    static std::array<CertRender,Sides::all> cert_pending_;
+    inline static std::array<std::array<std::atomic<std::uint64_t>,4>,Sides::all> src_min_um_{};
     struct CertPrev {bool ok{};std::uintptr_t id{};std::array<double,3> dev{};};
-    static std::array<CertPrev,2> cert_prev_;
+    static std::array<CertPrev,Sides::all> cert_prev_;
     inline static std::mutex cert_mutex_;static std::array<std::array<OneCell,buckets>,kinds> cert_;
     // The offset of F's origin from B's in B's (normalised) axes, metres.
     static std::array<double,3> offset_in(const Mat& b,const Mat& f) noexcept {
@@ -2006,7 +2127,7 @@ private:
     }
     // v1283 (A4) refused weapon renders: per side this render's best candidate (key: millidegrees << 24 | mm << 8 | frame kind; ~0 none),
     // histograms by angle (deg .05 .1 .23 .5 1 2 5 10 45, above) and origin distance (mm 1 5 10 20 50 100 200 400 800, above), frame kinds, samples
-    inline static std::array<std::atomic<std::uint64_t>,2> refuse_best_{{~0ull,~0ull}};
+    inline static std::array<std::atomic<std::uint64_t>,Sides::all> refuse_best_{{~0ull,~0ull,~0ull}};
     inline static std::atomic<double> refuse_mps_{};
     inline static std::array<std::atomic<std::uint64_t>,10> refuse_deg_{},refuse_mm_{};inline static std::array<std::atomic<std::uint64_t>,4> refuse_cls_{};
     inline static std::atomic<std::uint64_t> refuse_renders_{};
@@ -2030,29 +2151,29 @@ private:
         return o;
     }
     struct Last {bool valid{},have_prev{};std::uint32_t frame{},prev_frame{};Mat model{},placed{},prev{},relative{};};
-    static std::array<Last,2> older_,older2_;
+    static std::array<Last,Sides::all> older_,older2_;
     struct Read {bool cur_ok{},prior_ok{};std::uint32_t cur_frame{};std::uintptr_t cur_id{},prior_id{};Mat cur{},prior{};
         std::uintptr_t ring_id{};unsigned ring_n{};std::array<Mat,Side::max_hist+1> ring{};std::array<double,Side::max_hist+1> ring_t{};}; // v1239: distinct reads, newest first
-    static std::array<Read,2> reads_;
+    static std::array<Read,Sides::all> reads_;
     inline static std::array<Slot,slots> ring_{};
     inline static std::atomic<std::uint64_t> provisional_renders_{};   // v1284 (C2)
     inline static std::array<std::atomic<std::uint64_t>,6> own_prev_gap_{};   // v1284 (C5): one-view own previous [by eye: gap 1, 2, 3, 4+; the v1191 rule; none]
-    static std::array<Last,2> last_;
+    static std::array<Last,Sides::all> last_;
     inline static std::atomic<std::uint64_t> published_{};
-    inline static std::array<std::atomic<std::uint64_t>,2> published_side_{};
+    inline static std::array<std::atomic<std::uint64_t>,Sides::all> published_side_{};
     inline static std::atomic<std::uint32_t> latest_frame_{};
 };
 inline std::array<Place::SevDraw,8> Place::sev_{};
-inline std::array<Place::Staged,2> Place::staged_{};
-inline std::array<std::array<Place::KidK,16>,2> Place::kidk_{};
-inline std::array<Place::CertRender,2> Place::cert_pending_{};
-inline std::array<Place::CertPrev,2> Place::cert_prev_{};
+inline std::array<Place::Staged,Sides::all> Place::staged_{};
+inline std::array<std::array<Place::KidK,16>,Sides::all> Place::kidk_{};
+inline std::array<Place::CertRender,Sides::all> Place::cert_pending_{};
+inline std::array<Place::CertPrev,Sides::all> Place::cert_prev_{};
 inline std::array<std::array<Place::OneCell,Place::buckets>,Place::kinds> Place::cert_{};
 inline std::array<Place::Refused,64> Place::refused_{};
-inline std::array<Place::Last,2> Place::older_{};
-inline std::array<Place::Last,2> Place::older2_{};
-inline std::array<Place::Read,2> Place::reads_{};
-inline std::array<Place::Last,2> Place::last_{};
+inline std::array<Place::Last,Sides::all> Place::older_{};
+inline std::array<Place::Last,Sides::all> Place::older2_{};
+inline std::array<Place::Read,Sides::all> Place::reads_{};
+inline std::array<Place::Last,Sides::all> Place::last_{};
 // v1243 (user v1239: held props "not stable in movement", double image, still is fine; weapons fine): the decisive number for a hand-locked
 // thing. The arm's palette is the image (FullBodyDriver::begin_image, the same solve B is built from) re-expressed at the GPU skin copy in the
 // arm model's LIVE frame f (image_skin_commit), but the arm draw's cb2 carries the model frame M the engine composed for that draw, so the

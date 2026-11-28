@@ -97,7 +97,7 @@ struct WakeEntry {bool used{},retried{};std::uintptr_t entity{};std::uint32_t id
 // Dual wield visuals (NativeWeaponHands::service_mirror): the drawn pose each hand was last fed, one record per engine slot while the hands are
 // mirrored (slot 0 = the sword, slot 1 = pistol/crossbow/...), and the copy entities (by def index).
 struct HeldFeed {held_copy::Pose pose{};bool have{};std::chrono::steady_clock::time_point at{};held_copy::Motion speed{1,10};Vec3 root{};bool have_root{};}; // root: the player's model origin when the hand was drawn
-struct HeldCopy {std::uintptr_t ent{};std::uint32_t id{};bool shown{};};
+struct HeldCopy {std::uintptr_t ent{};std::uint32_t id{};bool shown{};std::string model{};};   // model: the one match_player_model set (v145835)
 struct HeldSlot {
     static constexpr unsigned none=~0u;
     std::uintptr_t native{},cand{},owed{};std::uint32_t native_id{},cand_id{},owed_id{},fail_id{};unsigned def{none},cand_def{none};
@@ -114,6 +114,7 @@ struct LyingGun {
     // native only: what brings it back (the inventory record is found again by decl and entity id; the record pointer moves when the list grows)
     std::uintptr_t item_decl{},ammo_decl{},entity{};std::uint32_t item_spawn{};
     gun_catch::Lying c{}; // v1224: native only: the unequip since the drop and a catch made before it finished
+    int park{-1}; // 2026-11-27: a copy holstered on a hip (0 left, 1 right): held there (park_place), never flies or goes back by itself
 };
 struct HeldSide {int pe{-1};bool shown{},have_cmd{};const char* failed{};unsigned tries{};std::uint64_t retry_at{};held_copy::Pose cmd{};}; // failed: the def that did not spawn; retried every 250 ms, 12 times
 struct Adopt {int pe{-1};const char* def{};std::uint64_t tick{};}; // v1113: a lying gun picked up as a copy, still shown, waiting for held_copy() to want it (no hide-and-reshow flicker)
@@ -126,7 +127,7 @@ struct HeldPub {bool valid{};held_copy::Pose pose{};std::uint64_t tick{};std::ui
 struct CopyDraw {bool valid{};std::uintptr_t entity{};std::uint32_t id{};std::array<float,15> read{};std::array<float,15> offset{};bool offset_valid{};std::uint64_t serial{};std::uint64_t write_serial{};unsigned kind{};};
 // A lying gun as the input thread sees it (NativeWeaponHands::gun_copy).
 // v1224: unequipping = slot 1 still shows this native gun since its drop; claimed = a catch already took it (gun_catch::Lying)
-struct GunCopyInfo {bool present{},flying{},native{},unequipping{},claimed{};unsigned kind{};std::array<float,3> pos{};std::array<float,9> axis{1,0,0,0,1,0,0,0,1};const char* def{};std::uint64_t since{};};
+struct GunCopyInfo {bool present{},flying{},native{},unequipping{},claimed{};unsigned kind{};std::array<float,3> pos{};std::array<float,9> axis{1,0,0,0,1,0,0,0,1};const char* def{};std::uint64_t since{};int park{-1};std::uintptr_t entity{};std::uint32_t id{};};
 // v1102: a copy placement's report to the draw-time weapon publisher (src/weapon_draw_place.hpp WriteLog): the physical hand
 // that draws the copy, its entity, the exact hand pose it was placed from and the writer kind (2 mirror, 3 mod-held). v1104: returns
 // the WriteLog serial that identifies that note (0 when the note was dropped), so a fallback candidate built from CopyDraw is ordered
@@ -142,13 +143,13 @@ class NativeWeaponHands {
     friend struct GunCopiesFixture;
 public:
     enum class Op : unsigned {draw,sheathe,drop,pickup,recall,stow,gun_draw,gun_holster,shove,ragdoll,yank,wake,living_start,living_pull,
-        gun_drop,gun_pickup,slot1_restore,test_equip,slot1_unequip,carry_left_redraw,real_copy,test_give,test_give_item}; // dual wield (row A): see gun_drop / gun_pickup / slot1_restore below; test_equip: the "equip" test command; slot1_unequip: the Heart let go (v771)
+        gun_drop,gun_pickup,slot1_restore,test_equip,slot1_unequip,carry_left_redraw,real_copy,test_give,test_give_item,gun_unpark}; // dual wield (row A): see gun_drop / gun_pickup / slot1_restore below; test_equip: the "equip" test command; slot1_unequip: the Heart let go (v771); gun_unpark: v1533 hip swap
     // G6 (plan Task 14): the hold of a living NPC pulls him (the existing teleport 0x87d1e0, horizontal steps toward the hand) only when the guard_probe
     // experiments (plan Task 13, docs/BONELAB-FEEL-GUARD-PULL-RE.md) showed no snap-back and no yaw pop. Set from that verdict.
     static constexpr bool living_pull_enabled=false;
     // shove: the game's TakeDamage on target (an arkNPC) with damage decl `decl` (a name under the damage type), from pos
     // along vel (the push direction), amount 0 = the decl's own.
-    struct Request {Op op{};std::array<float,3> pos{},vel{},spin{};std::array<float,9> axis{1,0,0,0,1,0,0,0,1};std::uintptr_t target{};const char* decl{};float amount{};unsigned side{};bool free_look{},as_copy{};std::uint64_t manual_generation{},manual_xr_epoch{};NativePlayerStateLease manual_owner;};
+    struct Request {Op op{};std::array<float,3> pos{},vel{},spin{};std::array<float,9> axis{1,0,0,0,1,0,0,0,1};std::uintptr_t target{};const char* decl{};float amount{};unsigned side{};bool free_look{},as_copy{};std::uint64_t manual_generation{},manual_xr_epoch{};NativePlayerStateLease manual_owner;bool park{};};   // park: gun_drop of a copy onto the hand's own hip (2026-11-27)
     // The exact sword the hand holds (the cinematic copy of sword_player.md6: refframe + animation, no physics, no audio). The
     // howler sword prop used before carried an audio component; spawned and removed 47 times in a headset session, the audio
     // update crashed on a freed emitter (2026-10-13, rva 0xc3e00 from 0x709de7). One copy per level, hidden and shown again.
@@ -218,6 +219,7 @@ public:
                 if(sword_) sword_->unaware_amount=1000.f;
                 ok=equip(base,read,0x20);
                 if(ok) {if(alive(base,read)) {visible(base,read,copy_,true);shown_=true;} else ok=spawn(base,read,r);}
+                if(ok && sword_) match_player_model(base,read,copy_,sword_->entity,copy_model_);   // v145835: the blade in the hand, not the def's
                 if(ok) launch(r);
                 break;
             case Op::pickup: stash(base,read);ok=equip(base,read,0x44);break;
@@ -237,6 +239,7 @@ public:
             case Op::living_start: ok=living_start(base,read,r);break;
             case Op::living_pull: ok=living_pull(base,read,r);break;
             case Op::gun_drop: try {ok=gun_drop(base,read,r);} catch(...) {ok=false;} if(!ok) ++gun_failed;break;
+            case Op::gun_unpark: unpark(base,read,r.side&1u);break;   // v1533: the native gun was holstered onto a hip that carried a parked copy
             case Op::gun_pickup: try {ok=gun_pickup(base,read,r,manual_equip);} catch(...) {ok=false;} if(!ok) ++gun_failed;break;
             case Op::slot1_restore: try {ok=slot1_restore(base,read);} catch(...) {ok=false;} if(ok) ++slot1_restores;else ++gun_failed;break;
             case Op::test_equip: try {ok=test_equip(base,read,r.decl);} catch(...) {ok=false;} break;
@@ -249,9 +252,12 @@ public:
             if(!ok) ++failures;
         }
         if(copy_ && shown_ && flight_.flying) {CrashOperation operation("native weapon flight");try {fly(base,read);} catch(...) {flight_.flying=false;}}
+        {CrashOperation operation("native body carry");try {body_carry_tick(base,read);} catch(...) {body_carry_=BodyCarry{};}}
         {CrashOperation operation("native hip holster");try {service_hip(base,read);} catch(...) {}}
         {CrashOperation operation("native mirrored hands");try {service_mirror(base,read);} catch(...) {}}
         {CrashOperation operation("native gun copies");try {service_guns(base,read);} catch(...) {}}
+        {CrashOperation operation("native belt gadget");try {service_belt(base,read);} catch(...) {++belt_faults;}}
+        {CrashOperation operation("native thrown gadget hide");try {service_gadget_hide(base,read);} catch(...) {}}
         if constexpr(game_traits::ranged_player_weapon_is_voltaic) {CrashOperation operation("native forearm gun hide");try {service_forearm_native(base,read);} catch(...) {}}
         {CrashOperation operation("native copy upgrades");try {service_upgrades(base,read);} catch(...) {}}
         hold_down(base,read);
@@ -277,6 +283,7 @@ private:
     inline static std::uint64_t holster_enqueued_{},holster_dropped_{},visibility_tick_{};
     inline static std::atomic<std::uint64_t> holster_serviced_{},holster_returned_{},holster_failed_{};
     inline static std::uintptr_t copy_{};inline static std::uint32_t copy_id_{};inline static std::uint64_t copy_since_{};inline static bool shown_{};
+    inline static std::string copy_model_{};   // v145835: the model match_player_model gave the thrown copy ("" = the def's own)
     inline static SwordFlight flight_{};inline static LARGE_INTEGER flight_qpc_{};
     // A thrown sword striking a guard is a sword hit: the engine's TakeDamage with the player's own sword decl (NativeMelee),
     // once per guard per throw. Its path this frame and its blade (+-0.6 m around the prop's origin, which is not known to be
@@ -740,7 +747,7 @@ private:
         const auto entity=reinterpret_cast<std::uintptr_t (__fastcall*)(std::uintptr_t,void*,const float*,const float*,std::uintptr_t,bool,const float*,const float*,const float*)>(
             base+0x8ae9b0)(*game,decl,r.pos.data(),r.axis.data(),owner,false,nullptr,r.vel.data(),r.spin.data());
         if(!entity) return false;
-        copy_=entity;copy_id_=rig::value<std::uint32_t>(read,entity+0xa8).value_or(0);copy_since_=GetTickCount64();++spawned;shown_=true;
+        copy_=entity;copy_id_=rig::value<std::uint32_t>(read,entity+0xa8).value_or(0);copy_since_=GetTickCount64();++spawned;shown_=true;copy_model_.clear();
         // v145733 (user, DOTO headset: "I cannot drop or throw the sword"): DOTO's blade copy def is declared hidden; show it as it lands.
         if constexpr(game_traits::sword_copy_spawns_hidden) visible(base,read,entity,true);
         return true;
@@ -768,6 +775,30 @@ private:
         if(ok) reinterpret_cast<void (__fastcall*)(std::uintptr_t)>(want)(e);
         else ++visibility_skips;
         return ok;
+    }
+    // v145835 (Fable 5.2, both vtables read 2026-11-28): idEntity SetModel by name (vtable +0x68, game_traits::entity_set_model_by_name: the game's
+    // own FindModel, then the model swap). Only through the base function itself (a class that overrides it is left alone). Game thread.
+    inline static std::atomic<std::uint64_t> model_sets{},model_refused{};
+    template<class Read> static bool set_model(std::uintptr_t base,Read& read,std::uintptr_t e,const char* name) {
+        if(!e || !name || !*name) return false;
+        const auto vt=rig::value<std::uintptr_t>(read,e);const auto fn=vt?rig::value<std::uintptr_t>(read,*vt+0x68):std::nullopt;
+        if(!fn || *fn!=base+game_traits::entity_set_model_by_name) {++model_refused;return false;}
+        reinterpret_cast<void (__fastcall*)(std::uintptr_t,const char*)>(*fn)(e,name);
+        ++model_sets;return true;
+    }
+    // A blade copy shows the model of the player's own sword (DOTO: the copy def is always the Twin-bladed Knife; user: "the thrown sword shows a
+    // void blade; it should be the steel blade of the current player sword"). applied: what this copy was given last ("" = its def's own).
+    template<class Read> static void match_player_model(std::uintptr_t base,Read& read,std::uintptr_t copy,std::uintptr_t player_sword,std::string& applied) {
+        if constexpr(!game_traits::sword_copy_takes_player_model) {(void)base;(void)read;(void)copy;(void)player_sword;(void)applied;return;}
+        else {
+            if(!copy || !player_sword || !sword_model_match.load(std::memory_order_relaxed)) return;
+            // v145838 (user, DOTO headset v145837: "I have the beginning steel sword but the copy renders a late-game blade, like the void dagger";
+            // Fable 5.2): the name at +0x48 is the parent's (.../ply_sword/ply_sword, no .def): no model was ever set, the copy kept knife_midnight's
+            // Twin-bladed Knife. The decl's own name (+0x8) names the sword in the hand (ply_billie_assassinsword01 at the start).
+            const auto m=held_copy::player_weapon_model(entity_decl_name(read,player_sword,0x8));
+            if(m.empty() || m==applied) return;
+            if(set_model(base,read,copy,m.c_str())) applied=m;
+        }
     }
     template<class Read> static bool alive_entity(std::uintptr_t base,Read& read,std::uintptr_t e,std::uint32_t id) {
         if(!e || !id || (id>>16)>=0x3fff) return false;
@@ -901,6 +932,98 @@ public:
     using HipPlaced=NativeHipPlaced;
     inline static std::array<HipPlaced,8> hip_ring_{};inline static std::uint64_t hip_ring_serial_{};   // under m_
     static std::array<HipPlaced,8> hip_placed() {std::lock_guard<std::mutex> l(m_);return hip_ring_;}
+    // 2026-11-27 (user: "holster on the left and the right hip, any weapon"): each body place's pose (world) and the player root it was built at,
+    // fed every render frame: 0 left hip, 1 right hip (the hip copy's frame: a parked gun), 2 left pouch, 3 right pouch (upright: the belt gadget).
+    // Everything placed there by teleport is moved as the player is since (body_place: the root's motion plus this tick's predicted step and turn).
+    struct Park {std::array<float,3> pos{},root{};std::array<float,9> axis{};bool root_valid{};std::uint64_t tick{};};
+    inline static std::array<Park,4> park_pose_{};inline static std::atomic<std::uint64_t> parks_placed{},parks{};   // under m_
+    static void park_pose(unsigned s,const std::array<float,3>& p,const std::array<float,9>& a,const std::array<float,3>& root,bool rv) {
+        std::lock_guard<std::mutex> l(m_);park_pose_[s&3u]={p,root,a,rv,GetTickCount64()};}
+    // 2026-11-27 (user: "holstered weapons, mines and grenades follow the body smoothly while walking and running, never falling back and
+    // snapping"): the player's root before this tick's physics and the step and turn to expect, once per game tick, for everything placed on
+    // the body by teleport (parked copies, the belt gadget): service_hip's own prediction (held_copy::root_step / yaw_step / carry, v776-v816).
+    // A parked copy placed without it sat one physics step behind the drawn body while moving (~10 cm running) and caught up at each stop.
+    struct BodyCarry {std::optional<Vec3> root{};Vec3 step{};double turn{};};
+    inline static BodyCarry body_carry_{};inline static std::optional<Vec3> body_root_seen_{};inline static std::chrono::steady_clock::time_point body_root_seen_at_{};
+    inline static double body_yaw_seen_{},body_dt_seen_{};
+    template<class Read> static void body_carry_tick(std::uintptr_t base,Read& read) {
+        double yaw{};const auto now_root=player_root(base,read,&yaw);const auto at=std::chrono::steady_clock::now();const double dt=step_dt(base,read);
+        body_carry_=BodyCarry{now_root,{},0.};
+        if(now_root) {
+            if(body_root_seen_) {const double gap=std::chrono::duration<double>(at-body_root_seen_at_).count();
+                body_carry_.step=held_copy::root_step(*body_root_seen_,*now_root,gap,body_dt_seen_,dt);body_carry_.turn=held_copy::yaw_step(body_yaw_seen_,yaw,gap,body_dt_seen_,dt);}
+            body_root_seen_=now_root;body_yaw_seen_=yaw;body_root_seen_at_=at;body_dt_seen_=dt;
+        } else body_root_seen_.reset();
+    }
+    // A body place's pose moved as the player is since it was built: where the body will be drawn after this tick's physics.
+    static std::optional<held_copy::Pose> body_place(const Park& p) {
+        held_copy::Pose pose{};pose.position=Vec3{p.pos[0],p.pos[1],p.pos[2]};
+        for(unsigned i=0;i<3;++i) pose.basis[i]=Vec3{p.axis[i*3],p.axis[i*3+1],p.axis[i*3+2]};
+        if(p.root_valid && body_carry_.root) {
+            const auto moved=*body_carry_.root-Vec3{p.root[0],p.root[1],p.root[2]};
+            if(length(moved)<1.) {pose.position=pose.position+moved;pose=held_copy::carry(pose,*body_carry_.root,body_carry_.step,body_carry_.turn);}
+        }
+        return held_copy::valid(pose)?std::optional<held_copy::Pose>{pose}:std::nullopt;
+    }
+    static void pose_arrays(const held_copy::Pose& pose,std::array<float,3>& pos,std::array<float,9>& axis) {
+        pos={static_cast<float>(pose.position.x),static_cast<float>(pose.position.y),static_cast<float>(pose.position.z)};
+        for(unsigned i=0;i<3;++i) {axis[i*3]=static_cast<float>(pose.basis[i].x);axis[i*3+1]=static_cast<float>(pose.basis[i].y);axis[i*3+2]=static_cast<float>(pose.basis[i].z);}
+    }
+    // 2026-11-27 (user: "a mine or grenade I put on a holster stays there, like the guns, so I can grab it quickly from my body"): one belt
+    // gadget, the kind the pouch gives (the last stowed), shown at the pouch it was stowed on and moved with the body every tick. A purely visual
+    // stand-in: the def is the caller's (dxgi_probe belt table); hidden when not wanted, removed only when the kind changes or the level ends.
+    // v1516 (user, headset v1515: "a grenade in one slot and a mine in the other at the same time ... I pick up a mine and the grenade just
+    // disappeared from my holster"): one stand-in PER POUCH (0 left = park pose 2, 1 right = park pose 3), each wanted on its own.
+    // v1530: def = the kind's belt model (gadget_drop::KindInfo::belt_model), shown on belt_stand_in_def; bounds = that model's (KindInfo::belt_bounds):
+    // it rests on the body (held_copy::rest_on_body: thin axis out of the body, face on the pouch point; the pouch pose's rows are out / along / up)
+    struct Belt {const char* def{};int place{-1};std::uintptr_t ent{};std::uint32_t id{};bool shown{};std::uintptr_t game{};};
+    static constexpr const char* belt_stand_in_def="models/weapons/gadgets/regular_grenade_attachment.def";   // class idEntity, both games
+    inline static std::array<Belt,2> belts_{};inline static std::array<const char*,2> belt_want_def_{};inline static std::array<std::uint64_t,2> belt_want_tick_{};   // want: under m_
+    inline static std::array<const std::array<float,6>*,2> belt_want_bounds_{};   // under m_
+    inline static std::array<std::atomic<std::uint64_t>,4> belt_svc_why{};   // v1515: service ticks (both pouches): 0 wanted, 1 no want, 2 want stale, 3 pouch pose stale
+    inline static std::atomic<std::uint64_t> belt_spawns{},belt_places{},belt_faults{},belt_model_refused{};inline static std::atomic<bool> clear_belt_req_{false};
+    static void belt_want(unsigned side,const char* def,const std::array<float,6>* bounds=nullptr) {
+        std::lock_guard<std::mutex> l(m_);belt_want_def_[side&1u]=def;belt_want_bounds_[side&1u]=bounds;belt_want_tick_[side&1u]=GetTickCount64();}
+    // Each belt item as the render thread places it at its draws (entity, id, place 2/3; 0 = none) and whether it vanished on its own (looted).
+    struct BeltDraw {std::uintptr_t entity{};std::uint32_t id{};int place{-1};const std::array<float,6>* bounds{};};   // bounds: v1530, as service_belt rests it
+    inline static std::array<BeltDraw,2> belt_draw_{};   // under m_
+    inline static std::array<std::atomic<bool>,2> belt_lost{};
+    // v1514: each pouch's stand-in while it exists (any thread): never the game's Use target nor a claim on a draw (it never left the inventory)
+    inline static std::array<std::atomic<std::uintptr_t>,2> belt_entity{};
+    inline static std::atomic<bool> sword_model_match{true};   // v145835 build/no-sword-copy-model: a blade copy keeps its def's model (v145834)
+    static bool is_belt_entity(std::uintptr_t e) noexcept {return e && (e==belt_entity[0].load(std::memory_order_relaxed) || e==belt_entity[1].load(std::memory_order_relaxed));}
+    // v1515 (user, headset v1514: "the thrown mine flies, hits the wall, disappears, renders in my hand again, then sits on the wall"): from the throw
+    // until the engine has set the mine down, the mine model in the hand (the slot-1 gadget entity) is hidden: the flying stand-in is the mine
+    // meanwhile. hide_gadget each control tick while it should stay hidden (it lapses 250 ms after the last call); show_gadget once at the end,
+    // only while it is still the equipped gadget (an unequipped one is the engine's).
+    static void hide_gadget(std::uintptr_t entity) noexcept {std::lock_guard<std::mutex> l(m_);gadget_hide_={entity,GetTickCount64()};}
+    static void show_gadget(std::uintptr_t entity) noexcept {std::lock_guard<std::mutex> l(m_);gadget_show_=entity;gadget_hide_={};}
+    inline static std::atomic<std::uint64_t> gadget_hides{},gadget_shows{};
+    struct GadgetHide {std::uintptr_t entity{};std::uint64_t tick{};};inline static GadgetHide gadget_hide_{};inline static std::uintptr_t gadget_show_{};   // under m_
+    inline static std::uintptr_t gadget_hidden_{};inline static std::uint32_t gadget_hidden_id_{};   // game thread
+    template<class Read> static void service_gadget_hide(std::uintptr_t base,Read& read) {
+        GadgetHide h{};std::uintptr_t show{};{std::lock_guard<std::mutex> l(m_);h=gadget_hide_;show=gadget_show_;gadget_show_=0;}
+        if(show && show==gadget_hidden_ && alive_entity(base,read,show,gadget_hidden_id_)) {visible(base,read,show,true);++gadget_shows;}
+        if(!h.entity || GetTickCount64()-h.tick>250) {gadget_hidden_=0;return;}
+        const std::uintptr_t e=h.entity;   // (e: the port's idEntity base)
+        if(gadget_hidden_!=e) {gadget_hidden_=e;gadget_hidden_id_=rig::value<std::uint32_t>(read,e+0xa8).value_or(0);}
+        if(!(rig::value<std::uint8_t>(read,e+0xd0).value_or(1)&1u) && visible(base,read,e,false)) ++gadget_hides;   // the engine may show it again mid-throw
+    }
+    static std::array<BeltDraw,2> belt_draw() {std::lock_guard<std::mutex> l(m_);return belt_draw_;}
+    static std::string belt_json() {
+        return std::string("{\"spawns\":")+std::to_string(belt_spawns.load())+",\"places\":"+std::to_string(belt_places.load())+",\"faults\":"+std::to_string(belt_faults.load())+
+            ",\"model_refused\":"+std::to_string(belt_model_refused.load())+",\"model_sets\":"+std::to_string(model_sets.load())+",\"model_refused_all\":"+std::to_string(model_refused.load())+
+            ",\"hip_swaps\":"+std::to_string(hip_swaps.load())+
+            ",\"shown\":["+(belts_[0].shown?"true":"false")+","+(belts_[1].shown?"true":"false")+"],\"parks\":"+std::to_string(parks.load())+",\"parks_placed\":"+std::to_string(parks_placed.load())+"}";
+    }
+    // 2026-11-27: the player's own pistol / crossbow weapon component (the inventory's equipment entry), public for the gun-model fallback
+    template<class Read> static std::uintptr_t player_weapon(std::uintptr_t base,Read& read,bool crossbow) {
+        return native_equipment(base,read,crossbow?held_copy::Kind::crossbow:held_copy::Kind::pistol);
+    }
+    // 2026-11-27: the hip copy the render thread re-places at its draws (dxgi_probe publish_weapon_draw): entity, its +0xa8 id, the last teleport tick
+    struct HipDraw {std::uintptr_t entity{};std::uint32_t id{};std::uint64_t tick{};};
+    inline static HipDraw hip_draw_{};   // under m_
+    static HipDraw hip_draw() {std::lock_guard<std::mutex> l(m_);return hip_draw_;}
 private:
     static Hip hip_req_; // defined after the class: clang-cl needs Hip's member initializers complete
     inline static std::array<std::uintptr_t,2> hip_ent_{};inline static std::array<std::uint32_t,2> hip_id_{};
@@ -1027,7 +1150,7 @@ private:
                     }
                 }
                 teleport<Read>(base,hip_ent_[k],place_pos,place_axis);++hip_frames;
-                {std::lock_guard<std::mutex> l(m_);auto& e=hip_ring_[hip_ring_serial_%hip_ring_.size()];   // the render thread compares it with the hip drawn in its frame
+                {std::lock_guard<std::mutex> l(m_);hip_draw_={hip_ent_[k],hip_id_[k],GetTickCount64()};auto& e=hip_ring_[hip_ring_serial_%hip_ring_.size()];   // the render thread compares it with the hip drawn in its frame
                     e.position={place_pos[0],place_pos[1],place_pos[2]};e.root_valid=hip_now_root.has_value();if(hip_now_root) e.root=*hip_now_root+hip_step;e.serial=++hip_ring_serial_;}
             }
             else if(hip_shown_[k] && visible(base,read,hip_ent_[k],false))hip_shown_[k]=false;
@@ -1091,7 +1214,7 @@ public:
     inline static std::atomic<std::uint64_t> forearm_anchors{},forearm_rebinds{},forearm_anchor_failed{};   // v145747: forearm copy anchors spawned, binds, spawn failures
     static void mirror_hands(bool mirrored) noexcept {mirrored_.store(mirrored,std::memory_order_relaxed);}
     static void held_root_step(bool on) noexcept {held_step_on_.store(on,std::memory_order_relaxed);} // v776 test switch (see service_held)
-    static void clear_copies() noexcept {clear_req_.store(true,std::memory_order_relaxed);clear_guns_req_.store(true,std::memory_order_relaxed);}
+    static void clear_copies() noexcept {clear_req_.store(true,std::memory_order_relaxed);clear_guns_req_.store(true,std::memory_order_relaxed);clear_belt_req_.store(true,std::memory_order_relaxed);}
     // Status: samples taken, copies spawned, teleports, native hides (re-hides included) and restores, failures; err = the copy's drawn model
     // origin vs the pose it was told (mm, hand still; -1 unknown: a constant error is a model/entity frame offset to add); bits: 1<<slot offset
     // locked, 4<<slot copy shown; offset = per slot the held offset position in the hand frame (m).
@@ -1269,8 +1392,10 @@ private:
     static void remove_entity(std::uintptr_t base,std::uintptr_t e) { // the removal pinned in verify(): killEntity's remove event
         reinterpret_cast<void (__fastcall*)(std::uintptr_t,std::uintptr_t,int)>(base+0x883f60)(e,base+0x39a6f30,0);
     }
-    template<class Read> static std::string entity_decl_name(Read& read,std::uintptr_t e) {
-        const auto decl=rig::value<std::uintptr_t>(read,e+0x2e8);const auto name=decl?rig::value<std::uintptr_t>(read,*decl+0x48):std::nullopt;
+    // name_at: +0x48 (what every caller so far reads: Fable 5.2 found it is the INHERIT parent's name, e.g. ".../ply_sword/ply_sword" for both of
+    // Billie's blades) or +0x8, the decl's own name (the decl manager's lookup compares it there: D2 0x1dfbe / DOTO 0x1eafe, then stricmp)
+    template<class Read> static std::string entity_decl_name(Read& read,std::uintptr_t e,std::uintptr_t name_at=0x48) {
+        const auto decl=rig::value<std::uintptr_t>(read,e+0x2e8);const auto name=decl?rig::value<std::uintptr_t>(read,*decl+name_at):std::nullopt;
         std::array<char,96> text{};
         if(!name || !rig::pointer(*name) || !read(*name,text.data(),text.size()-1)) return {};
         std::string n(text.data());for(auto& c:n) c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -1427,6 +1552,7 @@ private:
             teleport<Read>(base,c.ent,pos,axis);++mirror_teleports;
             if(!c.shown && visible(base,read,c.ent,true)) c.shown=true; // moved first, then shown: no frame at the old place
         }
+        if(s.def==0) match_player_model(base,read,c.ent,s.native,c.model);   // v145835: the mirrored blade is the player's own
         if(s.have_cmd && speed.linear<.05) { // diagnostics: where the engine drew the copy's model vs where it was told (constant = frame offset)
             std::array<float,3> at{};const auto model=rig::value<std::uintptr_t>(read,c.ent+0xf0);
             if(model && rig::pointer(*model) && read(*model+0x1860,at.data(),sizeof(at)))
@@ -1637,6 +1763,12 @@ private:
         pool_release(base,read,g.pe);g=LyingGun{};
         gun_native_lying_=false;for(const auto& o:lying_) gun_native_lying_=gun_native_lying_ || (o.present && o.native);
     }
+    // v1533 (user, headset v1532: "putting a new gun on a hip that already carries one should replace the old one, as the belt pouches do"):
+    // one gun per hip, the newest wins. The copy parked on that hip goes back (it never left the inventory: a copy is the mod's picture of it).
+    inline static std::atomic<std::uint64_t> hip_swaps{};
+    template<class Read> static void unpark(std::uintptr_t base,Read& read,unsigned hip) {
+        for(auto& o:lying_) if(o.present && !o.native && o.park==static_cast<int>(hip&1u)) {gun_release(base,read,o);++hip_swaps;}
+    }
     // The native slot-1 gun (inv+0x70) with its controller memory: entity and def index from the mirror lookup, the item record and the ammo record selected with it.
     struct Slot1 {std::uintptr_t fsm{},inventory{},item{},ammo{},item_decl{},ammo_decl{},entity{};std::uint32_t id{},spawn{};unsigned def{HeldSlot::none};};
     template<class Read> static bool read_slot1(std::uintptr_t base,Read& read,Slot1& s) {
@@ -1697,10 +1829,15 @@ private:
         if(!held_copy::valid(at)) return false;
         std::array<float,3> pos{float(at.position.x),float(at.position.y),float(at.position.z)};std::array<float,9> axis{};
         for(unsigned i=0;i<3;++i) {axis[i*3]=float(at.basis[i].x);axis[i*3+1]=float(at.basis[i].y);axis[i*3+2]=float(at.basis[i].z);}
-        int li=-1;for(int i=0;i<2;++i) if(!lying_[i].present) {li=i;break;}
-        if(li<0) {li=lying_[0].since<=lying_[1].since?0:1;gun_release(base,read,lying_[li]);} // two lie already: the older goes back
+        // 2026-11-28 (review): the new copy is secured before the hip's old one is put back, so a failed acquire changes nothing (before, the hip
+        // was left empty); the put-back still precedes the choice of a lying slot, which the old copy frees
         const bool reuse=!native && held_[side].pe>=0 && pool_alive(base,read,held_[side].pe) && !std::strcmp(pool_[held_[side].pe].def,def); // v1113: the held entity becomes the lying gun (already at the held pose)
         const int pe=reuse?held_[side].pe:pool_acquire(base,read,def,pos,axis);if(pe<0) return false;
+        if(r.park && !native) unpark(base,read,side);   // v1533: this copy takes that hip's place
+        int li=-1;for(int i=0;i<2;++i) if(!lying_[i].present) {li=i;break;}
+        if(li<0) {li=lying_[0].since<=lying_[1].since?0:1;   // two lie already: the older goes back (a gun parked on a hip only when both are)
+            if(lying_[li].park>=0 && lying_[li^1].park<0) li^=1;
+            gun_release(base,read,lying_[li]);}
         if(native) {
             if(!equip(base,read,0x20,64)) {pool_release(base,read,pe);return false;}
             auto& c=copies_[s1.def]; // a mirrored copy of this gun in the other hand goes now, not at the mirror's next look
@@ -1720,7 +1857,52 @@ private:
         const auto sidev=cross(f.vel,Vec3{0,0,1});const double speed=length(f.vel);
         if(speed>4 && length(sidev)>1e-3) {f.spin_axis=sidev*(1/length(sidev));f.spin=-std::min(speed*1.6,16.);} // tumbles end over end, as the sword
         f.flying=true;QueryPerformanceCounter(&g.qpc);
+        if(r.park && !native) {g.park=static_cast<int>(side);f.flying=false;f.vel={};f.spin=0;++parks;}   // onto this hand's hip: held there by park_place
         ++gun_drops;return true;
+    }
+    template<class Read> static void service_belt(std::uintptr_t base,Read& read) {
+        const bool clear=clear_belt_req_.exchange(false,std::memory_order_relaxed);   // session stop: both go
+        for(unsigned s=0;s<2;++s) service_belt_side(base,read,s,clear);
+    }
+    template<class Read> static void service_belt_side(std::uintptr_t base,Read& read,unsigned s,bool clear) {
+        const char* def{};std::uint64_t tick{};Park p{};const int place=static_cast<int>(2+s);const std::array<float,6>* bounds{};
+        {std::lock_guard<std::mutex> l(m_);def=belt_want_def_[s];bounds=belt_want_bounds_[s];tick=belt_want_tick_[s];p=park_pose_[2+s];}
+        const auto now=GetTickCount64();
+        const bool want_fresh=tick && now>=tick && now-tick<=250,pose_fresh=p.tick && now>=p.tick && now-p.tick<=250;
+        const bool want=def && want_fresh && pose_fresh;
+        belt_svc_why[!def?1:!want_fresh?2:!pose_fresh?3:0].fetch_add(1,std::memory_order_relaxed);   // v1515
+        auto& b=belts_[s];
+        struct Publish {const Belt& b;unsigned s;~Publish() {belt_entity[s].store(b.ent,std::memory_order_relaxed);}} publish{b,s};
+        if(clear) {if(b.ent && alive_entity(base,read,b.ent,b.id)) remove_entity(base,b.ent);b=Belt{};std::lock_guard<std::mutex> l(m_);belt_draw_[s]=BeltDraw{};return;}
+        if(b.ent && !alive_entity(base,read,b.ent,b.id)) {   // gone without us: a new level, or the game looted it (the caller checks the count)
+            const auto game=rig::value<std::uintptr_t>(read,base+0x39a5290);if(game && *game==b.game) belt_lost[s].store(true);
+            b=Belt{};}
+        if(b.ent && want && b.def!=def) {remove_entity(base,b.ent);b=Belt{};}   // another kind: a new stand-in
+        {std::lock_guard<std::mutex> l(m_);belt_draw_[s]=want && b.ent && b.shown?BeltDraw{b.ent,b.id,b.place,bounds}:BeltDraw{};}
+        if(!want) {if(b.ent && b.shown && visible(base,read,b.ent,false)) b.shown=false;return;}
+        const auto pose=body_place(p);if(!pose) return;
+        std::array<float,3> pos{};std::array<float,9> axis{};pose_arrays(bounds?held_copy::rest_on_body(*pose,*bounds):*pose,pos,axis);
+        if(!b.ent) {
+            // v1530 (user: "white outline on belt items"; Fable 5.2): the kind's pickup def drew the game's passive pickup outline (its custom
+            // pickup material: outlineable + passiveoutline, drawn whatever the entity's focus). The stand-in is now the inert grenade attachment
+            // (a plain idEntity, no components, no custom material) given the kind's own model by name (def = the belt table's model)
+            const std::uintptr_t ent=spawn_def(base,read,belt_stand_in_def,pos.data(),axis.data(),false);if(!ent) {++belt_faults;return;}
+            b=Belt{def,place,ent,rig::value<std::uint32_t>(read,ent+0xa8).value_or(0),true,rig::value<std::uintptr_t>(read,base+0x39a5290).value_or(0)};++belt_spawns;
+            if(!set_model(base,read,ent,def)) ++belt_model_refused;   // the attachment's own grenade shows instead
+        }
+        if(!b.shown) {if(!visible(base,read,b.ent,true)) return;b.shown=true;}
+        teleport<Read>(base,b.ent,pos,axis);b.place=place;++belt_places;
+    }
+    // The parked copy at its hip's latest pose, shifted by the player's root motion since that pose was built (< 1 m: no teleport carry).
+    template<class Read> static void park_place(std::uintptr_t base,Read& read,LyingGun& g) {
+        (void)read;   // the body carry was read once this tick (body_carry_tick)
+        Park p{};{std::lock_guard<std::mutex> l(m_);p=park_pose_[static_cast<unsigned>(g.park)&1u];}
+        if(!p.tick || GetTickCount64()-p.tick>250 || g.pe<0 || g.pe>=static_cast<int>(pool_.size()) || !pool_[g.pe].ent) return;
+        const auto pose=body_place(p);if(!pose) return;   // 2026-11-27: with this tick's predicted step and turn (was the root shift only: a step behind)
+        std::array<float,3> pos{};std::array<float,9> axis{};pose_arrays(*pose,pos,axis);
+        teleport<Read>(base,pool_[g.pe].ent,pos,axis);++parks_placed;
+        g.flight.pos=pose->position;
+        for(unsigned i=0;i<3;++i) g.flight.axis[i]=pose->basis[i];
     }
     template<class Read> static bool gun_take_native(std::uintptr_t base,Read& read,const LyingGun& g,const Request& r,NativeManualEquipRuntime& manual) {
         Slot1 now{};
@@ -1797,6 +1979,7 @@ private:
     }
     template<class Read> static void service_lying(std::uintptr_t base,Read& read,LyingGun& g,std::uint64_t now) {
         if(!pool_alive(base,read,g.pe)) {if(g.pe>=0 && g.pe<static_cast<int>(pool_.size())) pool_[g.pe]={};gun_release(base,read,g);return;} // the engine took it (level change, save): the native gun is still the hip's
+        if(g.park>=0) {park_place(base,read,g);return;}   // 2026-11-27: a copy holstered on a hip stays there
         if(g.native && (g.c.claim>=0 || !g.c.left_slot)) { // v1224: each tick while slot 1 may still show it, or a catch waits for it (gun_catch::Lying)
             Slot1 s1{};const bool in_slot=read_slot1(base,read,s1) && s1.entity==g.entity;
             const unsigned side=static_cast<unsigned>(g.c.claim)&1u;using D=gun_catch::Lying::Do;
@@ -2115,8 +2298,9 @@ private:
     static void stand_in_type(std::uintptr_t base,std::uintptr_t comp,int type) {if(type>=0 && !play_upgrades(base,reinterpret_cast<void*>(comp),type)) ++upgrade_faults;}
     static std::array<CopyBolt,2> bolts_;inline static std::optional<held_copy::Pose> bolt_place_{};
     inline static std::atomic<std::uint64_t> upgrade_anims{},copy_bolts{};
-    template<class Read> static std::optional<held_copy::Pose> weapon_frame(std::uintptr_t base,Read& read,std::uintptr_t weapon) {
-        const auto model=weapon?rig::value<std::uintptr_t>(read,weapon+0xf0):std::nullopt;std::array<float,12> mf{};
+    // (2026-11-27: the parameter is named entity so tools/doto/port.py's idEntity rule moves +0xf0 -> +0xf8 for DOTO; as `weapon` it stayed D2's)
+    template<class Read> static std::optional<held_copy::Pose> weapon_frame(std::uintptr_t base,Read& read,std::uintptr_t entity) {
+        const auto model=entity?rig::value<std::uintptr_t>(read,entity+0xf0):std::nullopt;std::array<float,12> mf{};
         if(!model || !rig::pointer(*model) || !rig::typed(read,base,*model,0x1b0d628) || !read(*model+0x1860,mf.data(),sizeof(mf))) return std::nullopt;
         const auto f=held_copy::from_rows(mf.data(),mf.data()+3);return held_copy::valid(f)?std::optional<held_copy::Pose>{f}:std::nullopt;
     }
@@ -2154,6 +2338,212 @@ private:
         for(unsigned r=0;r<3;++r) {m[r*3]=float(pl.basis[r].x);m[r*3+1]=float(pl.basis[r].y);m[r*3+2]=float(pl.basis[r].z);}
         reinterpret_cast<void (__fastcall*)(std::uintptr_t,std::uintptr_t,const std::uintptr_t*,const float*,const float*,bool)>(base+0x875e80)(copy,bolt,&tag,o.data(),m.data(),true);
         b={copy,bolt,def,copy_id,rig::value<std::uint32_t>(read,bolt+0xa8).value_or(0)};++copy_bolts;
+    }
+    // 2026-11-27 (user, DOTO: "it is very important for players to see the bolt type on a hand"). v145809 crashed choosing fire bolts for the right
+    // forearm: the game's own ammo refresh (Gauss vslot 0x100) bound the new ammo entity at the weapon decl's JOINT tag, and the copy's bind update
+    // then queried a joint the copy cannot answer (Dishonored_DO+0x58d055 in the refframe update). A forearm copy now shows its hand's ammo the way
+    // D2's copies show their bolt (service_bolt, v1094): the ammo entry's +8 def spawned (0x8ae9b0) and bound to the copy with an EMPTY tag (0x875e80:
+    // no joint query) at the place the engine gun's own loaded ammo has on the engine gun (measured live, kept; else the copy's own default's place).
+    // The copy's own loaded ammo (its spawn default) is hidden while ours shows. Shown = what the hand fires: its own choice (NativeRangedFire::
+    // copy_ammo), else the engine gun's current ammo. The render thread keeps it on the drawn gun (voltaic_ammo_draw). build/no-voltaic-ammo-show.
+    struct VoltaicAmmo {std::uintptr_t copy{},ammo{},def{};std::uint32_t copy_id{},ammo_id{};held_copy::Pose place{};};   // place: where it was bound
+    struct VoltaicAmmoDraw {std::uintptr_t ammo{};std::uint32_t id{};held_copy::Pose place{};bool valid{};};
+    inline static std::array<VoltaicAmmo,2> voltaic_ammo_{};inline static std::optional<held_copy::Pose> voltaic_ammo_place_{};
+    inline static std::array<VoltaicAmmoDraw,2> voltaic_ammo_draw_{};   // under m_
+    inline static std::atomic<std::uint64_t> voltaic_ammo_spawns{},voltaic_ammo_hides{},voltaic_ammo_measures{},voltaic_ammo_drops{},voltaic_ammo_faults{};
+    inline static std::atomic<int> voltaic_ammo_source{};   // 0 none, 1 the engine gun, 2 the copy's own default
+    struct VoltaicVote {held_copy::Pose place{};unsigned n{};int source{};};inline static std::array<VoltaicVote,4> voltaic_votes_{};   // game thread
+    // v1519 diagnostics (status voltaic_ammo.steady; sim e4: 1764 engine samples, not one vote): how steady the engine gun's bolt place is from one
+    // game tick to the next, measured three ways: [0] ammo entity frame on the gun's entity frame (the place used), [1] ammo entity frame on the gun's
+    // render model frame (+0x1860), [2] ammo render model frame on the gun's render model frame. Per way: pairs, pairs within 3 mm / 2 deg, mean and
+    // max step (mm), max step (deg); plus the last six [0] positions (mm) to tell noise from a flip between two places.
+    struct PlaceSteady {std::optional<held_copy::Pose> prev{};std::uint64_t n{},steady{};double sum_mm{},max_mm{},max_deg{};
+        void add(const held_copy::Pose& p) {
+            if(prev) {
+                const double mm=length(p.position-prev->position)*1000.;
+                const double c=std::min(dot(p.basis[0],prev->basis[0]),dot(p.basis[2],prev->basis[2]));
+                const double deg=std::acos(std::max(-1.,std::min(1.,c)))*57.2957795;
+                ++n;sum_mm+=mm;max_mm=std::max(max_mm,mm);max_deg=std::max(max_deg,deg);if(mm<3. && deg<2.) ++steady;
+            }
+            prev=p;}};
+    inline static std::array<PlaceSteady,3> voltaic_place_steady_{};inline static std::array<Vec3,6> voltaic_place_last_{};inline static unsigned voltaic_place_last_n_{};
+    inline static std::array<std::atomic<int>,2> voltaic_ammo_src_{};inline static std::atomic<std::uint64_t> voltaic_ammo_rebinds{};
+public:
+    inline static std::atomic<bool> voltaic_ammo_on{true};
+    // v145814 (user, DOTO v145813: "the Voltaic shows bolts I did not select"): a forearm copy with no choice of its own showed (and fired) the engine
+    // gun's CURRENT ammo, so it changed whenever the other hand chose. It now takes that ammo as its own when it first shows (NativeRangedFire::
+    // adopt_copy_ammo) and keeps it until its hand chooses. build/voltaic-copy-follows-engine = the old behaviour.
+    inline static std::atomic<bool> voltaic_copy_own_ammo{true};
+    inline static std::atomic<bool> voltaic_bolt_copy_default{false};   // v145817: build/voltaic-bolt-copy-default
+    inline static std::atomic<bool> voltaic_bind_place_rot{false};   // v145838: build/voltaic-bolt-place-rot binds with the measured axes too (dxgi_probe)
+    inline static std::atomic<bool> voltaic_ammo_axes{false};   // v1519: build/voltaic-ammo-axes (engine bolt samples must also agree on their axes)
+    static VoltaicAmmoDraw voltaic_ammo_draw(unsigned side) {std::lock_guard<std::mutex> l(m_);return voltaic_ammo_draw_[side&1u];}
+    static std::string voltaic_ammo_json() {
+        std::ostringstream o;
+        o<<"{\"on\":"<<(voltaic_ammo_on.load()?"true":"false")<<",\"source\":"<<voltaic_ammo_source.load()<<",\"measures\":"<<voltaic_ammo_measures.load()
+         <<",\"spawns\":"<<voltaic_ammo_spawns.load()<<",\"hides\":"<<voltaic_ammo_hides.load()<<",\"drops\":"<<voltaic_ammo_drops.load()<<",\"faults\":"<<voltaic_ammo_faults.load()
+         <<",\"shown\":["<<(voltaic_ammo_[0].ammo?1:0)<<","<<(voltaic_ammo_[1].ammo?1:0)<<"],\"def_src\":["<<voltaic_ammo_src_[0].load()<<","<<voltaic_ammo_src_[1].load()
+         <<"],\"rebinds\":"<<voltaic_ammo_rebinds.load()<<",\"votes\":["<<voltaic_votes_[0].n<<","<<voltaic_votes_[1].n<<","<<voltaic_votes_[2].n<<","<<voltaic_votes_[3].n<<"]";
+        o<<",\"steady\":[";   // v1519 diagnostics (game thread writes, a torn read here is harmless)
+        for(unsigned k=0;k<3;++k) {const auto& s=voltaic_place_steady_[k];
+            o<<(k?",":"")<<"["<<s.n<<","<<s.steady<<","<<(s.n?s.sum_mm/static_cast<double>(s.n):0.)<<","<<s.max_mm<<","<<s.max_deg<<"]";}
+        o<<"],\"last_mm\":[";
+        for(unsigned k=0;k<6;++k) {const auto& v=voltaic_place_last_[(voltaic_place_last_n_+k)%6];o<<(k?",":"")<<"["<<v.x*1000.<<","<<v.y*1000.<<","<<v.z*1000.<<"]";}
+        o<<"]}";
+        return o.str();
+    }
+private:
+    static std::uintptr_t voltaic_ammo_spawn(std::uintptr_t base,std::uintptr_t game,std::uintptr_t def,const float* pos,const float* axis) {
+        static const float zero[3]{};
+        __try {return reinterpret_cast<std::uintptr_t (__fastcall*)(std::uintptr_t,std::uintptr_t,const float*,const float*,std::uintptr_t,bool,const float*,const float*,const float*)>(
+            base+0x8ae9b0)(game,def,pos,axis,0,false,nullptr,zero,zero);}
+        __except(EXCEPTION_EXECUTE_HANDLER) {return 0;}
+    }
+    static bool voltaic_ammo_bind(std::uintptr_t base,std::uintptr_t copy,std::uintptr_t ammo,const float* o,const float* m) {
+        static const char empty_tag[1]{};const std::uintptr_t tag=reinterpret_cast<std::uintptr_t>(empty_tag);
+        __try {reinterpret_cast<void (__fastcall*)(std::uintptr_t,std::uintptr_t,const std::uintptr_t*,const float*,const float*,bool)>(base+0x875e80)(copy,ammo,&tag,o,m,true);return true;}
+        __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
+    }
+    template<class Read> static std::uintptr_t voltaic_comp_of(std::uintptr_t base,Read& read,std::uintptr_t ent) {
+        const auto comps=ent?rig::list(read,ent+0x268,4096):std::nullopt;if(!comps) return 0;
+        for(unsigned i=0;i<comps->packed_count && i<48;++i) {
+            const auto c=rig::value<std::uintptr_t>(read,comps->data+i*8ull);
+            if(c && *c && rig::typed(read,base,*c,game_traits::voltaic_comp_vtable) && rig::value<std::uintptr_t>(read,*c+0x10)==ent) return *c;
+        }
+        return 0;
+    }
+    template<class Read> static std::optional<held_copy::Pose> voltaic_ammo_place_of(std::uintptr_t base,Read& read,std::uintptr_t comp) {   // comp's loaded ammo on comp's gun
+        if(!comp) return std::nullopt;
+        const auto la=rig::value<std::uintptr_t>(read,comp+game_traits::voltaic_loaded_ammo);const auto weapon=rig::value<std::uintptr_t>(read,comp+0x10);
+        if(!la || !*la || !weapon || !*weapon) return std::nullopt;
+        const std::uintptr_t e=*la;   // the loaded-ammo entity (named e: the port's idEntity base)
+        const auto id=rig::value<std::uint32_t>(read,e+0xa8);if(!id || !alive_entity(base,read,e,*id)) return std::nullopt;
+        // v145814: never from a hidden gun or ammo: their frames are left behind (flags bit 0). v145817 (DOTO v145815 / v145816: the engine gun
+        // never gave one vote, source 2 every time): bit 1 is no "hidden" (no other reader in the mod treats it so), the shown forearm gun carries it
+        if((rig::value<std::uint8_t>(read,*weapon+game_traits::entity_flags_offset).value_or(1)&1u) || (rig::value<std::uint8_t>(read,*la+game_traits::entity_flags_offset).value_or(1)&1u)) return std::nullopt;
+        // 2026-11-27 (user: the bolt sometimes sat off the rail): measured on the gun's ENTITY frame, the frame the copy's bolt is bound to.
+        // v145838 (user, DOTO headset v145837: "the bolt's end is placed right but its pointing vector is wrong, all the time"; Fable 5.2, status
+        // voltaic_ammo.steady: the forearm gun's entity frame sits metres from where it is drawn, step 611 mm mean, while gun model -> ammo model
+        // holds to 0.007 mm): measured between the MODEL frames (+0x1860), the frames the gun and its bolt are drawn with
+        // 2026-11-29 (DOTO sims since v145838: measures 0, no copy ever showed a bolt): the bolt's model is no skinned render model (its typed read
+        // fails, voltaic_ammo.steady row 2 never sampled); its ENTITY frame holds still on the gun's model frame (row 1: 0.0003 mm mean). Only the
+        // place's position is used (bound along the gun's axes), so the entity frame stands in when the bolt has no model frame.
+        const auto frame=weapon_frame(base,read,*weapon);if(!frame) return std::nullopt;
+        auto bf=weapon_frame(base,read,e);if(!bf) bf=entity_frame(read,e);if(!bf) return std::nullopt;
+        const auto l=held_copy::to_local(*frame,*bf);
+        return held_copy::valid(l) && length(l.position)<.5?std::optional<held_copy::Pose>{l}:std::nullopt;
+    }
+    template<class Read> static void voltaic_ammo_drop(std::uintptr_t base,Read& read,VoltaicAmmo& a) {
+        if(a.ammo) {if(alive_entity(base,read,a.ammo,a.ammo_id)) remove_entity(base,a.ammo);++voltaic_ammo_drops;}
+        a={};
+    }
+    static void publish_voltaic_ammo(unsigned side,const VoltaicAmmo& a) {
+        std::lock_guard<std::mutex> l(m_);auto& d=voltaic_ammo_draw_[side&1u];
+        d=VoltaicAmmoDraw{};if(a.ammo && voltaic_ammo_place_) {d.ammo=a.ammo;d.id=a.ammo_id;d.place=*voltaic_ammo_place_;d.valid=true;}
+    }
+    template<class Read> static void service_voltaic_ammo(std::uintptr_t base,Read& read,unsigned side,std::uintptr_t copy,std::uint32_t copy_id) {
+        if constexpr(!game_traits::ranged_player_weapon_is_voltaic) {(void)base;(void)read;(void)side;(void)copy;(void)copy_id;}
+        else {
+            auto& a=voltaic_ammo_[side&1u];
+            if(!voltaic_ammo_on.load(std::memory_order_relaxed)) copy=0;
+            const auto engine=copy?native_equipment(base,read,held_copy::Kind::crossbow):0;   // the engine's Gauss component
+            const auto own_comp=copy?voltaic_comp_of(base,read,copy):0;
+            // accepted after 10 agreeing samples (1 mm, ~0.6 deg): a sample taken while the engine gun plays its fire animation is not kept.
+            // v145814 (user, DOTO v145813: "the bolt can point a completely different way from the rail"): each settled run is a VOTE, and the place
+            // shown is the one seen settled most (the gun rests with its bolt on the rail; a reload, a fold or a stale frame settles far less often);
+            // the engine gun's votes count double. A bolt bound at another place is bound again (below).
+            // v145816 (user, DOTO headset v145815: the bolts, the fire bolt most, "point a different way from the rail", on the copy and the original):
+            // the session's only settled vote was source 2, the COPY's own default ammo, and it won. That ammo is not on the rail: the copy has no
+            // skeleton, so the engine's bind at the weapon decl's joint tag cannot place it. The engine gun's samples almost never agreed to 1 mm /
+            // 0.6 deg (its idle animation moves the rail joint a little), so its votes never came. Now: each source settles on its own, the engine's
+            // at 3 mm / ~2 deg over 5 samples; any engine vote beats every copy vote; the copy's place is only a stand-in until the engine's exists.
+            // v1518 (review): per arm (this runs once per arm with a copy, each sampling the same engine gun: one shared counter ran twice per tick)
+            static std::array<std::array<std::optional<held_copy::Pose>,2>,2> tries{};static std::array<std::array<unsigned,2>,2> agrees_by_arm{};
+            const auto settle=[&](const std::optional<held_copy::Pose>& m,int source) {
+                if(!m) return;++voltaic_ammo_measures;
+                const unsigned si=source==1?0u:1u;const double pos_tol=si?.001:.003,dot_tol=si?.99995:.9994;const unsigned need=si?10u:5u;
+                // v1519 (sim e5: 7323 engine samples, the place steady to 0.008 mm but its axes turning up to 6 deg a tick: the Voltaic's loaded ammo
+                // SPINS on the rail, so 5 samples never agreed on the axes, no vote ever came, and the copies kept their own default bolt off the rail):
+                // an engine sample agrees by its position alone (the spin's phase is no place); the place shown keeps its vote's first axes.
+                // build/voltaic-ammo-axes = the axes test as before.
+                const bool axes=si!=0 || voltaic_ammo_axes.load(std::memory_order_relaxed);
+                auto& tr=tries[side&1u][si];auto& agrees=agrees_by_arm[side&1u];
+                if(tr && length(m->position-tr->position)<pos_tol && (!axes || (dot(m->basis[0],tr->basis[0])>dot_tol && dot(m->basis[2],tr->basis[2])>dot_tol))) {if(++agrees[si]%need!=0) return;}
+                else {tr=m;agrees[si]=0;return;}
+                const auto same=[axes](const held_copy::Pose& a,const held_copy::Pose& b) {
+                    return length(a.position-b.position)<.003 && (!axes || (dot(a.basis[0],b.basis[0])>.9994 && dot(a.basis[2],b.basis[2])>.9994));};
+                VoltaicVote* v=nullptr;for(auto& c:voltaic_votes_) if(c.n && c.source==source && same(c.place,*m)) {v=&c;break;}
+                if(!v) {   // a new place: it replaces the weakest vote, never an engine vote while a copy vote is left to replace
+                    v=&voltaic_votes_[0];
+                    const auto worse=[](const VoltaicVote& a,const VoltaicVote& b) {return (a.source==1)!=(b.source==1)?a.source!=1:a.n<b.n;};   // a below b
+                    for(auto& c:voltaic_votes_) if(!c.n || worse(c,*v)) v=&c;
+                    if(v->n && v->source==1 && source!=1) return;   // all four are engine votes: a copy sample changes nothing
+                    *v=VoltaicVote{*m,0,source};}
+                v->n=std::min(v->n+1u,1000000u);
+                const auto better=[](const VoltaicVote& a,const VoltaicVote& b) {return (a.source==1)!=(b.source==1)?a.source==1:a.n>b.n;};   // a above b
+                const VoltaicVote* best=nullptr;
+                for(const auto& c:voltaic_votes_) if(c.n && (!best || better(c,*best))) best=&c;
+                if(best) {voltaic_ammo_place_=best->place;voltaic_ammo_source=best->source;}
+            };
+            if(engine) {   // v1519 diagnostics: once per game tick (this runs once per arm with a copy)
+                static std::uint64_t last_ms{};const auto now_ms=GetTickCount64();
+                const auto la=rig::value<std::uintptr_t>(read,engine+game_traits::voltaic_loaded_ammo);const auto weapon=rig::value<std::uintptr_t>(read,engine+0x10);
+                if(now_ms-last_ms>=4 && la && *la && weapon && *weapon) {
+                    last_ms=now_ms;const std::uintptr_t e=*la;   // e: the port's idEntity base
+                    const auto gf=entity_frame(read,*weapon),af=entity_frame(read,e),gm=weapon_frame(base,read,*weapon),am=weapon_frame(base,read,e);
+                    if(gf && af) {const auto l=held_copy::to_local(*gf,*af);voltaic_place_steady_[0].add(l);voltaic_place_last_[voltaic_place_last_n_++%6]=l.position;}
+                    if(gm && af) voltaic_place_steady_[1].add(held_copy::to_local(*gm,*af));
+                    if(gm && am) voltaic_place_steady_[2].add(held_copy::to_local(*gm,*am));
+                }
+            }
+            if(const auto p=voltaic_ammo_place_of(base,read,engine)) settle(p,1);
+            // v145817 (user, DOTO headset v145816: "with a mine or a second Voltaic in the other hand the bolt is displaced almost always"): the copy's own
+            // default ammo is never on the rail (no skeleton for the bind's joint tag) and was the only place ever settled; a copy shows its bolt only at a
+            // place measured on the engine gun (build/voltaic-bolt-copy-default = the old stand-in)
+            else if(own_comp && voltaic_bolt_copy_default.load(std::memory_order_relaxed)) settle(voltaic_ammo_place_of(base,read,own_comp),2);
+            std::uintptr_t def=0;
+            if(copy) {
+                std::uintptr_t entry=NativeRangedFire::copy_ammo(side,1);int src=1;   // 1 its hand's choice, 2 the engine gun's current, 3 that taken as its own
+                if(!entry && engine) {
+                    entry=rig::value<std::uintptr_t>(read,engine+game_traits::voltaic_ammo_entry).value_or(0);src=2;
+                    if(entry && rig::pointer(entry) && voltaic_copy_own_ammo.load(std::memory_order_relaxed) && NativeRangedFire::adopt_copy_ammo(side,entry)) src=3;
+                }
+                if(entry && rig::pointer(entry)) def=rig::value<std::uintptr_t>(read,entry+8).value_or(0);
+                voltaic_ammo_src_[side&1u].store(def?src:0,std::memory_order_relaxed);
+            } else voltaic_ammo_src_[side&1u].store(0,std::memory_order_relaxed);
+            const bool moved=a.ammo && voltaic_ammo_place_ && (length(a.place.position-voltaic_ammo_place_->position)>.003 ||
+                dot(a.place.basis[0],voltaic_ammo_place_->basis[0])<.9994 || dot(a.place.basis[2],voltaic_ammo_place_->basis[2])<.9994);   // v145814: bound again at the place now shown
+            if(moved) ++voltaic_ammo_rebinds;
+            if(a.ammo && (a.copy!=copy || a.copy_id!=copy_id || a.def!=def || moved || !alive_entity(base,read,a.ammo,a.ammo_id))) voltaic_ammo_drop(base,read,a);
+            if(copy && !a.ammo && def && rig::pointer(def) && voltaic_ammo_place_) {
+                const auto game=rig::value<std::uintptr_t>(read,base+0x39a5290);const auto at=entity_frame(read,copy);
+                if(game && *game && at) {
+                    alignas(16) std::array<float,3> pos{float(at->position.x),float(at->position.y),float(at->position.z)};alignas(16) std::array<float,9> axis{};
+                    for(unsigned r=0;r<3;++r) {axis[r*3]=float(at->basis[r].x);axis[r*3+1]=float(at->basis[r].y);axis[r*3+2]=float(at->basis[r].z);}
+                    const std::uintptr_t ent=voltaic_ammo_spawn(base,*game,def,pos.data(),axis.data());   // the new ammo entity (ent: the port's idEntity base)
+                    if(!ent) ++voltaic_ammo_faults;
+                    else {
+                        *reinterpret_cast<volatile std::uint8_t*>(ent+0xd4)|=0x10;   // not saved, as the game marks its own
+                        auto pl=*voltaic_ammo_place_;
+                        // v145838 (Fable 5.2): along the gun's own axes, as the render write draws it (dxgi_probe, voltaic_bolt_place_rot off): the
+                        // vote's axes are one phase of the engine bolt's spin, so every tick this bind won showed the bolt pointing elsewhere
+                        if(!voltaic_bind_place_rot.load(std::memory_order_relaxed)) pl.basis={Vec3{1,0,0},Vec3{0,1,0},Vec3{0,0,1}};
+                        alignas(16) std::array<float,3> o{float(pl.position.x),float(pl.position.y),float(pl.position.z)};alignas(16) std::array<float,9> m{};
+                        for(unsigned r=0;r<3;++r) {m[r*3]=float(pl.basis[r].x);m[r*3+1]=float(pl.basis[r].y);m[r*3+2]=float(pl.basis[r].z);}
+                        const auto ammo_id=rig::value<std::uint32_t>(read,ent+0xa8).value_or(0);
+                        if(voltaic_ammo_bind(base,copy,ent,o.data(),m.data())) {a={copy,ent,def,copy_id,ammo_id,pl};++voltaic_ammo_spawns;}
+                        else {++voltaic_ammo_faults;if(alive_entity(base,read,ent,ammo_id)) remove_entity(base,ent);}
+                    }
+                }
+            }
+            // the copy's own loaded ammo (its spawn default) stays hidden while ours shows (the magazine refresh, vslot 0x108, may show it again)
+            if(a.ammo && own_comp) if(const auto own=rig::value<std::uintptr_t>(read,own_comp+game_traits::voltaic_loaded_ammo);own && *own && *own!=a.ammo) {
+                const std::uintptr_t e=*own;   // the copy's default loaded ammo (e: the port's idEntity base)
+                const auto oid=rig::value<std::uint32_t>(read,e+0xa8);
+                if(oid && alive_entity(base,read,e,*oid) && !(rig::value<std::uint8_t>(read,e+0xd0).value_or(1)&1u) && visible(base,read,e,false)) ++voltaic_ammo_hides;
+            }
+            publish_voltaic_ammo(side,a);
+        }
     }
     // v1114 (user: the copy plays the original's weapon BODY animation on fire and reload, upgrades included). The weapon component has no body
     // clips: the player's fire / reload states play the weapon's midnight scene through 0x854be0(state, &handle, scene, flags, 0) with the
@@ -2634,6 +3024,9 @@ private:
                 if(reload!=u.reload_seen) {u.reload_seen=reload;copy_anim(base,u,4);}
                 copy_anim(base,u,1);
             }
+            // 2026-11-27: the forearm copy shows the hand's ammo (service_voltaic_ammo; DOTO only)
+            if constexpr(game_traits::ranged_player_weapon_is_voltaic) {CrashOperation operation("voltaic copy ammo");
+                try {service_voltaic_ammo(base,read,side,ent && kind==held_copy::Kind::crossbow?ent:0,id);} catch(...) {++voltaic_ammo_faults;}}
             // DOTO: the crossbow kind is the Voltaic Gun, which has no loaded bolt to show on a copy (its comp+0x160 is no bolt entity)
             const bool bolt_kind=kind==held_copy::Kind::crossbow && !game_traits::ranged_player_weapon_is_voltaic;
             const auto comp=ent && bolt_kind?native_equipment(base,read,held_copy::Kind::crossbow):0;
@@ -3024,8 +3417,7 @@ private:
     // give_result_ -4). Dishonored 2 only. give_result_: >0 the amount added, 0 refused, -1 not D2 / code bytes differ, -2 no inventory, -4 no record.
     template<class Read> static bool test_give_item(std::uintptr_t base,Read& read,const char* what,int count) {
         give_result_.store(-1,std::memory_order_relaxed);
-        if constexpr(game_traits::power_mimic_vtable!=0) {(void)base;(void)read;(void)what;(void)count;return false;}
-        else {
+        {   // v1519: both games (DOTO's AddItem has the same prologue: the pin below still guards the call)
             static constexpr std::array<unsigned char,16> add_item_code{0x48,0x89,0x5c,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xec,0x50,0x8b};
             std::array<unsigned char,16> got{};
             if(!what || !*what || count<1 || count>9 || !read(base+0x6156e0,got.data(),got.size()) || got!=add_item_code) return false;
@@ -3064,6 +3456,13 @@ private:
                     return gadget?equip_item(base,read,record,0,0x30):equip_item(base,read,record,0);
                 continue;
             }
+            if(!std::strcmp(what,"voltaic")) {   // v1519 test (sim, DOTO): the Voltaic Gun with its current ammo, as the crossbow below
+                if constexpr(game_traits::voltaic_comp_vtable!=0) if(rig::typed(read,base,*comp,game_traits::voltaic_comp_vtable)) {
+                    const auto entry=rig::value<std::uintptr_t>(read,*comp+game_traits::voltaic_ammo_entry);
+                    const auto ammo_decl=entry && *entry?rig::value<std::uintptr_t>(read,*entry):std::nullopt;
+                    return equip_item(base,read,record,ammo_decl && *ammo_decl?find_record(read,*inventory,*ammo_decl,0):0);}
+                continue;
+            }
             if(gun) {
                 if(!rig::typed(read,base,*comp,crossbow?0x1b9cbf8:0x1b53f58)) continue;
                 const auto entry=rig::value<std::uintptr_t>(read,*comp+0x98);const auto ammo_decl=entry && *entry?rig::value<std::uintptr_t>(read,*entry):std::nullopt;
@@ -3081,7 +3480,8 @@ private:
         std::array<GunCopy,2> out{};
         for(unsigned i=0;i<2;++i) {const auto& g=lying_[i];
             if(!g.present) continue;
-            auto& c=out[i];c.present=true;c.flying=g.flight.flying;c.native=g.native;c.kind=g.kind;c.def=g.def;c.since=g.since;
+            auto& c=out[i];c.present=true;c.flying=g.flight.flying;c.native=g.native;c.kind=g.kind;c.def=g.def;c.since=g.since;c.park=g.park;
+            if(g.pe>=0 && g.pe<static_cast<int>(pool_.size())) {c.entity=pool_[g.pe].ent;c.id=pool_[g.pe].id;}   // the render thread places a parked one at its draws
             c.unequipping=g.native && g.c.unequipping();c.claimed=g.native && g.c.claim>=0;
             c.pos={float(g.flight.pos.x),float(g.flight.pos.y),float(g.flight.pos.z)};
             for(unsigned k=0;k<3;++k) {c.axis[k*3]=float(g.flight.axis[k].x);c.axis[k*3+1]=float(g.flight.axis[k].y);c.axis[k*3+2]=float(g.flight.axis[k].z);}

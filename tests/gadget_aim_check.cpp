@@ -80,17 +80,25 @@ int main() {
         expect(o.has_value(),"a moving hand makes an override");
         const auto pose=throw_override_pose(*o,1000);
         expect(pose.placement_valid && pose.trigger && pose.throw_free_z && pose.valid() && gadget_aim_fresh(pose,1000),"the override pose is a fresh, valid placement pose");
-        expect(pose.origin==std::array<float,3>{1,2,3} && std::fabs(pose.forward[1]-1.f)<1e-6f && std::fabs(pose.forward[0])<1e-6f,"override_direction_is_velocity: forward = v / |v|");
+        expect(pose.origin==std::array<float,3>{1,2,3} && pose.forward[1]>.5f && std::fabs(pose.forward[0])<1e-6f && pose.forward[2]<-.1f,"2026-11-27 override_direction_follows_the_arc: the throw's heading, tilted down to where it comes down");
         expect(pose.place_origin==pose.origin && pose.place_dir==pose.forward && pose.place_length==static_cast<float>(throw_place_reach_m),"the placement ray is the throw");
         const auto d=make_throw_override({0,0,0},{3,4,0},0);
-        expect(d && std::fabs(d->dir[0]-.6f)<1e-6f && std::fabs(d->dir[1]-.8f)<1e-6f && d->dir[2]==0,"a 3-4-0 velocity gives (.6,.8,0)");
-        expect(o->active(1000) && o->active(1249) && !o->active(1250) && !o->active(999),"override_expires_250ms");
+        expect(d && std::fabs(d->dir[0]/d->dir[1]-.75f)<1e-5f && d->dir[2]<0,"a 3-4-0 velocity keeps its heading (x:y = .6:.8) and aims down the arc");
+        expect(o->active(1000) && o->active(2499) && !o->active(2500) && !o->active(999),"override_expires_1500ms (cleared earlier once the mine is used)");
         const auto up=make_throw_override({0,0,0},{.1,0,5},0);
         expect(up && std::fabs(up->dir[2]-std::sin(85*3.14159265358979323846/180))<1e-5f && up->dir[0]>0,"pitch_clamped: steeply up is held at 85 deg");
         const auto down=make_throw_override({0,0,0},{0,.1,-5},0);
         expect(down && std::fabs(down->dir[2]+std::sin(85*3.14159265358979323846/180))<1e-5f,"... and steeply down at -85 deg");
         const auto len=std::sqrt(up->dir[0]*up->dir[0]+up->dir[1]*up->dir[1]+up->dir[2]*up->dir[2]);expect(std::fabs(len-1.f)<1e-5f,"the clamped direction is a unit vector");
         expect(!make_throw_override({0,0,0},{0,0,5},0) && !make_throw_override({0,0,0},{0,0,0},0) && !make_throw_override({0,0,0},{NAN,0,1},0),"straight up, still, or NaN: no override");
+        // v1521: the eye -> landing ray meets the landing from either start (ours or the engine's eye); out of reach keeps the -N ray
+        ThrowAimOverride w;w.origin={2,0,.15f};w.dir={0,0,-1};w.until_ms=1300;w.eye_line=true;w.at={2,0,0};
+        auto e=throw_override_pose(w,1000);throw_eye_line(e,{0,0,1.6f});
+        const float dl=std::hypot(2.f,1.6f);
+        expect(std::fabs(e.place_dir[0]-2/dl)<1e-5f && std::fabs(e.place_dir[2]+1.6f/dl)<1e-5f && std::fabs(e.place_origin[0]+e.place_dir[0]*.15f-2)<1e-5f &&
+               std::fabs(e.place_origin[2]+e.place_dir[2]*.15f)<1e-5f && e.place_length>dl,"eye_line: the ray from the eye and from ours both reach the landing");
+        auto far=throw_override_pose(w,1000);throw_eye_line(far,{100,0,0});expect(far.place_dir==w.dir,"eye_line: beyond the reach keeps the -N ray");
+        auto plain=throw_override_pose(ThrowAimOverride{w.origin,w.dir,w.until_ms},1000);throw_eye_line(plain,{0,0,1.6f});expect(plain.place_dir==w.dir,"no eye_line: unchanged");
     }
     std::printf(failures?"gadget_aim_check FAILED\n":"gadget_aim_check ok\n");
     return failures?1:0;

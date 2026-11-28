@@ -49,4 +49,25 @@ public:
     void reset() noexcept {have_=false;}
     std::uint64_t resets() const {return resets_;}
 };
+// 2026-11-27 (user, DOTO Foresight: "while flying the camera keeps jittering up and down"): the spirit flies at up to 5 m/s, past what
+// AnchorSmoother follows (1.5 m/s, 0.2 m lag), so it rode raw at its lag bound and passed the engine's flight bob (repulsion spring, flutter)
+// 1:1. An alpha-beta filter tracks the vertical velocity too: a steady climb or dive has no lag, a bob shorter than ~tau_s is averaged away.
+// alpha = 1 - exp(-dt/tau), beta = alpha^2/(2-alpha) (critically damped). A jump over teleport_m or a bad step resets to raw.
+class FlightZFilter {
+    double tau_s_,teleport_m_;bool have_{};double z_{},v_{};std::uint64_t epoch_{},resets_{};
+public:
+    explicit FlightZFilter(double tau_s=.18,double teleport_m=1.0) noexcept : tau_s_(tau_s),teleport_m_(teleport_m) {}
+    double update(double raw,double dt,std::uint64_t epoch) noexcept {
+        if(!std::isfinite(raw)) {have_=false;return raw;}
+        if(!have_ || epoch!=epoch_ || !std::isfinite(dt) || dt<=0 || dt>.25 || std::fabs(raw-z_)>teleport_m_) {
+            if(have_) ++resets_;have_=true;epoch_=epoch;z_=raw;v_=0;return raw;}
+        const double alpha=1-std::exp(-dt/tau_s_),beta=alpha*alpha/(2-alpha);
+        const double predicted=z_+v_*dt,r=raw-predicted;
+        z_=predicted+alpha*r;v_+=beta*r/dt;
+        if(!std::isfinite(z_) || !std::isfinite(v_)) {have_=false;return raw;}
+        return z_;
+    }
+    void reset() noexcept {have_=false;}
+    std::uint64_t resets() const noexcept {return resets_;}
+};
 } // namespace d2vr

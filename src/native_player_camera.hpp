@@ -99,7 +99,9 @@ struct NativePlayerCamera {
     }
     // Foresight's spirit is gameplay (the player walks, looks, tags): tracked like Shadow Walk.
     bool tracked_foresight() const noexcept {
-        return foresight_spirit.load(std::memory_order_relaxed) && mode==foresight_camera_mode && target_mode==foresight_camera_mode && !blend_body_yaw;
+        // 2026-11-27 (user: the flight camera jitters): mode OR target 17 while the spirit flies; a one-frame state change inside the flight (the
+        // mode or its target leaving 17) made it an authored view for a few frames, which reset the smoothing and stepped the view
+        return foresight_spirit.load(std::memory_order_relaxed) && (mode==foresight_camera_mode || target_mode==foresight_camera_mode) && !blend_body_yaw;
     }
     bool authored_view() const noexcept {
         return !tracked_shadow_walk() && !tracked_foresight() && (mode!=0 || target_mode!=0 || blend_body_yaw || code_lock);

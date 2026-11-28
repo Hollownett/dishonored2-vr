@@ -1,4 +1,5 @@
 #include "../src/throw_gesture.hpp"
+#include "../src/gadget_aim.hpp"
 #include <cstdio>
 static int failures=0;
 static void expect(bool ok,const char* what) {if(!ok) {std::printf("FAIL %s\n",what);++failures;}}
@@ -66,17 +67,29 @@ int main() {
         o=step(true,0,1);o=step(true,1,1);expect(!o.armed && !o.native_trigger,"a trigger already down at the grab does not arm (a resting index)");
         o=step(true,1,0);o=step(true,1,1);expect(o.armed,"... pressing it again does");
         o=step(true,0,0);
-        o=step(false,1,0);o=step(false,1,1);expect(o.native_trigger && !o.drop,"a mine: the trigger taps the game's trigger (placement)");
+        o=step(false,1,0);o=step(false,1,1);expect(!o.armed && o.native_trigger && !o.drop,"v1517 (the user's spec): a gripped mine's trigger places it at once (a tap at the palm)");
         for(int i=0;i<20;++i) o=step(false,1,0);
-        expect(!o.native_trigger,"... a short tap, not a hold");
-        o=step(false,0,0);expect(o.drop,"a mine let go without the trigger drops, unarmed");
+        expect(!o.armed && !o.native_trigger,"... a short tap, nothing armed");
+        o=step(false,0,0);expect(o.drop && !o.native_trigger,"... opening slowly afterwards: no second placement (it dropped or went back to a holster)");
+        {   // build/mine-trigger-arms: the v1512 rule (the trigger arms, a slow opening places)
+            d2vr::GadgetGrip m;m.mine_trigger_arms=true;std::uint64_t u=0;const auto st=[&](float grip,float trig) {u+=11;return m.update(true,false,grip,trig,u);};
+            auto a=st(1,0);a=st(1,1);expect(a.armed && !a.native_trigger && !a.drop,"knob: a gripped mine: the trigger ARMS it (nothing placed yet)");
+            for(int i=0;i<20;++i) a=st(1,0);
+            expect(a.armed && !a.native_trigger,"knob: armed while held, still nothing placed");
+            a=st(0,0);expect(!a.drop && a.native_trigger,"knob: armed, opened slowly: placed at the palm (a tap)");
+            for(int i=0;i<20;++i) a=st(0,0);
+            expect(!a.native_trigger,"knob: a short tap");
+        }
+        o=step(false,1,0);o=step(false,0,0);expect(o.drop,"a mine let go slowly without the trigger drops (or goes back to a holster)");
         o=g.update(false,true,1,1,t+=11);expect(!o.held && !o.native_trigger && !o.drop,"no gadget: nothing");
         // v779 (user, headset v778: a mine from the wheel was placed only after a toss; the journal had 25 trigger presses with the grip open, none placed)
         o=g.update(true,false,0,1,t+=11);expect(!o.native_trigger,"a trigger already down when a mine arrives places nothing");
         o=g.update(true,false,0,0,t+=11);o=g.update(true,false,0,1,t+=11);expect(o.native_trigger && !o.drop,"a mine from the wheel: the trigger alone places it");
         for(int i=0;i<20;++i) o=g.update(true,false,0,0,t+=11);
         o=g.update(true,false,1,1,t+=11);expect(!o.native_trigger,"the frame the grip closes (a catch with a resting index) places nothing");
-        o=g.update(true,false,1,0,t+=11);o=g.update(true,false,1,1,t+=11);expect(o.native_trigger,"... a press while gripping still places");
+        o=g.update(true,false,1,0,t+=11);o=g.update(true,false,1,1,t+=11);expect(!o.armed && o.native_trigger,"... a press while gripping places it (v1517)");
+        for(int i=0;i<20;++i) o=g.update(true,false,1,0,t+=11);
+        o=g.update(true,false,0,0,t+=11);
         o=g.update(true,true,0,0,t+=11);o=g.update(true,true,0,1,t+=11);expect(!o.armed && !o.native_trigger,"a grenade still needs the grip");
     }
     {   // Task 7 (user: "mine throw should attach mine, like in the flat game"): a mine let go while the hand moves fast is placed by the engine along the
@@ -85,10 +98,17 @@ int main() {
         {   // fast_open_places
             d2vr::GadgetGrip g;std::uint64_t t=0;holding(g,t,false);
             auto o=g.update(true,false,0,0,t+=11,2.0);
-            expect(o.throw_place && !o.drop && o.native_trigger,"fast open: a throw placement and a native tap, never a drop");
-            o=g.update(true,false,0,0,t+=11,2.0);expect(!o.throw_place && !o.drop && o.native_trigger,"the tap goes on, one throw_place only");
+            expect(o.throw_place && !o.drop && !o.native_trigger,"fast open: a throw placement, never a drop; the tap waits for the aim");
+            bool tapped=false,second=false;for(int i=0;i<10;++i) {o=g.update(true,false,0,0,t+=11,2.0);tapped=tapped||o.native_trigger;second=second||o.throw_place;}
+            expect(!tapped && !second,"v1514: no tap of its own (the caller times it as the throw comes down), one throw_place only");
+            g.schedule_tap(t+100);bool early=false,in_window=false;
+            for(int i=0;i<8;++i) {o=g.update(true,false,0,0,t+=11,0);early=early||o.native_trigger;}
+            for(int i=0;i<6;++i) {o=g.update(true,false,0,0,t+=11,0);in_window=in_window||o.native_trigger;}
+            expect(!early && in_window,"the scheduled tap presses at its time, not before");
             for(int i=0;i<20;++i) o=g.update(true,false,0,0,t+=11,0);
             expect(!o.native_trigger && !o.throw_place && !o.drop,"the tap is short");
+            d2vr::GadgetGrip a;a.mine_trigger_arms=true;std::uint64_t u=0;holding(a,u,false);o=a.update(true,false,1,1,u+=11,0);   // knob: armed, then thrown
+            o=a.update(true,false,0,1,u+=11,3.0);expect(o.throw_place && !o.drop,"an armed mine thrown: a throw placement");
         }
         {   // slow_open_drops
             d2vr::GadgetGrip g;std::uint64_t t=0;holding(g,t,false);
@@ -103,10 +123,13 @@ int main() {
             o=g.update(true,true,1,0,t+=11,0);o=g.update(true,true,1,1,t+=11,0);expect(o.armed && o.native_trigger,"grenade armed as today");
             o=g.update(true,true,0,0,t+=11,3.0);expect(!o.drop && !o.throw_place && !o.native_trigger,"armed grenade opens into the native throw");
         }
-        {   // armed_tap_unchanged: the trigger tapped while holding places; opening the grip in the tap neither drops nor re-places
-            d2vr::GadgetGrip g;std::uint64_t t=0;holding(g,t,false);
-            auto o=g.update(true,false,1,1,t+=11,0);expect(o.native_trigger && !o.throw_place,"trigger tap places as today");
-            o=g.update(true,false,0,1,t+=11,3.0);expect(!o.drop && !o.throw_place && o.native_trigger,"grip opening inside the tap: no drop, no second placement");
+        {   // open-hand tap (v779): the trigger with the grip open places at once; opening further inside the tap neither drops nor re-places
+            d2vr::GadgetGrip g;std::uint64_t t=0;for(int i=0;i<3;++i) g.update(true,false,0,0,t+=11,0);
+            auto o=g.update(true,false,0,1,t+=11,0);expect(o.native_trigger && !o.throw_place,"open-hand trigger places at once");
+            o=g.update(true,false,0,1,t+=11,3.0);expect(!o.drop && !o.throw_place && o.native_trigger,"inside the tap: no drop, no second placement");
+        }
+        {   // the arc chord: a level throw aims down at the floor ahead
+            const auto c=d2vr::throw_arc_chord({3,0,0});expect(c[0]>.5 && c[2]<-.4,"a level 3 m/s throw: the chord points forward and down");
         }
     }
     {   // Task 6 (DOTO Hook Mine; flat game, R7: ACTION_POWER_WEAPON down -> ChangeWeaponState, released before its 0.3 s hold -> the throw,
@@ -167,7 +190,7 @@ int main() {
                 same=same&&eq(x,y)&&!y.mode_hold&&!y.mode_switched;}
             expect(same,"trait off: identical outputs, never a mode hold");
             d2vr::GadgetGrip g;t=0;hold(g,t,false,false);auto o=g.update(true,false,1,1,t+=11,0,false);
-            expect(o.native_trigger,"trait off: the tap starts at the press, as before");
+            expect(!o.armed && o.native_trigger,"trait off: a gripped press places the mine (v1517), a tap");
             for(int i=0;i<80;++i) {o=g.update(true,false,1,1,t+=11,0,false);expect(!o.mode_hold && !o.mode_switched,"trait off: a 900 ms hold is never a mode hold");}
         }
         {   // grenade_unchanged (mode_capable on): a grenade ignores the mode switch
@@ -177,6 +200,16 @@ int main() {
             expect(!mode && o.native_trigger,"grenade: a long trigger hold is never a mode hold");
             o=g.update(true,true,0,0,t+=11,3.0,true);expect(!o.drop && !o.throw_place && !o.native_trigger,"armed grenade still opens into the native throw");
         }
+    }
+    {   // v1523: switch_mode holds the game's LT past the switch point (300 ms) and releases it: one mode switch, no trigger needed
+        d2vr::GadgetGrip g;std::uint64_t t=1000;d2vr::GadgetGrip::Out o{};
+        for(int i=0;i<3;++i) o=g.update(true,false,1,0,t+=11,0,true);
+        g.switch_mode(t);bool held_all=true,hold_seen=false;unsigned frames=0;
+        while(g.switching() && frames<100) {o=g.update(true,false,1,0,t+=11,0,true);++frames;if(g.switching()) {held_all=held_all && o.native_trigger;hold_seen=hold_seen || o.mode_hold;}}
+        expect(held_all && hold_seen,"switch_mode: LT held through the switch point");
+        expect(o.mode_switched && !o.native_trigger && frames*11>=300+120 && frames*11<=300+120+22,"switch_mode: released after the hold, the switch reported");
+        o=g.update(true,false,1,0,t+=11,0,true);expect(!o.native_trigger && !o.mode_switched,"switch_mode: one switch only");
+        g.switch_mode(t);o=g.update(true,false,1,0,t+=11,0,false);expect(!o.native_trigger && !g.switching(),"switch_mode: a mine without modes ignores it");
     }
     std::printf(failures?"throw_gesture_check FAILED\n":"throw_gesture_check ok\n");
     return failures?1:0;

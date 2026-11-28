@@ -284,10 +284,16 @@ int main() {
         engine(u,e,Held::power,false,false);assert(u.a[1].what==Held::power && u.a[0].what==Held::none);
         // v1284 (was v1090: the Heart moved right and the right's copy fell): the Heart (Timepiece, gadget) held in the left, the right arm (holding a
         // gun copy) chooses it: nothing moves - the left keeps it, the right keeps its copy, no request is left
-        for(const Held k:{Held::heart,Held::timepiece,Held::gadget}) {
+        for(const Held k:{Held::heart,Held::timepiece}) {
             ArmSet v;Clock f;engine(v,f,k,false);v.set_copy(1,Held::pistol,f.t);v.wheel_commit(1,f.t,f.rev);
             const Fx m=v.wheel_choice(1,true,f.t);
             assert(!m.copy_displaced && !m.power_moved && v.a[0].what==k && v.a[0].home==Home::slot1 && v.copy_at(1)==Held::pistol && !v.pend[1].on && v.valid());
+        }
+        {   // v1515 (user, DOTO: "the latest selection always wins"): a gadget chosen again from the other arm's wheel moves to that arm (its copy goes)
+            ArmSet v;Clock f;engine(v,f,Held::gadget,false);v.set_copy(1,Held::pistol,f.t);v.wheel_commit(1,f.t,f.rev);
+            const Fx m=v.wheel_choice(1,true,f.t);
+            assert((m.power_moved&2u) && (m.copy_displaced&2u) && v.a[1].what==Held::gadget && v.a[1].home==Home::slot1 && v.a[0].what==Held::none &&
+                   v.derive().slot1_arm==1 && !v.pend[1].on && v.valid());
         }
     }
     {   // a stale request for the other arm does not steal the arrival; a wheel closed on nothing lets the holder go at once
@@ -399,7 +405,7 @@ int main() {
                     const bool moved_in=(fx.power_moved>>o)&1u;
                     // wheel_choice(same) copies a gun into arm h only; nothing here may touch arm o's item except a power moving in
                     // v1090: or a power the other arm held moving to arm h (the same power chosen from h's wheel)
-                    const bool moved_out=which==9 && ((fx.power_moved>>h)&1u) && hops(before.what) && s.a[o].what==Held::none;   // v1284: a power only
+                    const bool moved_out=which==9 && ((fx.power_moved>>h)&1u) && (hops(before.what) || before.what==Held::gadget) && s.a[o].what==Held::none;   // v1284: a power; v1515: or a gadget (the latest choice wins)
                     assert(s.a[o].what==before.what || (moved_in && before.what==Held::none) || moved_out);
                     // the other arm's copy never changes through a local event
                     if(before.home==Home::copy) assert(s.a[o].home==Home::copy && s.a[o].what==before.what);
@@ -432,6 +438,57 @@ int main() {
          bool same=false;Held chosen{};matrix::act(w,0,matrix::wheel,Held::crossbow,same,chosen);
          assert(w.s.copy_at(0)==Held::crossbow && w.s.a[1].what==Held::power && w.e1==Held::power);}
         std::puts("v1284 I5: Timepiece hand chooses a crossbow -> crossbow there, Timepiece put away, other hand unchanged (both hands, 5 other contents)");
+    }
+    {   // v1517: a wheel choice resolved by the same-item fallback keeps a late window (late_ms): the slow equip still goes to the arm that chose
+        const auto setup=[](ArmSet& s,Clock& c) {   // arm 1 holds slot 1 (pistol); arm 0 commits a wheel; the engine changes nothing for 800 ms
+            s.a[1]={Held::pistol,Home::slot1};s.rest_slot1=1;engine(s,c,Held::pistol,false);assert(s.slot1_holder()==1);
+            s.wheel_open(c.t);s.wheel_commit(0,c.t,c.rev);idle(s,c,Held::pistol,false,ArmSet::same_fallback_ms+100);
+            assert(!s.pend[0].on && s.late[0].on);};
+        {   // ~1.5 s after the commit a new slot-1 item arrives: it is arm 0's, not arm 1's
+            ArmSet s;Clock c;setup(s,c);idle(s,c,Held::pistol,false,600);
+            const Fx fx=engine(s,c,Held::crossbow,false);
+            assert((fx.arrived&1u) && !(fx.arrived&2u) && s.a[0].what==Held::crossbow && s.a[0].home==Home::slot1 && !s.late[0].on && s.valid());
+            assert(s.a[1].what==Held::pistol && s.a[1].home==Home::copy);   // the old holder keeps its gun as a copy
+        }
+        {   // past late_ms the window is gone: the arrival lands where slot 1 was (arm 1), no ticket
+            ArmSet s;Clock c;setup(s,c);idle(s,c,Held::pistol,false,ArmSet::late_ms+100);
+            assert(!s.late[0].on);const Fx fx=engine(s,c,Held::crossbow,false);
+            assert(!(fx.arrived&3u) && s.a[1].what==Held::crossbow && s.a[1].home==Home::slot1 && s.a[0].home!=Home::slot1);
+        }
+        {   // a newer request (the other arm's wheel) clears the window: the arrival is that request's
+            ArmSet s;Clock c;setup(s,c);idle(s,c,Held::pistol,false,300);
+            s.wheel_commit(1,c.t,c.rev);assert(!s.late[0].on && !s.late[1].on);
+            const Fx fx=engine(s,c,Held::crossbow,false);
+            assert((fx.arrived&2u) && !(fx.arrived&1u) && s.a[1].what==Held::crossbow && s.a[1].home==Home::slot1);
+        }
+        {   // the same revision never counts as an arrival
+            ArmSet s;Clock c;setup(s,c);const Fx fx=engine(s,c,Held::pistol,false,false);
+            assert(!fx.arrived && s.late[0].on);
+        }
+        std::puts("v1517: late window: arrival within late_ms -> choosing arm; after it / after a newer request -> not");
+    }
+    {   // v1518: the late window beats an OLDER pending ticket; same_fallback delays the "same item" guess
+        {   // arm 1 chose a DIFFERENT item (hook: chosen 2); arm 0 commits within the settle (arm 1's ticket is held over); arm 0's fallback restores
+            // arm 1's ticket; the equip that lands ~1.5 s after arm 0's commit is the newest choice's: arm 0
+            ArmSet s;Clock c;engine(s,c,Held::none,false,false);
+            s.wheel_open(c.t);s.wheel_commit(1,c.t,c.rev);assert(s.wheel_choice(1,false,c.t).arrived==0 && s.pend[1].chosen==2);
+            c.t+=30;s.wheel_commit(0,c.t,c.rev);assert(s.held_over[1].on && !s.pend[1].on && s.pend[0].on);
+            idle(s,c,Held::none,false,ArmSet::same_fallback_ms+100);
+            assert(s.pend[1].on && s.pend[1].chosen==2 && s.late[0].on && s.pend[1].ticket<s.late[0].ticket);   // the older ticket is back
+            idle(s,c,Held::none,false,600);
+            const Fx fx=engine(s,c,Held::crossbow,false);
+            assert((fx.arrived&1u) && !(fx.arrived&2u) && s.a[0].what==Held::crossbow && s.a[0].home==Home::slot1 && s.valid());
+        }
+        {   // same_fallback 2000: a choice arriving at 1.5 s goes through its normal ticket, no fallback effects before it
+            ArmSet s;Clock c;s.same_fallback=2000;
+            s.a[1]={Held::pistol,Home::slot1};s.rest_slot1=1;engine(s,c,Held::pistol,false);
+            s.wheel_open(c.t);s.wheel_commit(0,c.t,c.rev);
+            const Fx before=idle(s,c,Held::pistol,false,1500);
+            assert(!before.same_copy && before.power_moved==0 && s.pend[0].on && !s.late[0].on && s.a[1].home==Home::slot1 && s.a[0].what==Held::none);
+            const Fx fx=engine(s,c,Held::crossbow,false);
+            assert((fx.arrived&1u) && !(fx.arrived&2u) && !fx.same_copy && fx.power_moved==0 && s.a[0].what==Held::crossbow && s.a[0].home==Home::slot1 && s.valid());
+        }
+        std::puts("v1518: late window beats an older ticket (held-over restore); same_fallback 2000 -> normal ticket, no fallback effects");
     }
     matrix::run();
     assert(matrix::failures==0);

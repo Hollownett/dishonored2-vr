@@ -208,6 +208,16 @@ inline const char* wheel_glyph_label(const GlyphTexture& g) noexcept {
     if(n=="B_XBOX" || n=="B_XBOX_s") return "B";
     return nullptr;
 }
+// 2026-11-27 (DOTO Foresight spirit): A marks (native X, Interact), B places the Displace marker (native RT, Melee), the stick flies up/down
+// (native A / B): the tips say so while the spirit flies (GlyphSwap::foresight).
+inline const char* foresight_glyph_label(const GlyphTexture& g) noexcept {
+    const std::string_view n=g.name;
+    if(n=="X_XBOX" || n=="X_XBOX_s") return "A";
+    if(n=="RT_XBOX" || n=="RT_XBOX_s") return "B";
+    if(n=="A_XBOX" || n=="A_XBOX_s") return "Stick up";
+    if(n=="B_XBOX" || n=="B_XBOX_s") return "Stick down";
+    return nullptr;
+}
 // Each _XBOX glyph already fills its own texture, so every rect is (0,0,width,height).
 inline constexpr GlyphRect kXboxGlyphRects[30]={
     {"Y_XBOX",0,0,60,60},{"X_XBOX",0,0,60,60},{"B_XBOX",0,0,60,60},{"A_XBOX",0,0,60,60},

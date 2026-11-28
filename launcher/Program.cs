@@ -333,8 +333,9 @@ sealed class MainForm : Form
             var updCheck = (shotFile == null && !exitAfterShot) || page == PUpdates ? CheckForUpdates() : Task.CompletedTask;  // review runs must not write a knob into a real mod home
             // First start (or art missing): import it from the user's own install; the calibration poses follow, and are
             // rendered alone when only they are missing. Review screenshots wait for it.
-            // An install imported before the game crosshair (v671) gets the whole import once more.
-            var crosshairMissing = !noArt && Ui.Art.Present && Env.FindGameDir() != null && !File.Exists(env.P("artifacts", "game-art", "crosshair_dot.rgba"));
+            // An install imported before the game crosshair (v671) or the holster slot icons (v1530) gets the whole import once more.
+            var crosshairMissing = !noArt && Ui.Art.Present && Env.FindGameDir() != null && (!File.Exists(env.P("artifacts", "game-art", "crosshair_dot.rgba")) ||
+                !File.Exists(env.P("artifacts", "game-art", "slot_gun_blueprint.rgba")));
             var import = artState == "not imported yet" || crosshairMissing ? ImportArt(false)
                 : !noArt && Ui.Art.Present && Env.FindGameDir() != null && (PoseRender.Missing(env.P("artifacts", "game-art")) || GuideFigures.Missing(env.P("artifacts", "game-art"))) ? ImportArt(false, posesOnly: true)
                 : Task.CompletedTask;

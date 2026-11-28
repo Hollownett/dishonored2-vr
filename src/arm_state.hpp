@@ -80,6 +80,16 @@ struct ArmSet {
     // now holds), the older choice gets its ticket back: before, its equip landed with no ticket and went to the resting slot-1 arm (rest_slot1),
     // which can be the hand that did not choose it.
     std::array<Pend,2> held_over{};
+    // v1517 (user, DOTO headset v145816: "I select the mine for my left hand and it still appears in my right hand: the latest selection always wins"):
+    // a wheel choice the hooked equip never reported (DOTO's gadgets and powers: no wheel_choice in the journal) became "the same item" after
+    // same_fallback_ms and lost its ticket; an equip slower than that landed with no ticket, on the arm slot 1 last rode. The fallback keeps a late
+    // window: an arrival within late_ms (the revision moved) still goes to the arm that chose; the newest such choice wins.
+    static constexpr std::uint64_t late_ms=2500;
+    std::array<Pend,2> late{};
+    // v1518 (review of v1517): the fallback's "same item" effects (a copy of the other arm's gun, a moved power or gadget) happened before a late
+    // equip arrived and undid them (a phantom item for up to ~2 s). Where the engine never reports the choice (DOTO's gadgets and powers) the
+    // caller waits longer before guessing "same"; the late window still covers anything slower.
+    std::uint64_t same_fallback=same_fallback_ms;
 
     // --- queries -------------------------------------------------------------------------------------------------------------------
     int sword_holder() const noexcept {for(unsigned h=0;h<2;++h) if(a[h].home==Home::slot0) return static_cast<int>(h);return -1;}
@@ -220,7 +230,7 @@ struct ArmSet {
         Fx fx;h&=1u;wheel_ctx=true;wheel_ctx_until=now+wheel_ctx_ms;request(h,true,Held::none,now,rev);return fx;
     }
     // The wheel closed on no item: nothing will arrive (v1284: an earlier choice's equip still on its way keeps its arm).
-    void wheel_nothing(unsigned h) noexcept {pend[h&1u]={};restore_held_over();if(!pend[0].on && !pend[1].on) wheel_ctx=false;}
+    void wheel_nothing(unsigned h) noexcept {pend[h&1u]={};late[h&1u]={};restore_held_over();if(!pend[0].on && !pend[1].on) wheel_ctx=false;}
     // Exact: the hooked equip named the chosen item and the caller compared it with the item slot 1 held at the commit.
     Fx wheel_choice(unsigned h,bool same,std::uint64_t now) noexcept {
         Fx fx;h&=1u;Pend& p=pend[h];
@@ -232,7 +242,9 @@ struct ArmSet {
         const bool in_flight=held_over[0].on || held_over[1].on;
         if(!in_flight && s>=0 && static_cast<unsigned>(s)!=h && copyable(a[s].what) && !(a[h].home==Home::copy && a[h].what==a[s].what)) {
             fx.merge(place(h,a[s].what,Home::copy,now));fx.same_copy=true;
-        } else if(!in_flight && s>=0 && static_cast<unsigned>(s)!=h && hops(a[s].what)) {
+        } else if(!in_flight && s>=0 && static_cast<unsigned>(s)!=h && (hops(a[s].what) || a[s].what==Held::gadget)) {
+            // v1515 (user, DOTO headset v145814: "a mine in my right hand, I select the mine for my left hand: the latest selection always wins"):
+            // a gadget chosen again from the other arm's wheel moves to that arm too (the engine keeps it equipped), as a power does.
             // v1090 (user, headset v1089: "a power active in the other hand should be placed into the new hand"): a power cannot be copied, so it
             // MOVES to the opening arm; the engine keeps it equipped, only the arm that draws slot 1 changes (as the power swap).
             // v1284: a power only - the Timepiece, the Heart or a gadget chosen from the other arm's wheel stays where it is (the game skips the equip).
@@ -262,6 +274,7 @@ private:
     void request(unsigned h,bool wheel,Held want,std::uint64_t now,std::uint64_t rev) noexcept {
         for(const unsigned i:{h&1u,(h&1u)^1u}) if(pend[i].on && pend[i].wheel && pend[i].chosen==2) held_over[i]=pend[i];   // v1284
         pend[(h&1u)^1u]={};   // the newest request owns the next arrival: an older one for the other arm is abandoned
+        late={};              // v1517: so does a late window of an older choice
         Pend& p=pend[h&1u];p={};p.on=true;p.wheel=wheel;p.want=want;p.ticket=++ticket_seq;p.deadline=now+pend_ms;p.revision=rev;p.since=now;
     }
     void restore_held_over() noexcept {   // v1284: the newest request ended with no arrival: a superseded choice whose equip is coming gets its ticket back
@@ -275,9 +288,13 @@ private:
             Pend& p=pend[h];if(!p.on) continue;
             if(now>p.deadline) {p.on=false;fx.expired|=1u<<h;continue;}
             // Fallback only: the hook gave no chosen item and the engine changed nothing: the same item, as the old 160 ms guess but later
-            if(p.wheel && p.chosen==0 && now>=p.since+same_fallback_ms && n.revision==p.revision) fx.merge(wheel_choice(h,true,now));
+            if(p.wheel && p.chosen==0 && now>=p.since+same_fallback && n.revision==p.revision) {
+                Pend keep=p;keep.on=true;keep.deadline=now+late_ms;   // v1517: a late equip still comes to this arm
+                fx.merge(wheel_choice(h,true,now));late[h]=keep;
+            }
         }
         for(auto& x:held_over) if(x.on && now>x.deadline) x={};   // v1284
+        for(auto& x:late) if(x.on && now>x.deadline) x={};        // v1517
         if(wheel_ctx && now>wheel_ctx_until && !pend[0].on && !pend[1].on) wheel_ctx=false;
         if(sword_leaving && now>=sword_leave_until) sword_leaving=false;
         return fx;
@@ -299,8 +316,15 @@ private:
         }
         int h=-1;std::uint64_t best=~0ull;
         for(unsigned i=0;i<2;++i) if(pend[i].on && !(pend[i].wheel && pend[i].chosen==1) && rev!=pend[i].revision && compatible(pend[i].want,k) && pend[i].ticket<best) {best=pend[i].ticket;h=static_cast<int>(i);}
+        {   // v1517: a fallback-resolved wheel choice whose equip lands late (the newest such choice). v1518 (review): it beats an OLDER pending
+            // ticket (the fallback's wheel_choice can restore a superseded held_over one), so the latest selection still wins
+            int lh=-1;std::uint64_t newest=0;
+            for(unsigned i=0;i<2;++i) if(late[i].on && now<=late[i].deadline && rev!=late[i].revision && late[i].ticket>=newest) {newest=late[i].ticket;lh=static_cast<int>(i);}
+            if(lh>=0 && (h<0 || late[static_cast<unsigned>(lh)].ticket>pend[static_cast<unsigned>(h)].ticket)) {
+                const unsigned u=static_cast<unsigned>(lh);late={};fx.arrived|=1u<<u;fx.merge(arrive(u,k,now));return fx;}
+        }
         if(h>=0) {
-            const unsigned u=static_cast<unsigned>(h);pend[u].on=false;held_over={};fx.arrived|=1u<<u;fx.merge(arrive(u,k,now));
+            const unsigned u=static_cast<unsigned>(h);pend[u].on=false;held_over={};late={};fx.arrived|=1u<<u;fx.merge(arrive(u,k,now));
             if(!pend[0].on && !pend[1].on) wheel_ctx=false;
             return fx;
         }

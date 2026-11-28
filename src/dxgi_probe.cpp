@@ -68,9 +68,11 @@
 #include "body_target.hpp"
 #include "hand_feel.hpp"
 #include "hand_weapon_contact.hpp"
+#include "hand_pair_collision.hpp"
 #include "arm_collision.hpp"
 #include "holster_rig.hpp"
 #include "holster_hint.hpp"
+#include "gun_recoil.hpp"
 #include "grip_pose_blend_hook.hpp"
 #include "hand_body_spike_engine.hpp"
 #include "hand_body_runtime.hpp"
@@ -502,7 +504,10 @@ HRESULT STDMETHODCALLTYPE create_texture2d_hook(ID3D11Device* device,const D3D11
                 ++glyph_log_rows;
             }
             // Wheel-dependent glyphs stay native here so GlyphSwap identifies them and binds per context.
-            if(const auto glyph=d2vr::find_xbox_glyph(desc->Width,desc->Height,initial->pSysMem,bytes); glyph && !d2vr::wheel_glyph_label(*glyph)) {
+            // 2026-11-27 (user, DOTO headset v145808: Foresight tips still said "A" to fly up and "Swing" for the Displace marker): the Foresight
+            // glyphs (A, B, X, RT) stay native too, else their fixed label is baked in here and GlyphSwap never sees them (glyph_mask 6: X and B only).
+            if(const auto glyph=d2vr::find_xbox_glyph(desc->Width,desc->Height,initial->pSysMem,bytes); glyph && !d2vr::wheel_glyph_label(*glyph) &&
+               !(d2vr::game_traits::has_foresight && d2vr::foresight_glyph_label(*glyph))) {
                 std::vector<std::uint8_t> rgba(static_cast<std::size_t>(desc->Width)*desc->Height*4);
                 d2vr::paint_quest_glyphs(rgba.data(),desc->Width,desc->Height,glyph->label);
                 const auto blocks=d2vr::encode_bc7_mode6(rgba.data(),desc->Width,desc->Height);
@@ -538,6 +543,7 @@ static bool native_crosshair_installed=false,fire_seam_installed=false;
 static d2vr::PhysicalCrouch physical_crouch;static bool physical_crouch_pulse=false,physical_crouch_was=false;static d2vr::CrouchLift crouch_lift;static bool physical_crouch_enabled=true;
 static std::atomic<double> physical_drop{0},native_camera_up{0},crouch_lift_m{0};static std::atomic<std::uint64_t> carry_head_pushes{};static std::atomic<bool> physical_drop_valid{false};
 static std::atomic<UINT64> crouch_pulses{},crouch_native_frames{},crouch_lift_frames{};
+static std::mutex wheel_test_m;static int wheel_test_hand=-1;static const char* wheel_test_decl=nullptr;static std::atomic<bool> wheel_test_pending{};   // v1519 test "wheel left|right <item>"
 static d2vr::WheelDial wheel_dial;static d2vr::WheelCursor wheel_cursor;static d2vr::WheelPointer wheel_pointer;static int wheel_dial_sector=-1;static std::atomic<UINT64> wheel_dial_frames{};static unsigned wheel_open_dial{},wheel_open_stick{}; // v771: frames this open the hand / a stick chose (journal wheel_commit)
 static UINT64 wheel_tail_until{}; // v771: the game's wheel closes 60 ms after the button (dual wield)
 static bool prompt_target_anchor=true;
@@ -594,7 +600,8 @@ static std::atomic<unsigned long long> held_frame_writes{},held_frame_noops{},he
 static bool legacy_held_render_goal=false;
 static std::atomic<unsigned long long> held_limb_unmatched{};   // v1270: severed-part renders whose read frame matched no recorded given (left at the engine pose)
 static std::array<std::array<std::atomic<unsigned long long>,3>,2> held_skip{};static unsigned held_entity_side{}; // v1067: held things placed at their draws (build/no-held-draw-place = off); v1071 held_bound_entity: the thing each hand's draws are placed on
-static bool legacy_finger_ease=false,legacy_finger_grab=false,legacy_held_collision=false,surface_grip_enabled=true;static std::array<std::atomic<bool>,2> finger_ease_active{}; // legacy_finger_grab: build/legacy-finger-grab (v638 contact on the held thing's own shapes, no sphere grip)
+static bool legacy_finger_ease=false,legacy_finger_grab=false,legacy_held_collision=false,surface_grip_enabled=true;static std::array<std::atomic<bool>,2> finger_ease_active{};
+static bool legacy_finger_rest=false;   // build/legacy-finger-rest: v1523's relaxed floor (curl 0.3 on the knuckle-led path) instead of the Cyberpunk rest pose (finger_rest_degrees) // legacy_finger_grab: build/legacy-finger-grab (v638 contact on the held thing's own shapes, no sphere grip)
 static std::array<std::atomic<bool>,2> grip_pose_blend_request{};
 // Seam (Track G Task 14, a living hold): start this hand's 0.25 s grip pose blend (GripPoseBlend::start from the pose its fingers have now) on
 // the next finger frame. Any thread; a hold the finger block sees as a hold (native_grab.held, the native holder) starts it on its own edge.
@@ -638,6 +645,7 @@ static struct FingerTouchStatus {std::array<bool,2> touch{},silent{},floor{},tri
 static void start_finger_touch_knobs(const fs::path& root,const fs::path& output) {
     legacy_finger_curl=fs::exists(root/L"build"/L"legacy-finger-curl");finger_touch_curl=d2vr::rig::FingerTouchCurl{};finger_touch_params={};
     legacy_finger_ease=fs::exists(root/L"build"/L"legacy-finger-ease");finger_touch_params.floor_after_smoothing=legacy_finger_ease;
+    legacy_finger_rest=fs::exists(root/L"build"/L"legacy-finger-rest");
     legacy_finger_grab=fs::exists(root/L"build"/L"legacy-finger-grab");
     no_held_draw_place=fs::exists(root/L"build"/L"no-held-draw-place");
     if(fs::exists(root/L"build"/L"no-sun-sprite-aspect")) {d2vr::SunSpriteAspect::disable();d2vr::SunSpriteShape::disable();}
@@ -653,6 +661,7 @@ static void start_finger_touch_knobs(const fs::path& root,const fs::path& output
     note<<"knob build/no-finger-surface "<<(finger_surface?"absent: free fingers rest on surfaces (G5), ":"present: v609 finger probes, budget and TTL, ")<<"finger_probe_casts "<<finger_probe_casts<<'\n';
     note<<"knob build/legacy-finger-grab "<<(legacy_finger_grab?"present: a held prop, body part or severed limb gets the contact against its own shapes (v638)\n":"absent: a held prop, body part or severed limb is wrapped on one ball in the palm (finger_sphere.hpp)\n");
     note<<"knob build/legacy-finger-ease "<<(legacy_finger_ease?"present: v611 hands (no grip pose blend, hover shape, eased opening or G5 free-hand probes/resting)\n":"absent: the grip eases in over 0.25 s (G4)\n");
+    note<<"knob build/legacy-finger-rest "<<(legacy_finger_rest?"present: v1523's relaxed floor (curl 0.3 on the knuckle-led path)\n":"absent: an empty hand rests in the Cyberpunk VR rest pose (finger_rest_degrees)\n");
     note<<"knob build/legacy-held-collision "<<(legacy_held_collision?"present: a held prop keeps its own layer and can shove the player (v1029)\n":"absent: a held prop takes the DEBRIS layer for the hold (never collides with the hand or the player, held_body_collision.hpp)\n");
     std::ifstream cfg(root/L"build"/L"finger-touch.cfg");
     if(!cfg) {note<<"knob build/finger-touch.cfg absent: defaults\n";return;}
@@ -725,8 +734,10 @@ static std::optional<std::array<float,2>> crosshair_eye_shift(unsigned eye_draw_
     const auto stage=[&](const CrosshairEyeNdc& v) {return d2vr::crosshair_fitted_stage_position(std::clamp(v.x,-1.f,1.f),std::clamp(v.y,-1.f,1.f),stage_x,size[0],size[1]);};
     return d2vr::crosshair_eye_shift_px(stage(other),stage(placed),root_s);
 }
+static std::array<d2vr::AimSmoother,2> voltaic_copy_smoother{};static bool voltaic_copy_raw_aim=false;   // v145821: the forearm Voltaic copies' own aim filters (build/voltaic-copy-raw-aim = none)
 static d2vr::AimSmoother aim_smoother;static bool aim_smoothing_enabled=true; // plan H2: build/no-aim-smoothing; build/aim-smoothing "min_cutoff beta d_cutoff". Render thread only (prepare_head_view), once per displayed frame, shared by the gameplay aim and the crosshair
 // v722: cutscene frames held without a cutscene view, and their cuts
+static std::array<double,2> anchor_flight_xy{};static bool anchor_flight_on{};   // 2026-11-27 the Foresight flight's x/y, this frame (render thread)
 static d2vr::AnchorSmoother anchor_smoother;static bool camera_smoothing_enabled=true;static std::uint64_t anchor_smooth_frame=~0ull;static double anchor_smooth_z=0,anchor_smooth_t=0; // build/no-camera-smoothing; render thread only (prepare_head_view). The z smoothed for anchor_smooth_frame, shared by both eyes, the authored view and the audio listener.
 static d2vr::ComfortVignette comfort_vignette;static bool turn_ramp_enabled=true;static std::atomic<float> published_turn_rate_rad_s{},published_stick_speed_mps{}; // build/no-comfort-vignette, build/comfort-vignette (strength), build/no-turn-ramp; the vignette is fed on the render thread under comfort_mutex, the stick turn rate by the controller thread
 static d2vr::ComfortMeter comfort_meter;static std::mutex comfort_mutex; // fed by the render thread, read by the status writer
@@ -2890,6 +2901,7 @@ static HRESULT gated_present(IDXGISwapChain* chain,UINT interval,UINT flags) {
     return original_present(chain,interval,flags);
 }
 // Native hands phase 1 (docs/NATIVE-HANDS-PLAN.md): grab and release pulses scaled by the held mass (hand_feel.hpp). build/no-hand-feel: the old fixed grab pulse.
+static std::atomic<UINT64> hand_weapon_events_walking{};static std::array<std::atomic<UINT64>,2> copy_frame_fallbacks{};static std::atomic<bool> player_walking_now{};   // 2026-11-28 walking diagnostics
 static bool hand_weapon_contact_enabled=true;static std::atomic<UINT64> hand_weapon_contacts{},hand_weapon_clashes{};static bool hand_feel_enabled=true;static std::atomic<UINT64> fist_closed_fast{},fist_near{},fist_sent{},fist_armed_fast{};static std::atomic<float> fist_peak{},held_kg_peak{},move_scale_min{1.f};static std::array<double,2> grab_was_kg{};static std::array<unsigned,2> grab_wait{};
 static void hand_feel_grab_pulses() {
     for(unsigned side=0;side<2;++side) {
@@ -2957,6 +2969,7 @@ static d2vr::PendingViews<d2vr::WarpPlaySpace> alt_play; // v1184: the play spac
 // hands them and the depth copies to GameXr, which generates the frames in between.
 static bool spacewarp_knob=false;static std::atomic<bool> spacewarp_always_knob{false};  // v1424: also the dev command `spacewarp always|auto`
 static double spacewarp_palm_reach_knob=0;static bool spacewarp_no_held_far_knob=false,spacewarp_tint_held_knob=false; // v1418 diagnostics (GameXr fields)
+static bool spacewarp_raw_hands_knob=false;   // v1534 build/spacewarp-raw-hands: every hand moves by its controller in generated frames
 static std::atomic<bool> spacewarp_legacy_edges_knob{false};   // v1424: build/spacewarp-legacy-edges, or the dev command `spacewarp edges off`
 // v1426 (spacewarp movers, true stereo): the paired render's receipt for its motion texture: this eye's view object's current and previous
 // camera (probe 2026-11-20, sim: each eye keeps one view object and its previous view-projection is its own last current, 710 of 711), the
@@ -3003,6 +3016,9 @@ static std::array<d2vr::SpacewarpWeaponLocal,2> spacewarp_held_bodies{};static s
 static bool stale_afw2_knob=false; // v1184: build/afw2; v1216: default on in performance mode, build/no-afw2
 static bool rig_forensics_knob=false; // v1216: build/rig-forensics (RigMask draw-time probe, rig-dump-*.bin, image-skin log; off even with diagnostics)
 static std::array<d2vr::WorldTrackedPose,2> warp_grips{};static unsigned warp_grip_bits{};
+// v1534 (user: "spacewarp: a lot of artifacts around the hand and on weapons"; Fable 5.2): the hands drawn off their controller this frame (the weapon
+// grip filter, the recoil kick, the clamp): spacewarp moves them by their drawn grip's own step (WarpCamera::drawn_bits)
+static unsigned warp_drawn_bits{},warp_steady_bits{},warp_kick_bits{};
 // v1193 diagnostic (sim-pose-hold truth dumps: "hands move on the frame after the pose changed"): each Setup's hand positions per stage of the
 // drawn-hand pipeline, keyed by display frame: 0 the XR grip (tracking space), 1 in the world (raw), 2 the palm, 3 after the clamp, 4 after
 // the hand-body visual choice, 5 drawn (after hand-weapon contact and the held clamp); plus the head origin and hand centre (game world / tracking).
@@ -4717,6 +4733,8 @@ static unsigned weapon_bind_joint(std::uintptr_t weapon,unsigned engine_side,uns
     return 59u;
 }
 static std::atomic<bool> left_forearm_gun{false};   // v145727: the slot-1 (gun-hand) weapon hangs on the forearm: its hand keeps the grip
+static std::atomic<bool> slot1_is_voltaic{false};   // v145817: slot 1 holds the Voltaic Gun itself (its pose name), nothing else is tested against the forearm mount
+static bool voltaic_pin_by_bind=false;   // v1519 build/voltaic-pin-by-bind: any slot-1 item bound off the hand joint counts as the forearm gun (v145727..v145818)
 static std::array<std::atomic<int>,2> engine_bind_refused_joint{{-1,-1}};   // v145735: the joint of the last bind refused for its joint, per engine arm
 static std::optional<d2vr::weapon_draw::Mat> engine_bind_of(std::uintptr_t weapon,std::uintptr_t arm_model,bool crossed,unsigned engine_side,const float* raw15) noexcept {
     try {
@@ -4812,6 +4830,11 @@ static void bound_children(std::uintptr_t entity,const d2vr::weapon_draw::Mat& f
         if(const auto comps=d2vr::rig::list(read_self,entity+0x268,4096)) for(unsigned i=0;i<comps->packed_count && i<48;++i) {
             const auto c=d2vr::rig::value<std::uintptr_t>(read_self,comps->data+i*8ull);
             if(!c || !*c || d2vr::rig::value<std::uintptr_t>(read_self,*c+0x10)!=entity) continue;
+            if constexpr(d2vr::game_traits::ranged_player_weapon_is_voltaic) if(d2vr::rig::typed(read_self,image_base,*c,d2vr::game_traits::voltaic_comp_vtable)) {
+                // v145814 (user, DOTO v145813: "the bolts shake a lot and sit off the rail, on the copy and the original"): the Voltaic's loaded ammo
+                if(const auto la=d2vr::rig::value<std::uintptr_t>(read_self,*c+d2vr::game_traits::voltaic_loaded_ammo);la && d2vr::rig::pointer(*la)) add(*la);
+                break;
+            }
             const bool crossbow=d2vr::rig::typed(read_self,image_base,*c,0x1b9cbf8);
             if(!crossbow && !d2vr::rig::typed(read_self,image_base,*c,0x1b53f58)) continue;
             if(crossbow) if(const auto bolt=d2vr::rig::value<std::uintptr_t>(read_self,*c+0x160);bolt && d2vr::rig::pointer(*bolt)) add(*bolt);
@@ -4823,9 +4846,269 @@ static void bound_children(std::uintptr_t entity,const d2vr::weapon_draw::Mat& f
     // (2) the engine's bind list (entity +0xb0, count +0xb8). v1290: the count is an idList's packed count (low 24 bits; the high byte carries flags),
     // so v1237's `count > 64` test refused every real list.
     std::uintptr_t list{};std::uint32_t count{};
-    if(!read_self(entity+0xb0,&list,sizeof list) || !list || !read_self(entity+0xb8,&count,sizeof count)) return;
+    // v145814: the list's place per game (game_traits::entity_bind_list): the DOTO port had kept D2's +0xb0 (DOTO's spawn id), so no part was ever found
+    if(!read_self(entity+d2vr::game_traits::entity_bind_list,&list,sizeof list) || !list || !read_self(entity+d2vr::game_traits::entity_bind_list+8,&count,sizeof count)) return;
     count&=0xffffffu;if(count>64) return;
     for(std::uint32_t i=0;i<count && i<16 && n<max;++i) {std::uintptr_t child{};if(read_self(list+i*8,&child,sizeof child)) add(child);}
+}
+// 2026-11-27 (user, DOTO Foresight: "the enemy mark card is huge and unstable; it should sit near the enemy where the crosshair points"):
+// the main crosshair's world point (render thread), eased; the Foresight target card (HUD slot 0, no interaction target in camera mode 17)
+// stands just above it instead of 0.9 m in front of the face. build/no-foresight-card-anchor.
+static std::mutex crosshair_world_mutex;static d2vr::Vec3 crosshair_world{};static UINT64 crosshair_world_tick{};static bool foresight_card_anchor=true;static std::atomic<UINT64> foresight_card_frames{};
+static bool displace_grip_despawn=true;static UINT64 displace_despawn_until{};static std::atomic<UINT64> displace_despawns{};   // build/no-displace-grip-despawn
+static bool flight_smoothing_enabled=true;static std::atomic<UINT64> flight_smooth_frames{};   // 2026-11-27 build/no-flight-smoothing
+static bool foresight_buttons=true;static std::atomic<UINT64> foresight_marks{},foresight_displaces{};   // 2026-11-27 build/no-foresight-buttons
+// 2026-11-27 (user: "the hip should work for the left and the right arm, the left and the right hip, with any weapon"): the active hip side
+// (0 left, 1 right): while a gun is in a hand, that hand's side (the holster zone, the hint); once holstered, the side it went to (the hip
+// copy, its draw-time placement, the draw zone). build/left-hip-only = the old left hip for both hands.
+static std::atomic<unsigned> hip_side{0};static bool left_hip_only=false;
+static unsigned active_hip_side() noexcept;   // below left_gun_model
+static bool copy_hip_park=true;static std::atomic<UINT64> copy_parks{};   // 2026-11-27 build/no-copy-hip-park
+static bool hip_keep_on_choice=true;static std::atomic<UINT64> hip_kept_parks{};   // v1516 build/no-hip-keep: the holstered engine gun stays on its hip as a copy
+static bool hint_root_follow=true;static std::atomic<UINT64> hint_root_shifts{};static std::atomic<float> hint_root_shift_max_mm{};   // v1516 build/legacy-hint-root: the hint pelvis on its upload root
+// 2026-11-28 walking check: the pelvis a frame's hint icons stood on against the pelvis that frame was DRAWN with (image_pelvis: the belt items'
+// and hip gun's draw placement), [0] standing, [1] walking (root moved > 5 mm since the last frame); misses: the frame's image was not found
+static std::array<std::atomic<UINT64>,2> hint_drawn_n{};static std::array<std::atomic<double>,2> hint_drawn_sum_mm{},hint_drawn_max_mm{};static std::atomic<UINT64> hint_drawn_misses{};
+static std::atomic<UINT64> hip_draw_placed{},hip_draw_refused{},body_draw_children{};   // (moved up: hint_drawn_json reports them) renders the body side was published / items refused / frames published
+static std::atomic<UINT64> hint_redrawn{},hint_redraw_missed{},hint_setup_fallbacks{};   // publish_hints: re-placed on the drawn pelvis / pelvis not found; Setups that showed their own
+static std::atomic<UINT64> body_pelvis_uploads{},body_pelvis_images{};   // v1521 drawn_body_pelvis: from the upload in the live frame / from the image
+// 2026-11-28 (body side): why a render published no body item / an item was left at its tick pose, and what was published
+// body_skip: 0 build/legacy-hip-place-draw, 1 no item on the body, 2 no drawn pelvis, 3 an item's entity or frames unreadable (or its id changed),
+// 4 an item's K not agreed yet (two renders), 5 items but none could be staged; refused (hip_draw_refused): its target > 0.3 m / 0.5 rad from its frame
+static std::array<std::atomic<UINT64>,6> body_skip{};static std::atomic<UINT64> body_items_staged{},body_capped{};
+// hints from one tick: renders whose pelvis hints stood on the upload in the body frame of the Setup that mapped them (not the frame read at the
+// render's begin), and how far those two frames' roots were apart [n, mean mm, max mm] standing / walking: the step the hint was off by before
+static bool legacy_hint_live=false;static std::atomic<UINT64> hint_one_tick{};
+static std::array<std::atomic<UINT64>,2> hint_root_gap_n{};static std::array<std::atomic<double>,2> hint_root_gap_sum_mm{},hint_root_gap_max_mm{};
+static std::string hint_drawn_json() {
+    std::ostringstream o;o<<",\"hint_vs_drawn_mm\":{\"misses\":"<<hint_drawn_misses.load()<<",\"redrawn\":"<<hint_redrawn.load()<<",\"redraw_missed\":"<<hint_redraw_missed.load()<<",\"setup_fallbacks\":"<<hint_setup_fallbacks.load()
+     <<",\"body_pelvis\":["<<body_pelvis_uploads.load()<<','<<body_pelvis_images.load()<<']';
+    for(unsigned k=0;k<2;++k) {const auto n=hint_drawn_n[k].load();o<<(k?",\"walking\":[":",\"standing\":[")<<n<<','<<(n?hint_drawn_sum_mm[k].load()/static_cast<double>(n):0.)<<','<<hint_drawn_max_mm[k].load()<<']';}
+    o<<",\"one_tick\":"<<hint_one_tick.load()<<",\"root_gap_mm\":{";   // 2026-11-28
+    for(unsigned k=0;k<2;++k) {const auto n=hint_root_gap_n[k].load();o<<(k?",\"walking\":[":"\"standing\":[")<<n<<','<<(n?hint_root_gap_sum_mm[k].load()/static_cast<double>(n):0.)<<','<<hint_root_gap_max_mm[k].load()<<']';}
+    o<<"}}";
+    o<<",\"body_draw\":{\"renders\":"<<hip_draw_placed.load()<<",\"items\":"<<body_items_staged.load()<<",\"frames\":"<<body_draw_children.load()<<",\"capped\":"<<body_capped.load()
+     <<",\"refused\":"<<hip_draw_refused.load()<<",\"skip\":{\"legacy\":"<<body_skip[0].load()<<",\"no_items\":"<<body_skip[1].load()<<",\"no_pelvis\":"<<body_skip[2].load()
+     <<",\"unreadable\":"<<body_skip[3].load()<<",\"k_wait\":"<<body_skip[4].load()<<",\"none_staged\":"<<body_skip[5].load()<<"}}";
+    return o.str();
+}
+// v1516: a thrown mine's press waits (up to 450 ms) for the engine's own Placement result to be valid at the landing: a press while it is invalid
+// is consumed with nothing placed (R10 1.2). build/no-mine-valid-press = the timed press of v1515.
+static bool mine_press_when_valid=true;static std::atomic<UINT64> mine_valid_presses{},mine_forced_presses{};
+static bool mine_forced_press=false,mine_legacy_normal_ray=false;static std::atomic<UINT64> mine_withheld{};   // v1521 knobs build/mine-forced-press, build/mine-normal-ray
+// v1522 (user, D2 headset v1520: long lobs refused, "a mine thrown at a guard must stick to him"): a landing out of the engine's reach, on an NPC or
+// withheld is placed by the engine at a spot it accepts (the floor mine_near_m in front of the player), then moved to the landing (NativeGadgetDrop
+// restick). Knobs build/no-mine-near-place (v1521: refused -> the stand-in becomes the pickup), build/no-mine-restick, build/no-mine-npc-stick.
+static bool mine_near_place=true,mine_restick=true;static std::atomic<UINT64> mine_near_places{};
+static bool mine_near_feet=false;   // v1523 build/mine-near-feet: the v1522 near spot (drawn feet + 0.6 m) instead of one in the engine's cone
+static bool mine_no_natural=false;static std::atomic<UINT64> mine_natural_places{};   // v1523 build/no-mine-natural: no last try at the engine's own spot
+static constexpr double mine_far_m=5.5,mine_near_m=.6;
+static bool belt_offer_block=true;   // v1517 build/belt-offer: the game may offer the belt stand-ins again (outline + pickup glyph)
+static bool mine_trigger_arms_knob=false;   // v1517 build/mine-trigger-arms: the v1512 rule (a held mine's trigger arms it, a slow opening places it)
+static std::array<std::atomic<bool>,2> voltaic_copy_at{};   // v145745: per forearm (0 left, 1 right): that arm carries the gun as the mod's copy
+// 2026-11-27 (user, DOTO v145812: "both the copied and the original Voltaic guns shake on the forearm; the bolt sits off its rail"): a forearm
+// Voltaic was drawn at its game-tick frame (the original: its binder rarely learned the forearm's G, published 549 renders of thousands; the copy:
+// never reported to the draw placement), while the forearm is drawn from this render's image. Both are now placed at their draws from the drawn
+// forearm helper with the exact tag offset (identity on the left, the mirrored tag on the right: the copy's own placement offset), their bound
+// parts (the bolt) with them. build/no-voltaic-forearm-place = the old behaviour.
+static bool voltaic_forearm_place=true;static std::array<std::atomic<UINT64>,2> voltaic_exact_native{},voltaic_copy_lead{},voltaic_copy_child{},voltaic_exact_refused{};
+static bool voltaic_child_target=true;static std::array<std::atomic<UINT64>,2> voltaic_child_targeted{};   // v145817 build/no-voltaic-child-target: the forearm gun rides the hand's weapon again
+// v145815 (user, DOTO headset v145814: "the Voltaic copy on my right forearm points the wrong way, it should be flipped 180 degrees"): the hand's
+// mirror correction C (a half turn about the gun's Y, made for the hand joint 59) turned the barrel (the gun's X) back toward the elbow on the
+// forearm helper. The right forearm's tag is C * Rz(180): the barrel to the hand, C's up kept. Every use (game-tick copy, draw placement, shot
+// direction, render feed) takes it from here. build/voltaic-right-unflipped = C.
+// v145816 (user, DOTO headset v145815: the right copy points the right way now, but "it sits a little toward the rear side of my forearm; it
+// should be on the face side, like the original on the left hand"): C * Rz(180) = diag(1,-1,-1), a half turn about the BARREL, which put the gun
+// on the forearm's opposite face. With that undone the right forearm takes the left's own tag, the identity (C = y180 had reversed the barrel,
+// Rx180 the face; the gun mesh is symmetric across its XZ plane, so the mirror's Y flip costs nothing). Knobs: build/voltaic-right-unflipped = C
+// (v145814), build/voltaic-right-v145815 = C * Rz(180).
+// v145817 (user, DOTO headset v145816: the identity tag put the right gun "not at the same place as the left one; mirror the left arm's position to
+// the right arm and make sure it points the right way: do the math"): none of the guessed sign flips was the mirror (C = y180 reversed the barrel,
+// Rx180 put it on the rear face, identity elsewhere), so the right helper is no sign-flip mirror of the left one. The tag is now computed: the left
+// gun (the engine's identity bind at left_lower_armhelper2_jnt) mirrored across the body plane fitted to the arm skeletons' joint pairs, in
+// right_lower_armhelper2_jnt's frame (Driver::mirrored_item; rotation and the small offset). Until the skeletons exist: identity. Knobs:
+// build/voltaic-right-unflipped = C, build/voltaic-right-v145815 = C * Rz180, build/voltaic-right-identity = identity.
+static bool voltaic_right_unflipped=false,voltaic_right_v145815=false,voltaic_right_identity=false,voltaic_right_v145820=false;
+// v145827 (user, DOTO headset v145822: "the right one needs a slight shift toward the palm"; DOTO sim v2, the engine's left gun vs this copy
+// with mirror-image arms, flipped right eye over left eye: the copy rode over the back of the hand; z -20 mm matched the left, x/y and z +20 did
+// not): the tag only turns the gun (z180 since v145821), so the gun body's 9.3 mm z offset from its origin lands doubled, 19 mm, on the back-of-hand side.
+inline constexpr std::array<float,3> voltaic_right_shift_default_mm{0.f,0.f,-19.f};
+static std::array<float,3> voltaic_right_shift_mm=voltaic_right_shift_default_mm;   // build/voltaic-right-shift "x y z" (mm, the right gun's own axes) replaces it; "0 0 0" = v145826
+// 2026-11-28 (user, DOTO headset v145838: "the Voltaic is still in the wrong place on the right forearm: just mirror the native left forearm's
+// position"): the tag above is a rotation, so it can only turn the gun; the exact mirror of the left gun is a reflection (mirrored_item's frame
+// with the gun's Y back: barrel, side and up all mirrored, det -1, at the mirrored origin, no shift). Draws are placed with it (ObjectMotion
+// reflects their model rows and front face, Result::reflect); the game tick, the shot direction and every gate keep the rotation (the engine's
+// frames stay proper). build/voltaic-right-rotation = the rotation at draw time too (v145838).
+struct VoltaicRightTag {d2vr::power_hand::Rot3 rot{d2vr::power_hand::identity_rot};std::array<float,3> pos{};bool skeleton{};unsigned pairs{};double residual_mm{};
+    d2vr::power_hand::Rot3 mirror_rot{d2vr::power_hand::identity_rot};std::array<float,3> mirror_pos{};bool mirror{};};
+static bool voltaic_true_mirror=true;
+static VoltaicRightTag voltaic_right_cached{};static bool voltaic_right_ready{false};static std::uint64_t voltaic_right_rev{},voltaic_right_checked{};static std::mutex voltaic_right_m;
+// v1518 (review of v145817): recomputed when the body fit changes (it was cached for good, from whatever skeleton came first), looked at no more
+// than every 500 ms (the render thread asks several times a frame; the skeleton walk is O(n^2)), read under its lock (no torn copy)
+static VoltaicRightTag voltaic_right() noexcept {
+    if(voltaic_right_unflipped || voltaic_right_v145815 || voltaic_right_identity) {
+        VoltaicRightTag t{};if(voltaic_right_identity) return t;
+        t.rot=d2vr::power_hand::mirror_correction(d2vr::power_hand::weapon_tag_rot);
+        if(voltaic_right_v145815) for(unsigned r=0;r<3;++r) {t.rot[r*3+0]=-t.rot[r*3+0];t.rot[r*3+1]=-t.rot[r*3+1];}
+        return t;
+    }
+    std::lock_guard<std::mutex> l(voltaic_right_m);
+    const auto now=GetTickCount64();
+    if(voltaic_right_checked && now-voltaic_right_checked<500) return voltaic_right_cached;   // the identity until the first success
+    voltaic_right_checked=now;
+    try {
+        const auto rev=full_body.fit_revision();
+        static std::array<float,3> used_shift{};
+        if(voltaic_right_ready && rev==voltaic_right_rev && used_shift==voltaic_right_shift_mm) return voltaic_right_cached;
+        if(const auto m=full_body.mirrored_item("left_lower_armhelper2_jnt","right_lower_armhelper2_jnt",d2vr::body::Xf{})) {
+            VoltaicRightTag t{};const auto c0=d2vr::rotated(m->tag.q,{1,0,0});auto c1=d2vr::rotated(m->tag.q,{0,1,0}),c2=d2vr::rotated(m->tag.q,{0,0,1});
+            {   // the exact mirror: mirrored_item's proper frame negated the gun's Y; a reflection keeps it (columns x, -y, z)
+                const auto y=c1*-1.;
+                t.mirror_rot={static_cast<float>(c0.x),static_cast<float>(y.x),static_cast<float>(c2.x),static_cast<float>(c0.y),static_cast<float>(y.y),static_cast<float>(c2.y),
+                              static_cast<float>(c0.z),static_cast<float>(y.z),static_cast<float>(c2.z)};
+                if(d2vr::length(m->tag.p)<.06) t.mirror_pos={static_cast<float>(m->tag.p.x),static_cast<float>(m->tag.p.y),static_cast<float>(m->tag.p.z)};
+            }
+            // v145821 (user, DOTO headset v145820: "the right gun's rail points into the player; it should point out, the same as on my left
+            // forearm"; the v145819 sim shot showed its back panel where the mirrored left gun shows the mechanism): mirrored_item negates the gun's
+            // Y axis to stay a rotation, exact only for a gun symmetric across its XZ plane; the Voltaic's rail is on one side. A half turn about
+            // the gun's own barrel axis (X, the forearm line the bracer wraps) puts the rail out with the barrel unchanged = the Z-negating mirror.
+            // build/voltaic-right-v145820 = the v145820 tag.
+            if(!voltaic_right_v145820) {c1=c1*-1.;c2=c2*-1.;}
+            t.rot={static_cast<float>(c0.x),static_cast<float>(c1.x),static_cast<float>(c2.x),static_cast<float>(c0.y),static_cast<float>(c1.y),static_cast<float>(c2.y),
+                   static_cast<float>(c0.z),static_cast<float>(c1.z),static_cast<float>(c2.z)};   // row-major, columns = the gun's axes in the joint frame
+            if(d2vr::length(m->tag.p)<.06) t.pos={static_cast<float>(m->tag.p.x),static_cast<float>(m->tag.p.y),static_cast<float>(m->tag.p.z)};
+            for(unsigned r=0;r<3;++r) for(unsigned k=0;k<3;++k) t.pos[r]+=t.rot[r*3+k]*voltaic_right_shift_mm[k]*.001f;   // v145825: a measured shift (gun axes)
+            t.skeleton=d2vr::power_hand::valid_rot(t.rot);t.pairs=m->pairs;t.residual_mm=m->residual_mm;t.mirror=t.skeleton;
+            if(t.skeleton) {voltaic_right_cached=t;voltaic_right_ready=true;voltaic_right_rev=rev;used_shift=voltaic_right_shift_mm;}
+        }
+    } catch(...) {}
+    return voltaic_right_cached;   // the skeletons are not there yet: the identity for now
+}
+static d2vr::power_hand::Rot3 voltaic_right_tag() noexcept {return voltaic_right().rot;}
+static d2vr::weapon_draw::Mat voltaic_tag_offset(unsigned hand) noexcept {
+    auto g=d2vr::weapon_draw::identity();
+    if(hand==1) {const auto t=voltaic_right();for(unsigned r=0;r<3;++r) {for(unsigned k=0;k<3;++k) g[r*4+k]=t.rot[r*3+k];g[r*4+3]=t.pos[r];}}
+    return g;
+}
+static std::atomic<UINT64> voltaic_mirror_targets{};
+// The forearm frame's target a draw of this hand's forearm gun is placed at: the exact mirror on the right (above), else the tag offset
+static d2vr::weapon_draw::Mat voltaic_draw_offset(unsigned hand) noexcept {
+    if(hand==1 && voltaic_true_mirror && d2vr::ObjectMotion::mirror_ready()) if(const auto t=voltaic_right();t.mirror) {
+        auto g=d2vr::weapon_draw::identity();
+        for(unsigned r=0;r<3;++r) {for(unsigned k=0;k<3;++k) g[r*4+k]=t.mirror_rot[r*3+k];g[r*4+3]=t.mirror_pos[r];}
+        voltaic_mirror_targets.fetch_add(1,std::memory_order_relaxed);return g;
+    }
+    return voltaic_tag_offset(hand);
+}
+// The forearm copy of `hand` and its parts (the bolt) as children of what that hand's side places this render, each on its own target: the
+// drawn forearm helper times the draw offset (the exact mirror on the right), gated on the rotation tag being where the engine has the copy.
+// v145817 moved it from the hand weapon's motion to that target; 2026-11-28 the held-prop side carries it too (a right hand carrying a prop
+// left the forearm copy at its game-tick pose, now visibly not the mirror). own: the side's own thing (never its own child). need_target:
+// nothing is added unless the target holds (a prop's motion is not the forearm's).
+static std::array<std::atomic<UINT64>,2> voltaic_child[2]{};
+static void voltaic_forearm_kids(unsigned hand,std::uintptr_t own,std::uint64_t now,d2vr::weapon_draw::Mat* kids,std::uintptr_t* kid_ids,d2vr::weapon_draw::Mat* kid_targets,
+                                 bool* kid_has_target,unsigned& n,unsigned max,bool need_target) noexcept {
+    if constexpr(!d2vr::game_traits::ranged_player_weapon_is_voltaic) {(void)hand;(void)own;(void)now;(void)kids;(void)kid_ids;(void)kid_targets;(void)kid_has_target;(void)n;(void)max;(void)need_target;}
+    else {
+        if(!voltaic_forearm_place || hand>1 || !voltaic_copy_at[hand].load(std::memory_order_relaxed) || n>=max) return;
+        const auto hc=d2vr::NativeWeaponHands::held_copy_entity(hand);const std::uintptr_t entity=hc.first;
+        std::uint32_t cid{};std::uintptr_t cmodel{};std::array<float,15> cf{};
+        if(!entity || entity==own || !read_self(entity+0xa8,&cid,4) || cid!=hc.second || !read_self(entity+0xf0,&cmodel,sizeof cmodel) || !cmodel ||
+           !read_self(cmodel+0x1860,cf.data(),sizeof cf)) return;
+        namespace wd=d2vr::weapon_draw;
+        const auto cm=wd::model_of(cf.data());if(!wd::finite(cm)) return;
+        const unsigned first=n;kids[n]=cm;kid_ids[n]=entity;++n;bound_children(entity,cm,kids,n,max,kid_ids);
+        bool targeted=false;
+        if(voltaic_child_target) if(const int fj=forearm_helper_index(hand);fj>=0) if(const auto fx=full_body.image_world(hand,static_cast<unsigned>(fj),now)) {
+            const auto b=wd::mul(weapon_mat(*fx),voltaic_tag_offset(hand));wd::Mat inv_cm{};
+            if(wd::finite(b) && wd::distance(b,cm)<.3 && wd::angle(b,cm)<.5 && wd::inverse(cm,inv_cm)) {
+                const auto d=wd::mul(wd::mul(weapon_mat(*fx),voltaic_draw_offset(hand)),inv_cm);   // the copy's own correction, for its parts as well
+                for(unsigned k=first;k<n;++k) {kid_targets[k]=wd::mul(d,kids[k]);kid_has_target[k]=true;}
+                voltaic_child_targeted[hand].fetch_add(1,std::memory_order_relaxed);targeted=true;
+            }
+        }
+        if(need_target && !targeted) {n=first;return;}
+        voltaic_copy_child[hand].fetch_add(1,std::memory_order_relaxed);voltaic_child[need_target?1:0][hand].fetch_add(1,std::memory_order_relaxed);
+    }
+}
+// v1519 measurement (status voltaic_place.right_tag.runtime / runtime_sym): the right tag the DRAWN arms imply, inv(R) * mirror(L) of this render's
+// forearm helpers across the drawn pelvis' sagittal plane (the left gun sits at L with the identity). The skeleton binds gave y180 (v145818 sim),
+// the tag the user saw pointing backwards in v145814; this says whether the solved arms keep the binds' mirror convention. Only meaningful while
+// the two arms are posed as mirror images (sym_mm: mirrored left helper to right helper).
+struct VoltaicMirrorSample {d2vr::body::Xf tag{};double sym_mm{};UINT64 n{};};
+static VoltaicMirrorSample voltaic_mirror_any{},voltaic_mirror_sym{};static std::mutex voltaic_mirror_m;
+static void voltaic_mirror_measure(std::uint64_t now) noexcept {
+    try {
+        const int fl=forearm_helper_index(0),fr=forearm_helper_index(1);if(fl<0 || fr<0) return;
+        const auto L=full_body.image_world(0,static_cast<unsigned>(fl),now),R=full_body.image_world(1,static_cast<unsigned>(fr),now);
+        const auto pel=full_body.image_pelvis(now);if(!L || !R || !pel) return;
+        const d2vr::Vec3 n=d2vr::unit(pel->second),o=pel->first;
+        const auto mv=[&](d2vr::Vec3 v) {return v-n*(2*d2vr::dot(n,v));};
+        const d2vr::Vec3 x=mv(d2vr::rotated(L->q,{1,0,0})),y=mv(d2vr::rotated(L->q,{0,1,0}))*-1.,z=mv(d2vr::rotated(L->q,{0,0,1}));
+        const d2vr::body::Xf m{d2vr::body::from_axes(d2vr::unit(x),d2vr::unit(y),d2vr::unit(z)),L->p-n*(2*d2vr::dot(n,L->p-o))};
+        const auto t=d2vr::body::mul(d2vr::body::inverse(*R),m);const double sym=d2vr::length(m.p-R->p)*1000;
+        if(!d2vr::finite(t.p)) return;
+        std::lock_guard<std::mutex> l(voltaic_mirror_m);
+        voltaic_mirror_any.tag=t;voltaic_mirror_any.sym_mm=sym;++voltaic_mirror_any.n;
+        if(sym<30) {voltaic_mirror_sym.tag=t;voltaic_mirror_sym.sym_mm=sym;++voltaic_mirror_sym.n;}
+    } catch(...) {}
+}
+static std::string voltaic_right_json() {
+    const auto t=voltaic_right();std::ostringstream o;
+    o<<"{\"skeleton\":"<<(t.skeleton?"true":"false")<<",\"pairs\":"<<t.pairs<<",\"residual_mm\":"<<t.residual_mm<<",\"rot\":[";
+    for(unsigned i=0;i<9;++i) o<<(i?",":"")<<t.rot[i];
+    o<<"],\"pos\":["<<t.pos[0]<<','<<t.pos[1]<<','<<t.pos[2]<<"]";
+    o<<",\"mirror\":{\"have\":"<<(t.mirror?"true":"false")<<",\"on\":"<<(voltaic_true_mirror && d2vr::ObjectMotion::mirror_ready()?"true":"false")
+     <<",\"targets\":"<<voltaic_mirror_targets.load()<<",\"draws\":"<<d2vr::ObjectMotion::mirror_json()<<",\"rot\":[";   // 2026-11-28
+    for(unsigned i=0;i<9;++i) o<<(i?",":"")<<t.mirror_rot[i];
+    o<<"],\"pos\":["<<t.mirror_pos[0]<<','<<t.mirror_pos[1]<<','<<t.mirror_pos[2]<<"]}";
+    const auto put=[&](const char* key,const VoltaicMirrorSample& s) {
+        const auto c0=d2vr::rotated(s.tag.q,{1,0,0}),c1=d2vr::rotated(s.tag.q,{0,1,0}),c2=d2vr::rotated(s.tag.q,{0,0,1});
+        o<<",\""<<key<<"\":{\"n\":"<<s.n<<",\"sym_mm\":"<<s.sym_mm<<",\"rot\":["<<c0.x<<','<<c1.x<<','<<c2.x<<','<<c0.y<<','<<c1.y<<','<<c2.y<<','<<c0.z<<','<<c1.z<<','<<c2.z
+         <<"],\"pos\":["<<s.tag.p.x<<','<<s.tag.p.y<<','<<s.tag.p.z<<"]}";};
+    {std::lock_guard<std::mutex> l(voltaic_mirror_m);put("runtime",voltaic_mirror_any);put("runtime_sym",voltaic_mirror_sym);}
+    o<<'}';return o.str();
+}
+static bool legacy_hip_draw=false;
+// 2026-11-28: a body place's frame on a pelvis (world point, level unit left axis), for the tick's park poses (controls thread) and the draw-time
+// targets (publish_weapon_draw) alike. place: 0 left hip, 1 right hip (.21 m to the side, 5 cm down, rows barrel - down along the thigh, a little
+// forward - / left / up of it), 2 left pouch, 3 right pouch (pouch = the holster config's offset forward, side, up; v1530 rows out of the body /
+// along it / up: a belt item rests on it through held_copy::rest_on_body, which the caller applies with the item's bounds).
+static d2vr::held_copy::Pose body_place_pose(const d2vr::Vec3& pelvis,const d2vr::Vec3& left,int place,const std::array<double,3>& pouch) noexcept {
+    const d2vr::Vec3 up{0,0,1},down{0,0,-1},fwd=d2vr::cross(left,up);
+    if(place<2) {
+        const d2vr::Vec3 at=pelvis+left*(place==1?-.21:.21)+down*.05;
+        auto barrel=fwd*.2+down*.98;barrel=barrel*(1/d2vr::length(barrel));
+        return d2vr::held_copy::Pose{at,{barrel,left,d2vr::cross(barrel,left)}};
+    }
+    const d2vr::Vec3 side=left*((place==3?-1.:1.)*pouch[1]),at=pelvis+fwd*pouch[0]+side+up*pouch[2];
+    const auto lv=fwd*pouch[0]+side;const auto out=d2vr::length(lv)>1e-6?lv*(1/d2vr::length(lv)):fwd;
+    return d2vr::held_copy::Pose{at,{out,d2vr::cross(up,out),up}};
+}
+static std::array<double,3> pouch_offset_cfg{.14,.09,0.};   // the holster config's pouch offset (forward, side, up), for the draw-time body set   // 2026-11-27 hip copy at its draws (build/legacy-hip-place-draw)
+// v1521 (user, D2 headset v1520: "the pouch icons and the belt items trail together behind my body, unstable"; status image_skin.writes
+// [80110,80110,0]): the render never rewrote the BODY skin (slot 2), so the hips were drawn from the tick's upload in the body model's live frame,
+// while the body items and their hints stood on the image solve's pelvis (walking 90 mm mean, up to 0.97 m, from the tick's). Both now stand on
+// the pelvis as the body is drawn: the upload's model-space pelvis in the body model's frame read now. The image's pelvis only while the render
+// rewrote the body skin itself (its write count moved within 0.5 s). build/legacy-body-pelvis = the image pelvis always (v1520).
+static bool legacy_body_pelvis=false;
+// The body model's live frame (model+0x1860 now) while the body is drawn from the tick's upload (the render has not rewritten its skin within
+// 0.5 s); false otherwise. Render thread.
+static bool body_upload_frame(std::array<float,15>& live) noexcept {
+    static std::uint64_t seen_writes{};static ULONGLONG writes_tick{};
+    const auto writes=image_skin_writes[2].load(std::memory_order_relaxed);const auto t=GetTickCount64();
+    if(writes!=seen_writes) {seen_writes=writes;writes_tick=t;}
+    if(legacy_body_pelvis || (writes_tick && t-writes_tick<=500)) return false;
+    const std::uintptr_t m=image_skin_slots[2].model.load(std::memory_order_relaxed);
+    return m && read_self(m+0x1860,live.data(),sizeof live);
+}
+static std::optional<std::pair<d2vr::Vec3,d2vr::Vec3>> drawn_body_pelvis(std::uint64_t now) noexcept {   // render thread
+    try {
+        std::array<float,15> live{};
+        if(body_upload_frame(live)) if(const auto p=full_body.upload_pelvis_in(live)) {body_pelvis_uploads.fetch_add(1,std::memory_order_relaxed);return p;}
+        if(auto p=full_body.image_pelvis(now)) {body_pelvis_images.fetch_add(1,std::memory_order_relaxed);return p;}
+    } catch(...) {}
+    return std::nullopt;
 }
 static void publish_weapon_draw(std::uintptr_t view) noexcept {
     // v1140: weapons stay opt-in (v1019, build/weapon-draw-place); held props are placed by default (ObjectMotion::held_wanted).
@@ -4973,12 +5256,15 @@ static void publish_weapon_draw(std::uintptr_t view) noexcept {
             // v1278/v1279: the weapon's bound parts (bolt, upgrades: entities bound to it with their own frames) are published as its children
             const auto stage_weapon=[&](bool provisional) {
                 std::array<d2vr::weapon_draw::Mat,32> kids{};std::array<std::uintptr_t,32> kid_ids{};unsigned n=0;   // v1303: all parts found, the first Side::max_extra staged (status weapon_draw.kids)
+                std::array<d2vr::weapon_draw::Mat,32> kid_targets{};std::array<bool,32> kid_has_target{};   // v145817: a child's own place this render
                 if(copy.valid) bound_children(copy.entity,live,kids.data(),n,static_cast<unsigned>(kids.size()),kid_ids.data());
                 else if(engine_side>=0 && engine_side<2) bound_children(native_ent[static_cast<unsigned>(engine_side)],live,kids.data(),n,static_cast<unsigned>(kids.size()),kid_ids.data());
+                // the forearm copy (and its bolt) moved with this hand's weapon: within a tick the forearm moves with the hand (v145817: on its own target)
+                voltaic_forearm_kids(hand,copy.valid?copy.entity:0,now,kids.data(),kid_ids.data(),kid_targets.data(),kid_has_target.data(),n,static_cast<unsigned>(kids.size()),false);
                 request_part_tags(kid_ids.data(),n);   // v1318: each part drawn alone (a shader-parm entry of its own, set on the game thread), placed like the body
                 weapon_kids_last[hand][copy.valid?1:0].store(n,std::memory_order_relaxed);for(auto m=weapon_kids_max[hand][copy.valid?1:0].load();n>m && !weapon_kids_max[hand][copy.valid?1:0].compare_exchange_weak(m,n);) {}
                 if(n>d2vr::weapon_draw::Side::max_extra) {weapon_kids_capped[hand].fetch_add(1,std::memory_order_relaxed);n=d2vr::weapon_draw::Side::max_extra;}
-                d2vr::weapon_draw::Place::stage(hand,d2vr::weapon_draw::Place::kind_weapon,kids.data(),n,provisional,kid_ids.data());hand_kind[hand]=d2vr::weapon_draw::Place::kind_weapon;d2vr::held_walk_burst::note_place(hand,d2vr::held_walk_burst::weapon);   // v1300 diagnostics: 16 consecutive final frames of a held weapon while walking
+                d2vr::weapon_draw::Place::stage(hand,d2vr::weapon_draw::Place::kind_weapon,kids.data(),n,provisional,kid_ids.data(),kid_targets.data(),kid_has_target.data());hand_kind[hand]=d2vr::weapon_draw::Place::kind_weapon;d2vr::held_walk_burst::note_place(hand,d2vr::held_walk_burst::weapon);   // v1300 diagnostics: 16 consecutive final frames of a held weapon while walking
             };
             // v1319: the native weapon's place in the hand from the engine's own bind (engine_bind_of): it draws a weapon the binder has not learned
             // yet in the drawn hand from its first render (no note needed), and is compared with every learned G (status weapon_draw.engine_bind).
@@ -4988,7 +5274,24 @@ static void publish_weapon_draw(std::uintptr_t view) noexcept {
                 std::uintptr_t arm_model=arms_now[es].ok?arms_now[es].model:image_skin_slots[es].model.load(std::memory_order_relaxed);
                 engine_g=engine_bind_of(native_ent[es],arm_model,required_kind==d2vr::weapon_draw::write_cross,es,raw[hand].data());
             }
-            if(is_bound && engine_g) engine_bind_compare(hand,d2vr::weapon_draw::Binder::state(hand).g,*engine_g);
+            bool voltaic_exact=false;
+            // v145815 (user, DOTO headset v145814: "with two Voltaic guns one is not smooth"; status exact_native 0, the engine bind reported joint 59
+            // most of the session, so the original was drawn from its game-tick frame): tested against the drawn forearm whatever its bind reports
+            // v145817 (user, DOTO headset v145816: "picking up a mine with the Voltaic's hand, the mine replaces the Voltaic model for a second, then snaps
+            // back to my hand"): every native weapon was tested against the forearm mount, so a mine near it was drawn ON the forearm; only the gun itself
+            if constexpr(d2vr::game_traits::ranged_player_weapon_is_voltaic) if(voltaic_forearm_place && !copy.valid && engine_side==0 && slot1_is_voltaic.load(std::memory_order_relaxed)) {
+                const int fj=forearm_helper_index(hand);const auto fx=fj>=0?full_body.image_world(hand,static_cast<unsigned>(fj),now):std::nullopt;
+                if(fx) image=fx;   // the forearm the gun is drawn on (its exact frame below, when the engine has it there)
+                if(fx) {
+                // v145814 (user, DOTO v145813: the forearm gun is sometimes the wrong way round, "correlated with the arm position and the other weapon
+                // selected"; status engine_dev_mm 612: the engine's own frame of the gun was often far from the drawn forearm): the exact forearm frame only
+                // while the engine has the gun about there (0.3 m, 29 deg); otherwise it is drawn where the engine places it (its own bind, or its frame)
+                const auto bt=d2vr::weapon_draw::mul(weapon_mat(*image),voltaic_tag_offset(hand));
+                if(d2vr::weapon_draw::distance(bt,live)<.3 && d2vr::weapon_draw::angle(bt,live)<.5) {engine_g=voltaic_tag_offset(hand);voltaic_exact=true;}
+                else {voltaic_exact_refused[hand].fetch_add(1,std::memory_order_relaxed);image=full_body.image_world(hand,weapon_bind_joint(native_ent[static_cast<unsigned>(engine_side)],static_cast<unsigned>(engine_side),hand),now);}
+                }
+            }
+            if(is_bound && engine_g && !voltaic_exact) engine_bind_compare(hand,d2vr::weapon_draw::Binder::state(hand).g,*engine_g);
             if(!is_bound && !(engine_g && image)) {   // no valid G yet (counted)
                 skip(candidate.attempted&&!candidate.valid?4u:3u);
                 // v1284 (plan C2; v1282 headset: hand 1 unbound for 2509 renders, drawn at the engine pose with no previous rows of its own in performance
@@ -5005,8 +5308,9 @@ static void publish_weapon_draw(std::uintptr_t view) noexcept {
             if(!image) {skip(1);continue;}
             const auto hand_mat=weapon_mat(*image);
             d2vr::weapon_draw::Mat bound_frame{};
-            bool by_engine=engine_g && (!is_bound || engine_bind_only);   // v1319
-            if(bind_gate) {   // v1367 (weapon_draw::pick_binding): a binding more than 45 deg from where the engine draws the weapon is not used
+            bool by_engine=engine_g && (!is_bound || engine_bind_only || voltaic_exact);   // v1319; the forearm Voltaic: its exact binding, never a learned one
+            if(voltaic_exact) {bound_frame=d2vr::weapon_draw::mul(hand_mat,*engine_g);voltaic_exact_native[hand].fetch_add(1,std::memory_order_relaxed);}
+            else if(bind_gate) {   // v1367 (weapon_draw::pick_binding): a binding more than 45 deg from where the engine draws the weapon is not used
                 d2vr::weapon_draw::Mat engine_b{},learned_b{};
                 const bool have_learned=is_bound && d2vr::weapon_draw::Binder::frame(hand,hand_mat,learned_b);
                 if(engine_g) engine_b=d2vr::weapon_draw::mul(hand_mat,*engine_g);
@@ -5072,7 +5376,8 @@ static void publish_weapon_draw(std::uintptr_t view) noexcept {
                 if(last_heading_t>0 && t>last_heading_t+1e-4) yaw_dps=std::remainder(cam->heading-last_heading,6.283185307179586)/(t-last_heading_t)*57.29577951308232;
                 last_heading=cam->heading;last_heading_t=t;
             }
-            const auto held_placed=[&](unsigned hand,unsigned path,const d2vr::weapon_draw::Mat* body=nullptr,const d2vr::weapon_draw::Mat* given=nullptr,const d2vr::weapon_draw::Mat* body_now=nullptr,double rig_mm=-1,double rig_deg=-1) {
+            const auto held_placed=[&](unsigned hand,unsigned path,const d2vr::weapon_draw::Mat* body=nullptr,const d2vr::weapon_draw::Mat* given=nullptr,const d2vr::weapon_draw::Mat* body_now=nullptr,double rig_mm=-1,double rig_deg=-1,
+                const d2vr::weapon_draw::Mat* extra=nullptr,unsigned extra_n=0,const std::uintptr_t* extra_ids=nullptr) {   // extra: more frames moved with this one (the body set)
                 d2vr::weapon_draw::Place::stage_motion(hand,player_speed,yaw_dps,given,body_now,rig_mm,rig_deg);   // v1258, v1262 rig check
                 d2vr::weapon_draw::RigidLocal::set_path(hand,path);
                 const auto hb=path==d2vr::weapon_draw::RigidLocal::path_physical?native_grab.held(hand):std::nullopt;
@@ -5085,10 +5390,17 @@ static void publish_weapon_draw(std::uintptr_t view) noexcept {
                 if(body && d2vr::weapon_draw::finite(*body) && d2vr::weapon_draw::distance(*body,f)<=.6) kids[n++]=*body;   // v1255: the body's own frame
                 std::array<std::uintptr_t,d2vr::weapon_draw::Side::max_extra> kid_ids{};
                 bound_children(thing[hand],f,kids.data(),n,static_cast<unsigned>(kids.size()),kid_ids.data());
+                for(unsigned i=0;i<extra_n && n<kids.size();++i) {kids[n]=extra[i];kid_ids[n]=extra_ids?extra_ids[i]:0;++n;}
+                std::array<d2vr::weapon_draw::Mat,d2vr::weapon_draw::Side::max_extra> kid_targets{};std::array<bool,d2vr::weapon_draw::Side::max_extra> kid_has{};
+                const unsigned props_n=n;voltaic_forearm_kids(hand,thing[hand],now,kids.data(),kid_ids.data(),kid_targets.data(),kid_has.data(),n,static_cast<unsigned>(kids.size()),true);   // 2026-11-28
                 {std::array<std::uintptr_t,1+d2vr::weapon_draw::Side::max_extra> t{};unsigned tn=0;t[tn++]=thing[hand];   // v1318: the held thing and its parts drawn alone
                  for(unsigned i=0;i<n;++i) if(kid_ids[i]) t[tn++]=kid_ids[i];
                  request_part_tags(t.data(),tn);}
-                d2vr::weapon_draw::Place::stage(hand,kind,kids.data(),n);hand_kind[hand]=kind;
+                if(n>props_n) {   // the forearm copy's entries carry their ids and targets; the prop's own children stay as before (no ids)
+                    std::array<std::uintptr_t,d2vr::weapon_draw::Side::max_extra> stage_ids{};for(unsigned i=props_n;i<n;++i) stage_ids[i]=kid_ids[i];
+                    d2vr::weapon_draw::Place::stage(hand,kind,kids.data(),n,false,stage_ids.data(),kid_targets.data(),kid_has.data());
+                } else d2vr::weapon_draw::Place::stage(hand,kind,kids.data(),n);
+                hand_kind[hand]=kind;
             };
             for(unsigned hand=0;hand<2;++hand) {
                 if(raw_ptr[hand] || !thing[hand]) {held_bind.clear(hand);held_bound_entity[hand].store(0);continue;}
@@ -5229,7 +5541,90 @@ static void publish_weapon_draw(std::uintptr_t view) noexcept {
                 raw_ptr[hand]=raw[hand].data();bound_ptr[hand]=&bound[hand];reach[hand]=.5;place_ids[hand]=thing[hand];++held_draw_placed[hand];held_bound_entity[hand].store(thing[hand]);held_placed(hand,d2vr::weapon_draw::RigidLocal::path_bind); // v1231/v1237
                 held_engine_pose_write(model,bound[hand],hand_kind[hand]);   // v1254: the engine's render frame follows the drawn hand on every render
             }
-            d2vr::ObjectMotion::set_held_placing((thing[0] && raw_ptr[0] && place_ids[0]==thing[0]) || (thing[1] && raw_ptr[1] && place_ids[1]==thing[1]));
+            if constexpr(d2vr::game_traits::ranged_player_weapon_is_voltaic) voltaic_mirror_measure(now);
+            if constexpr(d2vr::game_traits::ranged_player_weapon_is_voltaic) if(voltaic_forearm_place) for(unsigned hand=0;hand<2;++hand) {
+                if(!voltaic_copy_at[hand].load(std::memory_order_relaxed) || raw_ptr[hand] || thing[hand]) continue;   // a placed hand weapon carries it as a child
+                namespace wd=d2vr::weapon_draw;
+                const auto hc=d2vr::NativeWeaponHands::held_copy_entity(hand);const std::uintptr_t entity=hc.first;
+                std::uint32_t cid{};std::uintptr_t cmodel{};
+                if(!entity || !read_self(entity+0xa8,&cid,4) || cid!=hc.second || !read_self(entity+0xf0,&cmodel,sizeof cmodel) || !cmodel ||
+                   !read_self(cmodel+0x1860,raw[hand].data(),sizeof raw[hand])) continue;
+                const int joint=forearm_helper_index(hand);if(joint<0) continue;
+                const auto x=full_body.image_world(hand,static_cast<unsigned>(joint),now);if(!x) continue;
+                const auto f=wd::model_of(raw[hand].data());const auto b=wd::mul(weapon_mat(*x),voltaic_tag_offset(hand));
+                if(!wd::finite(f) || !wd::finite(b) || !(wd::distance(b,f)<.3) || !(wd::angle(b,f)<.5)) continue;   // not where the copy is: leave it
+                bound[hand]=wd::mul(weapon_mat(*x),voltaic_draw_offset(hand));raw_ptr[hand]=raw[hand].data();bound_ptr[hand]=&bound[hand];reach[hand]=.3;place_ids[hand]=entity;thing[hand]=entity;   // 2026-11-28: the exact mirror on the right
+                held_placed(hand,wd::RigidLocal::path_bind);hand_kind[hand]=0;   // its bolt (bound to it) rides as its child; the forearm is not the hand: no hand lock
+                voltaic_copy_lead[hand].fetch_add(1,std::memory_order_relaxed);
+            }
+            // 2026-11-27 (user, headset v1504 / v1512: "holstered weapons keep trying to reach the hip again while I walk"; the game's hip gun placed here
+            // followed the body, the parked copies and the belt item did not): every item on the body is teleported once per game tick from the tick's
+            // pelvis, while the body is drawn from this render's image. Its draws are re-placed on a hand side that places nothing: the LEAD (the game's
+            // hip gun, else a parked copy, else the belt item) at B = H * K, H = its body place built from the IMAGE pelvis with the tick request's formula
+            // (hips: .21 m to the side, 5 cm down, barrel down along the thigh; pouches: the holster config's offsets, upright), K = inverse(E) * F (E: the
+            // entity frame +0x300 the teleport wrote, F: its model frame) accepted after two renders agree; every other body item rides as a child of the
+            // lead (Place moves children with the lead's delta B * inverse(F): all are fixed to the same pelvis, so that delta is theirs too).
+            // build/legacy-hip-place-draw = off. (Superseded 2026-11-28, below: no hand side, no lead.)
+            // 2026-11-28 (user, D2 headset v1532: "moving, the items on my belt render very unstable - guns on the hips, grenades and mines - and they
+            // still fall behind"; DOTO: "belt items lag behind". Status: D2 rigid_local unsettled 320,887 of 648,638 draws, 318,176 for want of a
+            // cluster (8 a side), kids capped; walking, the shown place jumped up to 100 mm (p90) from render to render; DOTO hip_draw placed 0 - the
+            // forearm gun and the sword left no free hand side for 1,318 belt ticks). The body set no longer borrows a hand side and has no lead:
+            // it is published on the placement's own body side (weapon_draw_place.hpp Sides::body, Place::stage_body) every render, whatever the
+            // hands hold. Each item (and each part bound to it) is a frame with ITS OWN target: B = H * K as before - H = body_place_pose on the
+            // drawn pelvis (a belt item resting on it, held_copy::rest_on_body), K = inverse(E) * F kept per entity id, accepted after two renders
+            // agree - and its parts at B * inverse(F) * part. An item that is culled, unreadable, refused or new changes nothing for the others.
+            // build/legacy-hip-place-draw = off (the items stay at their tick pose). Status: hint_vs_drawn_mm's sibling body_draw.
+            bool body_published=false;
+            {
+                struct BodyItem {std::uintptr_t entity{};std::uint32_t id{};int place{-1};const std::array<float,6>* bounds{};};   // place: 0 left hip, 1 right hip, 2 left pouch, 3 right pouch
+                std::array<BodyItem,6> items{};unsigned ni=0;
+                if(const auto hd=d2vr::NativeWeaponHands::hip_draw();hd.entity && GetTickCount64()-hd.tick<=100) items[ni++]={hd.entity,hd.id,static_cast<int>(active_hip_side())};
+                for(const auto& c:d2vr::NativeWeaponHands::gun_copies()) if(ni<items.size() && c.present && c.park>=0 && c.entity) items[ni++]={c.entity,c.id,c.park};
+                for(const auto& bd:d2vr::NativeWeaponHands::belt_draw()) if(ni<items.size() && bd.entity) items[ni++]={bd.entity,bd.id,bd.place,bd.bounds};   // v1516: both pouches
+                if(legacy_hip_draw) body_skip[0].fetch_add(1,std::memory_order_relaxed);
+                else if(!ni) body_skip[1].fetch_add(1,std::memory_order_relaxed);
+                else if(const auto pel=drawn_body_pelvis(now);!pel) body_skip[2].fetch_add(1,std::memory_order_relaxed);   // v1521: the pelvis as the body is drawn
+                else {
+                    namespace wd=d2vr::weapon_draw;
+                    struct BodyK {std::uint32_t id{};std::optional<wd::Mat> k_try,k_ok;unsigned agree{};std::uint64_t seen{};};   // seen: the last render it was on the body (0 = free)
+                    static std::array<BodyK,8> body_k{};static std::uint64_t body_k_clock{};   // render thread; more ids than rows: the one unseen longest goes
+                    ++body_k_clock;
+                    std::array<wd::Mat,wd::Side::body_extra> bf{},bt{};std::array<std::uintptr_t,wd::Side::body_extra> bids{};unsigned bn=0,staged_items=0;
+                    for(unsigned i=0;i<ni;++i) {
+                        if(bn>=bf.size()) {body_capped.fetch_add(1,std::memory_order_relaxed);break;}
+                        const BodyItem& item=items[i];const std::uintptr_t ent=item.entity;   // (ent: the port's idEntity base)
+                        std::uint32_t ent_id{};std::uintptr_t ent_model{};std::array<float,15> mf{},ef{};
+                        if(!read_self(ent+0xa8,&ent_id,4) || ent_id!=item.id || !read_self(ent+0xf0,&ent_model,sizeof ent_model) || !ent_model ||
+                           !read_self(ent_model+0x1860,mf.data(),sizeof mf) || !read_self(ent+0x300,ef.data(),12*sizeof(float))) {body_skip[3].fetch_add(1,std::memory_order_relaxed);continue;}
+                        ef[12]=ef[13]=ef[14]=1.f;
+                        const auto item_f=wd::model_of(mf.data());wd::Mat e_inv{},f_inv{};
+                        if(!wd::finite(item_f) || !wd::inverse(wd::model_of(ef.data()),e_inv) || !wd::inverse(item_f,f_inv)) {body_skip[3].fetch_add(1,std::memory_order_relaxed);continue;}
+                        BodyK* kr=nullptr;for(auto& row:body_k) if(row.seen && row.id==item.id) {kr=&row;break;}
+                        if(!kr) {kr=&body_k[0];for(auto& row:body_k) if(row.seen<kr->seen) kr=&row;*kr=BodyK{};kr->id=item.id;}
+                        kr->seen=body_k_clock;
+                        const auto item_k=wd::mul(e_inv,item_f);
+                        if(kr->k_try && wd::distance(*kr->k_try,item_k)<.002 && wd::angle(*kr->k_try,item_k)<.02) {if(++kr->agree>=2) kr->k_ok=item_k;} else {kr->k_try=item_k;kr->agree=0;}
+                        if(!kr->k_ok) {body_skip[4].fetch_add(1,std::memory_order_relaxed);continue;}
+                        auto hp=body_place_pose(pel->first,pel->second,item.place,pouch_offset_cfg);
+                        if(item.place>=2 && item.bounds) hp=d2vr::held_copy::rest_on_body(hp,*item.bounds);   // as the tick placed it (v1530)
+                        const auto& q=hp.position;const auto& r0=hp.basis[0];const auto& r1=hp.basis[1];const auto& r2=hp.basis[2];
+                        const float hf[15]={float(q.x),float(q.y),float(q.z),float(r0.x),float(r0.y),float(r0.z),float(r1.x),float(r1.y),float(r1.z),
+                            float(r2.x),float(r2.y),float(r2.z),1.f,1.f,1.f};
+                        const auto item_b=wd::mul(wd::model_of(hf),*kr->k_ok);
+                        if(!(wd::finite(item_b) && wd::distance(item_b,item_f)<.3 && wd::angle(item_b,item_f)<.5)) {++hip_draw_refused;continue;}   // not where the item is: left alone
+                        const auto item_d=wd::mul(item_b,f_inv);   // the item's own correction, for the parts bound to it as well
+                        const unsigned first=bn;bf[bn]=item_f;bt[bn]=item_b;bids[bn]=ent;++bn;
+                        bound_children(ent,item_f,bf.data(),bn,static_cast<unsigned>(bf.size()),bids.data());
+                        for(unsigned c=first+1;c<bn;++c) bt[c]=wd::mul(item_d,bf[c]);
+                        ++staged_items;
+                    }
+                    const double pelvis_at[3]={pel->first.x,pel->first.y,pel->first.z};
+                    if(const unsigned got=bn?wd::Place::stage_body(pelvis_at,bf.data(),bt.data(),bids.data(),bn):0u) {
+                        body_published=true;++hip_draw_placed;body_draw_children+=got;body_items_staged.fetch_add(staged_items,std::memory_order_relaxed);
+                    } else body_skip[5].fetch_add(1,std::memory_order_relaxed);
+                }
+            }
+            d2vr::ObjectMotion::set_held_placing((thing[0] && raw_ptr[0] && place_ids[0]==thing[0]) || (thing[1] && raw_ptr[1] && place_ids[1]==thing[1]) || body_published);   // the body side's draws are placed by the same path
         } else d2vr::ObjectMotion::set_held_placing(false);
         {   // v1243 hand_lock (weapon_draw_place.hpp HandLock): per physical hand drawn by the image, the placed thing's B, else a native weapon's
             // engine frame (the reference: weapons are not placed by default), with this render's image joint 59 and speeds
@@ -6025,6 +6420,7 @@ static std::atomic<UINT64> sword_aim_frames{};
 static std::atomic<UINT64> gaze_takedown_frames{},prompt_latency_last{},prompt_latency_max{}; // gaze_takedown_frames: frames the game aimed by gaze
 static char left_equip_name[32]{}; // native equip pose name of the left hand ("Empty", pistol, crossbow...), under hand_state_mutex
 static std::atomic<bool> left_gadget{}; // the left hand holds a grenade, stun mine or spring razor (its equip name)
+static std::atomic<std::uintptr_t> slot1_gadget_entity{};   // v1515: that gadget's entity (the model in the hand), 0 none
 static std::atomic<float> gadget_throw_hold{}; // dual wield (v771): 1 while an armed grenade is held (GadgetGrip), for NativeGrenadeThrow's release
 static std::atomic<bool> left_power_item{}; // the left slot holds a power, whatever build/power-native-fingers says (dual wield's power-hand cross)
 // v1254 (user: "hold grip should not block trigger event"): with the Timepiece out the left trigger is the time shift (ACTION_POWER_WEAPON), not a
@@ -6083,7 +6479,7 @@ static d2vr::arm::Held arm_copy_now(unsigned side) noexcept {return d2vr::arm::c
 static constexpr unsigned voltaic_native_hand=0,voltaic_copy_hand=1;
 static bool voltaic_pinned() noexcept {return d2vr::game_traits::ranged_player_weapon_is_voltaic && dual_wield_enabled && left_forearm_gun.load(std::memory_order_relaxed);}
 static std::atomic<bool> voltaic_copy_on{false};   // control thread: a copy is wanted on some forearm (gameplay); the render thread then feeds its forearm
-static std::array<std::atomic<bool>,2> voltaic_copy_at{};   // v145745: per forearm (0 left, 1 right): that arm carries the gun as the mod's copy
+// (voltaic_copy_at is defined above publish_weapon_draw: the forearm copies are placed at their draws)
 // v145744 (user, DOTO headset v145743: "I cannot switch Billie's crossbow to my right arm; when I select it on my right arm it just updates it on my
 // left arm"): which forearms carry the gun follows the wheel that chose it (src/voltaic_arms.hpp): the right forearm alone shows the copy and the
 // engine's left gun is hidden (NativeWeaponHands::forearm_native_hide), the left alone shows the engine's gun, both show both.
@@ -6207,11 +6603,15 @@ static d2vr::WorldTrackedPose hand_raw_world[2]{}; // the controller's pose (C9 
 // gameplay; never on a re-acquire, which draws the controller unswept), else none: loot line of sight starts there. Under hand_state_mutex.
 static std::optional<d2vr::Vec3> hand_clamped_palm[2]{};static UINT64 hand_clamped_tick[2]{};
 static std::optional<d2vr::Vec3> hip_xr_position;static UINT64 hip_pose_tick{},hip_pose_epoch{};
+static std::array<std::optional<d2vr::Vec3>,2> hip_xr_side{};   // 2026-11-27: the left [0] and right [1] hip, XR (hand_state_mutex), for copies
 static std::atomic<float> right_hand_peak{},sword_release_speed{}; // diagnostics: peak right-hand speed (decays), hand speed at the last drop
 static bool gadget_hand_aim_enabled=false; // Track T B: installed, and build/no-hand-mine-aim absent
 static bool mine_throw_stick=false; // Task 7: build/no-mine-throw-stick absent and the gadget aim hook installed: a thrown mine is placed by the engine along the throw
+static bool legacy_mine_throw=false; // v1514: build/legacy-mine-throw = v1512's throw (the chord ray, tapped 60 ms after the open, a toss when refused)
 struct MineThrowStatus {   // Task 7 status (mine_throw): the throw placements, the fallback tosses (mine not consumed in 400 ms), the slow opens (today's drop)
     std::atomic<std::uint64_t> throw_place{},fallback_drops{},slow_drops{};std::atomic<double> last_speed{};
+    std::atomic<std::uint64_t> placed{},refused{},flew_off{};std::atomic<double> delay_ms{450.};   // v1514: placed where the stand-in landed; the engine's tap-to-use delay
+    std::atomic<std::uint64_t> retries{};   // v1515: second presses after a first refusal
 } static mine_throw_status;
 static bool mine_mode_hold=false; // Task 6: build/no-mine-mode-hold absent and the game has Hook Mine modes (game_traits::gadget_mode_switch): a long trigger hold on a held mine is the game's own mode switch
 struct GadgetModeStatus {std::atomic<std::uint64_t> holds{},switch_releases{},taps{};} static gadget_mode_status;   // the mode holds begun, their releases, the short presses (taps) that still throw
@@ -6259,6 +6659,8 @@ static void publish_hand(unsigned side,const d2vr::WorldTrackedPose& drawn,const
 // weapon tag's mirror correction (y180), the same offset the game thread applies.
 // v145745: either forearm (voltaic_copy_at): the left one carries a copy while the engine's slot holds another item (the other hand chose it);
 // its offset is the engine's own left bind tag (identity on left_lower_armhelper2), the right one's the mirrored tag (C).
+static bool voltaic_bolt_engine_turn=false,voltaic_bolt_place_rot=false;   // v145821 knobs (publish_voltaic_copy)
+static std::array<std::atomic<UINT64>,4> voltaic_bolt_draw{};   // v1523: copy bolt draw writes, entity unreadable/other id, too far (> 1.5 m), no measured place
 static void publish_voltaic_copy() noexcept {
     if constexpr(d2vr::game_traits::ranged_player_weapon_is_voltaic) {
         if(game_logic_mask()!=2) return;   // gameplay only: with no feed the copy hides within 0.25 s
@@ -6269,20 +6671,87 @@ static void publish_voltaic_copy() noexcept {
                 const auto now=frames.load();const auto x=full_body.image_world(side,static_cast<unsigned>(joint),now);if(!x) {voltaic_feed_why[1].fetch_add(1,std::memory_order_relaxed);continue;}
                 d2vr::WorldTrackedPose forearm{};forearm.position=x->p;forearm.basis={rotated(x->q,{1,0,0}),rotated(x->q,{0,1,0}),rotated(x->q,{0,0,1})};
                 d2vr::NativeWeaponHands::forearm_pose(side,forearm,render_player_root());voltaic_stats[5].fetch_add(1,std::memory_order_relaxed);
-                if(!d2vr::HeldEnginePose::on) continue;
+                const bool engine_pose=d2vr::HeldEnginePose::on;
+                if(!engine_pose && voltaic_bolt_engine_turn) continue;
                 const auto held=d2vr::NativeWeaponHands::held_copy_entity(side);const std::uintptr_t entity=held.first;if(!entity) continue;
                 std::uint32_t id{};std::uintptr_t model{};std::array<float,15> cur{},want{};
                 if(!read_self(entity+0xa8,&id,4) || id!=held.second || !read_self(entity+0xf0,&model,sizeof model) || !model || !read_self(model+0x1860,cur.data(),sizeof cur)) continue;
-                auto g=d2vr::weapon_draw::identity();
-                if(side==1) {const auto c=d2vr::power_hand::mirror_correction(d2vr::power_hand::weapon_tag_rot);for(unsigned r=0;r<3;++r) for(unsigned k=0;k<3;++k) g[r*4+k]=c[r*3+k];}
-                const auto b=d2vr::weapon_draw::mul(weapon_mat(*x),g);
-                if(!d2vr::HeldEnginePose::frame_from_pose(b.data(),want.data())) continue;
-                for(unsigned i=12;i<15;++i) want[i]=cur[i];   // the model's own scales
-                if(!(d2vr::HeldEnginePose::origin_gap(cur.data(),want.data())<=d2vr::HeldEnginePose::max_move_m)) continue;   // not where the copy was placed: not ours
-                if(d2vr::HeldEnginePose::frame_gap(cur.data(),want.data())<d2vr::HeldEnginePose::write_eps) continue;
-                if(write_self(model+0x1860,want.data(),sizeof want)) voltaic_stats[6].fetch_add(1,std::memory_order_relaxed);
+                d2vr::weapon_draw::Mat b{};
+                if(engine_pose) {
+                    auto g=d2vr::weapon_draw::identity();
+                    if(side==1) g=voltaic_tag_offset(1);
+                    b=d2vr::weapon_draw::mul(weapon_mat(*x),g);
+                    if(!d2vr::HeldEnginePose::frame_from_pose(b.data(),want.data())) continue;
+                    for(unsigned i=12;i<15;++i) want[i]=cur[i];   // the model's own scales
+                    if(!(d2vr::HeldEnginePose::origin_gap(cur.data(),want.data())<=d2vr::HeldEnginePose::max_move_m)) continue;   // not where the copy was placed: not ours
+                    if(d2vr::HeldEnginePose::frame_gap(cur.data(),want.data())>=d2vr::HeldEnginePose::write_eps &&   // (no continue: the ammo below follows either way)
+                       write_self(model+0x1860,want.data(),sizeof want)) voltaic_stats[6].fetch_add(1,std::memory_order_relaxed);
+                } else {   // v145821: the gun stays where the game tick placed it; its rigid frame (the model frame without its scales) carries the bolt
+                    b=d2vr::weapon_draw::model_of(cur.data());bool scaled=true;
+                    for(unsigned c=0;c<3;++c) {const double s=cur[12+c];if(!(std::abs(s)>1e-6)) {scaled=false;break;}for(unsigned r=0;r<3;++r) b[r*4+c]/=s;}
+                    if(!scaled || !d2vr::weapon_draw::finite(b)) continue;
+                }
+                // 2026-11-27: the hand's shown ammo (NativeWeaponHands::service_voltaic_ammo) on the gun as drawn: gun frame * its measured place.
+                // v145821 (user, DOTO headset v145820: "the copied gun's bolt points at one place in the world whatever I do with the hand; only its
+                // position stays on the gun"): the engine turns a Voltaic's loaded bolt toward ITS gun's aim every tick (the original's bolt: position
+                // steady, axes up to 6 deg a tick), so a copy's bolt aimed where the original aims. It is now written at every render, the default
+                // path included (the gun as the tick placed it), at the measured place along the copy's own axes: it lies on the rail along the barrel,
+                // as the original's when it aims straight ahead. build/voltaic-bolt-place-rot = the measured place's rotation;
+                // build/voltaic-bolt-engine-turn = nothing written without HeldEnginePose (v145820).
+                if(const auto va=d2vr::NativeWeaponHands::voltaic_ammo_draw(side);va.valid) {
+                    std::uint32_t aid{};std::uintptr_t amodel{};std::array<float,15> acur{},awant{};const std::uintptr_t ent=va.ammo;   // ent: the port's idEntity base
+                    if(read_self(ent+0xa8,&aid,4) && aid==va.id && read_self(ent+0xf0,&amodel,sizeof amodel) && amodel && read_self(amodel+0x1860,acur.data(),sizeof acur)) {
+                        auto place=va.place;
+                        if(!voltaic_bolt_place_rot) place.basis={d2vr::Vec3{1,0,0},d2vr::Vec3{0,1,0},d2vr::Vec3{0,0,1}};
+                        auto ab=d2vr::weapon_draw::mul(b,d2vr::weapon_draw::pose_mat(place));
+                        // 2026-11-29 (DOTO sim e52: the right copy's bolt floated 4-5 cm beside the mirrored gun): b is the gun as the TICK placed it,
+                        // on the rotation tag, while its draws show the exact mirror (voltaic_draw_offset). The bolt (not staged at draw time) goes to
+                        // the mirrored rail: b * inverse(tag) * mirror, its frame kept proper (one axis turned: a bolt looks the same mirrored).
+                        if(side==1) if(const auto mirror=voltaic_draw_offset(1),tag=voltaic_tag_offset(1);mirror!=tag) {
+                            namespace wd=d2vr::weapon_draw;wd::Mat inv_tag{};
+                            if(wd::inverse(tag,inv_tag)) {
+                                ab=wd::mul(wd::mul(wd::mul(b,inv_tag),mirror),wd::pose_mat(place));
+                                if(wd::det3(ab)<0) for(unsigned r=0;r<3;++r) ab[r*4+2]=-ab[r*4+2];
+                            }
+                        }
+                        if(d2vr::HeldEnginePose::frame_from_pose(ab.data(),awant.data())) {
+                            for(unsigned i=12;i<15;++i) awant[i]=acur[i];
+                            // v1523 (user, DOTO headset v145822: "after picking up a mine or choosing another bolt type the bolt's tip loses its direction"):
+                            // the engine rebinds the copy's bolt elsewhere then, and the 0.3 m "not ours" gap skipped the write; the bolt is ours by its id,
+                            // so up to 1.5 m is put back on the rail
+                            const double gap=d2vr::HeldEnginePose::origin_gap(acur.data(),awant.data());
+                            if(!(gap<=1.5)) voltaic_bolt_draw[2].fetch_add(1,std::memory_order_relaxed);
+                            else if(d2vr::HeldEnginePose::frame_gap(acur.data(),awant.data())>=d2vr::HeldEnginePose::write_eps) {
+                                if(write_self(amodel+0x1860,awant.data(),sizeof awant)) voltaic_bolt_draw[0].fetch_add(1,std::memory_order_relaxed);}
+                        }
+                    } else voltaic_bolt_draw[1].fetch_add(1,std::memory_order_relaxed);
+                } else voltaic_bolt_draw[3].fetch_add(1,std::memory_order_relaxed);
             } catch(...) {}
         }
+    }
+}
+// 2026-11-27 (user, DOTO headset v145807: "the bolt direction on both hands is completely misaligned"): a forearm Voltaic shot left along the
+// controller's pointing ray while the gun is drawn on the forearm helper joint. The shot now leaves along the drawn gun's barrel (the model's
+// forward axis, as barrel_aim reads a hand-held gun): this render's forearm helper frame times the tag offset publish_voltaic_copy draws the
+// gun with (identity on the left, the mirrored tag on the right). The origin stays the hand. build/voltaic-controller-aim = the old ray.
+static bool voltaic_controller_aim=false;static std::atomic<UINT64> voltaic_barrel_frames{};
+template<class P> static bool voltaic_barrel(unsigned side,P& p) noexcept {
+    if constexpr(!d2vr::game_traits::ranged_player_weapon_is_voltaic) {(void)side;(void)p;return false;}
+    else {
+        if(voltaic_controller_aim || side>1) return false;
+        try {
+            const int joint=forearm_helper_index(side);if(joint<0) return false;
+            // v145838 (Fable 5.2: voltaic_barrel_frames 0 against 11944 copy aims: image_world wants THIS Present's image, which prepare_head_view
+            // never has): the latest image's forearm helper; only its rotation is used, the origin stays the hand
+            const auto x=full_body.image_world_latest(side,static_cast<unsigned>(joint));if(!x) return false;
+            auto g=d2vr::weapon_draw::identity();
+            if(side==1) g=voltaic_tag_offset(1);
+            const auto b=d2vr::weapon_draw::mul(weapon_mat(*x),g);
+            d2vr::Vec3 f{b[0],b[4],b[8]},u{b[2],b[6],b[10]};
+            const double fl=d2vr::length(f);if(!(fl>.5)) return false;f=f*(1/fl);
+            u=u-f*d2vr::dot(u,f);const double ul=d2vr::length(u);if(!(ul>.1)) return false;u=u*(1/ul);
+            p.basis={f,d2vr::cross(u,f),u};voltaic_barrel_frames.fetch_add(1,std::memory_order_relaxed);return true;
+        } catch(...) {return false;}
     }
 }
 // v145773 (sim 2026-11-25 voltaic_render_check on v145771: frame 13 the engine's Voltaic Gun on the left forearm, frame 14 (fire chord down) the
@@ -6406,6 +6875,7 @@ struct ArmCollisionStatus {std::atomic<std::uint64_t> frames{},suspended{},posts
     std::atomic<double> elbow_pen_mm{},max_elbow_pen_mm{},natural_pen_mm{},max_natural_pen_mm{};std::atomic<std::uint64_t> pen_frames{},natural_pen_frames{};};
 static std::array<ArmCollisionStatus,2> arm_collision_status;
 static std::atomic<std::uint64_t> forearm_contact_frames{};static std::atomic<double> forearm_contact_max_mm{};   // hand_weapon_contact.hpp's forearm pairs
+static std::atomic<std::uint64_t> weapon_pair_frames{};   // 2026-11-28: frames whose resolved hand_weapon_contact pair was weapon against weapon
 static std::atomic<double> hip_offset_max_mm{},hip_offset_sum_mm{};static std::atomic<std::uint64_t> hip_offset_n{},hip_offset_attempts{};static bool hip_shown_last{};static ULONGLONG hip_shown_tick{};   // 2026-11-26: the holstered gun against the drawn hip, while moving
 static bool finger_put_out_enabled=true,finger_slab_legacy=false;   // finger_slab_legacy: build/legacy-finger-slab, the old 24 cm planes
 // 2026-11-26 fingers round 2 (user: "react naturally same as in reference mod"; Task 13): G8 the port's timing (into a bend .035 s, out .07 s, at most
@@ -6417,6 +6887,7 @@ static bool finger_timing_on=true,finger_probe_order_on=true,finger_plane_on=tru
 static std::array<std::atomic<UINT64>,2> finger_priority_casts{},finger_back_frames{};static std::array<std::atomic<unsigned>,2> finger_back_peak_permil{};static std::array<std::atomic<UINT64>,2> finger_back_rejects{};static std::array<std::array<std::atomic<UINT64>,3>,2> finger_probe_rejects{};   // Revision 2: rejected free-hand probe answers per side: palm, back, fingertips
    // back casts that started inside geometry or met no face toward the back   // the largest back share seen, per mille   // finger_back_frames: Task 16, frames with contact.back > 0.3
 static std::array<std::atomic<std::uint64_t>,2> finger_put_outs{};   // 2026-11-26 G1: fingers set out of a probe shape after the spring
+static std::array<std::atomic<std::uint64_t>,2> finger_other_hand_shapes{};   // 2026-11-28: the other hand's parts given to this hand's finger solve (docs/hand-pair-collision.md)
 static std::string arm_collision_json() {
     std::ostringstream o;o<<"{\"enabled\":"<<(arm_collision_enabled?"true":"false")<<",\"shadow\":"<<(arm_collision_shadow?"true":"false");
     const auto pair=[&](const char* name,auto get) {o<<",\""<<name<<"\":["<<get(arm_collision_status[0])<<','<<get(arm_collision_status[1])<<']';};
@@ -6435,6 +6906,9 @@ static std::string arm_collision_json() {
         o<<",\"policy"<<side<<"\":["<<k.casts<<','<<k.hits<<','<<k.planes_made<<','<<k.refreshed<<','<<k.expired<<','<<k.edge_discards<<','<<k.overlaps<<','<<k.resets<<']';}
     o<<",\"forearm_contact\":{\"enabled\":"<<(forearm_contact_enabled?"true":"false")<<",\"frames\":"<<forearm_contact_frames.load()<<",\"max_mm\":"<<forearm_contact_max_mm.load()<<'}';
     o<<",\"finger_put_out\":{\"enabled\":"<<(finger_put_out_enabled?"true":"false")<<",\"fingers\":["<<finger_put_outs[0].load()<<','<<finger_put_outs[1].load()<<"]}";
+    o<<",\"finger_other_hand_shapes\":["<<finger_other_hand_shapes[0].load()<<','<<finger_other_hand_shapes[1].load()<<']';
+    o<<",\"hand_weapon\":{\"contacts\":"<<hand_weapon_contacts.load()<<",\"clashes\":"<<hand_weapon_clashes.load()<<",\"weapon_pair_frames\":"<<weapon_pair_frames.load()
+     <<",\"events_walking\":"<<hand_weapon_events_walking.load()<<",\"copy_frame_fallbacks\":["<<copy_frame_fallbacks[0].load()<<','<<copy_frame_fallbacks[1].load()<<"]}";
     o<<'}';return o.str();
 }
 // Authored entity name (entity+0x20 -> idStr text), read-only. The Kiscule cure tutorial is keyed to Hypatia;
@@ -6477,11 +6951,16 @@ static bool swarm_agent_entity(std::uintptr_t e) noexcept {std::uintptr_t vt{};s
 static std::atomic<bool> ga_offered_now{};static std::atomic<UINT64> ga_offered_frames{},ga_offered_swings{},ga_offered_tick{}; // GlobalAssassination +0x1d0 != 0 (native offered verdict, NativeTakedowns::poll)
 static std::atomic<std::uint32_t> kill_sensor_spawn{};static std::atomic<UINT64> kill_sensor_tick{},contact_attack_tick{}; // the native kill sensor's target; a sensor-target contact asks VrCombat for the press
 static d2vr::SlowRejectLatch slow_reject_latch; // render thread only; reset at StartProbe
+static bool legacy_calm_gate=false;static std::atomic<UINT64> calm_contacts_ungated{};   // 2026-11-27 build/legacy-calm-gate
 static d2vr::SwordHitGate sword_hit_gate;static std::array<std::atomic<UINT64>,8> contact_gates{}; // NPC contacts dropped before the queue: not drawn, no hand, epoch, grabbing, slow, same stroke
 static std::atomic<UINT64> npc_blade_contacts{};using GunShape=std::array<double,4>;static GunShape gun_shape_override{};static bool contact_damage_enabled=true,impact_fx_enabled=true;static std::array<std::atomic<float>,2> tip_speed_now{};static std::atomic<float> combat_tip_peak{};static std::atomic<bool> sword_reversed{};
 // The sword's blade numbers: the segment the sweep takes (its tip .65 m out, thin) and the body the contact model solves it with (a blade
 // is not a line to a prop: 2 cm beads along it). Shared by the sweep, the tip and the body so they cannot drift.
 static constexpr double sword_blade_length=d2vr::game_traits::player_blade_length,sword_blade_body_radius=.02;   // D2 .65, DOTO's knife .62
+// 2026-11-28 (docs/hand-pair-collision.md): each hand's held weapon as the world sweep built it (copies included), in its grip frame, for the
+// hand/weapon contact and the other hand's fingers; build/no-finger-self-collision, build/no-weapon-pair-collision; the elbow: build/legacy-elbow-pole (v1505 rule)
+static std::array<d2vr::WeaponLine,2> drawn_weapon_line{};static std::array<UINT64,2> drawn_weapon_tick{};static bool finger_other_hand_enabled=true,weapon_pair_enabled=true;
+static constexpr double voltaic_body_radius=.055;   // ponytail: the worn Voltaic's body round the forearm line, not measured from its mesh
 // A weapon body's beads must reach PAST where the sweep holds the weapon, or nothing is ever touched. The sweep stops the weapon's *segment*
 // by its own radius (a pistol's .035, a crossbow's .06), so beads of exactly that radius come to rest on the prop's surface with no overlap,
 // and the contact model (which pushes only on an overlap) never fires. That is what v1026 shipped: the sword's blade is swept as a line
@@ -6516,6 +6995,7 @@ static std::optional<d2vr::WorldTrackedPose> authored_gun_frame(unsigned side,co
             d2vr::held_copy::Pose placed{};
             if(d2vr::held_copy::place(hand,d2vr::held_copy::from_rows(draw.offset.data(),draw.offset.data()+3),false,placed) && d2vr::held_copy::valid(placed)) return placed;
         }
+        copy_frame_fallbacks[side].fetch_add(1,std::memory_order_relaxed);
         return copy; // the drawn copy's own frame (no applied offset known)
     }
     d2vr::held_copy::Kind kind=d2vr::held_copy::Kind::pistol;
@@ -6599,18 +7079,126 @@ static std::atomic<UINT64> test_move_until{};
 // (+0xf0, vtable 0x1b0d628) frame (+0x1860 origin, +0x186c rows) has the barrel along row 0 (sim v396: local box 0.60 x 0.10 x
 // 0.16 m, origin at the grip end; the barrel pointed 16 deg right and 11 deg up of the controller aim ray there).
 static std::atomic<std::uintptr_t> left_gun_model{},left_barrel_model{}; // controls keep v613 gun tracking; aim uses the v612 equip rule
+static unsigned active_hip_side() noexcept {return left_hip_only?0u:(left_gun_model.load()?(slot1_arm_now()&1u):(hip_side.load()&1u));}
+// A hip that already carries a gun: a copy parked there, or the engine's holstered gun (hip_loaded, not in a hand) on that side.
+static bool hip_full(unsigned s) noexcept {s&=1u;for(const auto& c:d2vr::NativeWeaponHands::gun_copies()) if(c.present && c.park==static_cast<int>(s)) return true;
+    return hip_loaded && !left_gun_model.load() && (hip_side.load()&1u)==s;}
+static unsigned own_hip(unsigned h) noexcept {return left_hip_only?0u:(h&1u);}
 // 2026-11-26 body holsters (spec section 7, holster_rig.hpp; the reference VR mod's places on the body): the shoulders, hips, belt pouches
 // and (D2) the Heart's chest pocket, on the full-body solve's pelvis and chest. One classification per hand per frame (holster_frame_update, the
 // controls thread), read by the shoulder sheath (the chest-relative sphere joins the head-relative one), the gadget / Heart put-back (letting go
 // at any body place puts a grenade, a mine or the Heart back into the inventory) and the pouch / pocket draw (squeeze there and pull out).
 // Knobs: build/no-gadget-stow, build/no-holster-draw, build/no-heart-pocket, build/legacy-shoulder-zone; places: build/holster-places.
 static d2vr::HolsterConfig holster_config{};static d2vr::HolsterRig holster_rig;static bool gadget_stow_enabled=true,holster_draw_enabled=true,heart_pocket_enabled=true,legacy_shoulder_zone=false;
+// 2026-11-28 (sim doto-g, user's "icons lag behind when walking"): the Setup placed the hip/pouch hints on the LAST solve's pelvis, but the render
+// draws the body solved at its own begin (begin_image) from the newest publication: walking, the hints stood 28 mm (mean, 104 max) off the drawn
+// belt, standing 0.3 mm. A Setup's hints are kept in the world with that Setup's XR mapping and re-placed at its render's begin on the DRAWN
+// pelvis, as publish_weapon_draw places the belt items and the hip gun. build/legacy-hint-place = the Setup's placement only.
+// Pairing: a render draws the NEWEST Setup's views and begin_image solves that Setup's publication, so the newest kept hints belong to it
+// (frame counters do not pair them: in D2 the next Setup's frame never matched the image's, in DOTO it did).
+// 2026-11-28 (user, DOTO headset: "the hint icons lag behind too"): the re-placed pelvis was the upload in the body frame read at the RENDER's begin,
+// mapped to XR with the SETUP's anchor: two readings of the player's motion a game tick can separate, and walking that step was the hint's lag.
+// root = the body model's frame read in the Setup that took origin / anchor; the hints stand on the upload in THAT frame (one tick: the pelvis
+// against the anchor is then free of the walk). build legacy_hint_live = the frame read at the render's begin (v1532).
+struct HintStash {std::array<std::optional<d2vr::HolsterHint>,2> world{};d2vr::TrackedPose origin{};d2vr::WorldTrackedPose anchor{};d2vr::Vec3 head{};
+    std::optional<std::pair<d2vr::Vec3,d2vr::Vec3>> setup_pel;bool walking{},valid{};std::array<float,15> root{};bool root_ok{};};
+static std::mutex hint_stash_m;static HintStash hint_stash;static bool hint_place_at_draw=true;
+static bool hint_on_pelvis(const d2vr::HolsterHint& h) noexcept {using P=d2vr::HolsterPlace;return h.place==P::hip_left || h.place==P::hip_right || h.place==P::pouch_left || h.place==P::pouch_right;}
+static d2vr::Vec3 hint_place_centre(const d2vr::HolsterHint& h,const std::pair<d2vr::Vec3,d2vr::Vec3>& pel) noexcept {   // pel: pelvis + its level left axis
+    using P=d2vr::HolsterPlace;
+    const auto& off=holster_config.places[static_cast<std::size_t>(h.place)].offset;const d2vr::Vec3 hup{0,0,1};
+    const auto hleft=pel.second,hfwd=d2vr::cross(hleft,hup);
+    const double sgn=h.place==P::hip_right || h.place==P::pouch_right?-1.:1.;
+    return pel.first+hfwd*off.x+hleft*(sgn*off.y)+hup*off.z;
+}
+static void publish_hints() noexcept {   // render thread, eye-0 begin, after begin_image(frames)
+    if(!hint_place_at_draw || !game_xr) return;
+    HintStash s;{std::lock_guard<std::mutex> l(hint_stash_m);if(!hint_stash.valid) return;s=hint_stash;hint_stash.valid=false;}
+    const auto drawn_live=drawn_body_pelvis(frames.load());   // v1521: the pelvis as the body is drawn (the upload in the live frame, or the image's)
+    std::array<float,15> live{};const bool carry=!legacy_body_pelvis && body_upload_frame(live);
+    // 2026-11-28: while the body is drawn from the upload, in the frame of the Setup whose mapping these hints carry (HintStash::root)
+    std::optional<std::pair<d2vr::Vec3,d2vr::Vec3>> drawn_tick;
+    if(carry && s.root_ok && !legacy_hint_live) try {drawn_tick=full_body.upload_pelvis_in(s.root);} catch(...) {}
+    if(drawn_tick) {
+        hint_one_tick.fetch_add(1,std::memory_order_relaxed);
+        const double mm=std::hypot(double(live[0])-s.root[0],std::hypot(double(live[1])-s.root[1],double(live[2])-s.root[2]))*1000;const unsigned k=s.walking?1u:0u;
+        if(std::isfinite(mm) && mm<1000) {hint_root_gap_n[k].fetch_add(1);hint_root_gap_sum_mm[k].store(hint_root_gap_sum_mm[k].load()+mm);if(mm>hint_root_gap_max_mm[k].load()) hint_root_gap_max_mm[k].store(mm);}
+    }
+    const auto& drawn=drawn_tick?drawn_tick:drawn_live;
+    const auto& hint_frame=drawn_tick?s.root:live;   // the frame a hint off the pelvis is carried to
+    if(drawn_live && s.setup_pel && (s.world[0] || s.world[1])) {   // the measure: how far the Setup's own placement stood from the pelvis drawn in the frame read now (as v1521 measured it)
+        const double mm=d2vr::length(drawn_live->first-s.setup_pel->first)*1000;const unsigned k=s.walking?1u:0u;
+        if(std::isfinite(mm) && mm<1000) {hint_drawn_n[k].fetch_add(1);hint_drawn_sum_mm[k].store(hint_drawn_sum_mm[k].load()+mm);if(mm>hint_drawn_max_mm[k].load()) hint_drawn_max_mm[k].store(mm);}
+    }
+    (drawn?hint_redrawn:hint_redraw_missed).fetch_add(1,std::memory_order_relaxed);
+    const auto pel=drawn?drawn:s.setup_pel;
+    try {
+        auto hints=s.world;
+        for(auto& h:hints) if(h) {
+            if(pel && hint_on_pelvis(*h)) h->centre=hint_place_centre(*h,*pel);
+            // v1523 (user, D2 headset v1522: "only the Heart icon still lags behind"): a hint off the pelvis (the chest pocket) is carried from the
+            // upload's frames to the body as drawn, as the pelvis ones are rebuilt on it
+            else if(carry) if(const auto q=full_body.upload_point_in(hint_frame,h->centre)) h->centre=*q;
+            if(const auto xr=d2vr::world_to_xr_controller(h->centre,s.origin,s.anchor,1.0,s.head,s.origin.position)) h->centre=*xr;else h.reset();
+        }
+        game_xr->holster_hints(hints);
+    } catch(...) {}
+}
 static d2vr::BodyFrames holster_frames{};static UINT64 holster_frames_tick{};
 static std::array<d2vr::HolsterRig::InPlace,2> holster_in{};static std::array<d2vr::HeldKind,2> holster_held{};static std::array<bool,2> holster_shoulder_in{};
+// v1516: an empty hand where a loaded hip and a giving pouch both reach: the nearer centre's draw takes the squeeze, the other yields
+static std::array<bool,2> holster_hip_first{},holster_pouch_first{};
 // dsh review: a load or a death reload (where the hand clamp forgets: game logic 0 or bit 15) bumps this; the holster code drops the belt's memory
 // (the last gadget: a save loaded from before it has none), its places' state and any pull in progress the next time it runs.
 static std::atomic<UINT64> holster_forget_epoch{};
-static std::array<d2vr::HolsterPlace,2> holster_was{};static std::atomic<const char*> holster_pouch_key{};   // the last gadget a hand held: what a pouch gives (equip keys are string literals)
+static std::array<d2vr::HolsterPlace,2> holster_was{};
+// v1516 (user, headset v1515: "a grenade in my slot, I pick up a mine to my hand: the grenade just disappeared from my holster slot. I expect it
+// to be stored there, like a quick access item"): each belt pouch keeps ITS OWN gadget (0 left, 1 right), set only by a put-back into that pouch
+// (a kind lives in one pouch: putting it in the other moves it). It was one key for both, "the last gadget a hand held", so any gadget taken
+// into the hand replaced what the pouch showed. Equip keys are string literals (or holster_equip_key's never-freed string).
+static std::array<std::atomic<const char*>,2> pouch_keys{};
+// v1521 (user, D2 headset v1520, "very important": "I put a mine or a grenade in a pouch, then press the trigger with the empty hand: it puts it back
+// in my hand. An empty hand stays empty until I select something or take it from a pouch; the same with the Heart"): the trigger of an empty slot 1
+// natively draws the last item (Draw 65, code 8, as with the holstered hip gun). A stow into a pouch or the Heart's pocket is watched until slot 1
+// reads Empty; from then its trigger never reaches the game, until slot 1 holds anything again (the wheel, a pouch or hip draw, a pickup).
+// build/stow-trigger-redraw = v1520.
+static std::atomic<UINT64> slot1_stow_at{};static std::atomic<bool> slot1_stow_empty{};static bool stow_trigger_redraw=false;static std::atomic<UINT64> stow_trigger_kills{};
+// v1523 (user, D2 headset v1522: "with the sword drawn I cannot take a mine or the Heart from my pouch"; a helper's log check: all 8 pouch/Heart draws
+// that landed started with Block (44) off, all 4 that failed with it on): the sword held in front keeps Block on (the mod's RB), and Block with an
+// empty left hand soft-locks it, so EquipChange 64 is dropped. A due mod equip (pouch, Heart, catch) waits for Block's end (<= 400 ms) while RB
+// steps aside; the wheel too (open and 300 ms after a choice). build/block-holds-equip = v1522.
+static std::atomic<UINT64> block_yield_until{};static bool block_holds_equip=false;static std::atomic<UINT64> block_yields{};
+// v1523 (user, DOTO headset v145822: "a shrapnel mine put in a pouch always comes back as the other mine"): DOTO's "shrapnel" mine is the Hook Mine's
+// LETHAL mode (WeaponStates index 1, R7), and a drawn mine starts non-lethal. Each pouch keeps the mode its Hook Mine was stowed in; a lethal one is
+// switched back after the draw by the engine's own hold (GadgetGrip::switch_mode). build/hook-mode-keep = v145822 (not restored).
+static std::array<std::atomic<int>,2> pouch_hook_mode{};static std::atomic<UINT64> hook_mode_restore_at{},hook_mode_restores{};static std::atomic<int> hook_mode_want{-1};static bool hook_mode_keep=false;
+static bool left_equip_waits_block(UINT64 since) noexcept {
+    if(block_holds_equip) return false;
+    const auto now=GetTickCount64();block_yield_until.store(now+300,std::memory_order_relaxed);
+    const bool block_on=((d2vr::NativePowerObserver::latest().active_ids[0]>>44)&1u)!=0;
+    if(block_on && now<since+400) {block_yields.fetch_add(1,std::memory_order_relaxed);return true;}
+    return false;
+}
+static std::atomic<const char*> slot1_gadget_key{};   // the gadget slot 1 holds now (its equip key; null = none), from the hand-state snapshot
+static int pouch_side(d2vr::HolsterPlace p) noexcept {return p==d2vr::HolsterPlace::pouch_left?0:p==d2vr::HolsterPlace::pouch_right?1:-1;}
+static const char* pouch_key_at(d2vr::HolsterPlace p) noexcept {const int s=pouch_side(p);return s<0?nullptr:pouch_keys[static_cast<unsigned>(s)].load();}
+// A kind lives in one pouch. v1518 (sim d2-c: the mine put back at the grenade's pouch overwrote the grenade there): a pouch that holds another
+// kind still in the inventory keeps it, and the new kind goes to the other pouch when that one is free (or holds this kind already); only with
+// both pouches taken does the newest put-back replace what the target pouch held. Returns the pouch used.
+// v145838 (user, DOTO headset v145837: "no distinction between the shrapnel mine and the hook mine on the belt"; Fable 5.2): a pouch's gadget is its
+// key AND, for DOTO's Hook Mine, its mode (lethal / non-lethal: the "shrapnel" and the "hook" mine), so the two modes take two pouches. mode -1: none.
+static bool pouch_same(unsigned s,const char* key,int mode) noexcept {const char* k=pouch_keys[s&1u].load();return k && key && !std::strcmp(k,key) && pouch_hook_mode[s&1u].load()==mode;}
+static unsigned pouch_store(unsigned side,const char* key,const std::array<std::atomic<int>,2>& counts,int mode=-1) noexcept {
+    side&=1u;if(!key) return side;
+    const auto holds_other=[&](unsigned s){const char* k=pouch_keys[s].load();return k && !pouch_same(s,key,mode) && counts[s].load()!=0;};
+    if(holds_other(side)) {const char* o=pouch_keys[side^1u].load();if(!o || pouch_same(side^1u,key,mode) || counts[side^1u].load()==0) side^=1u;}
+    if(pouch_same(side^1u,key,mode)) pouch_keys[side^1u].store(nullptr);
+    pouch_keys[side].store(key);pouch_hook_mode[side].store(mode,std::memory_order_relaxed);
+    return side;
+}
+// The Hook Mine mode a gadget key stands for now (the equipped mine's), -1 for any other key (and in D2)
+static int hook_mode_of(const char* key) noexcept;
+static void pouch_clear_all() noexcept {pouch_keys[0].store(nullptr);pouch_keys[1].store(nullptr);}
 static std::atomic<std::uint64_t> holster_valid_frames{},holster_enters{},holster_armed{},holster_draws{},holster_cancelled{},holster_empty{},holster_stows_gadget{},
     holster_stows_heart{},holster_shoulder_union{},holster_draw_failed{};
 static std::mutex holster_gadget_decl_mutex;static std::string holster_gadget_decl;   // diagnostics: the last gadget's item decl (or pose:<name>)
@@ -6621,6 +7209,10 @@ static const char* holster_equip_key(d2vr::gadget_drop::Kind kind) {
         static const std::string* const key=[]{std::ostringstream o;o<<"gadget:"<<std::hex<<d2vr::game_traits::hook_mine_equipment_vtable;return new std::string(o.str());}();
         return key->c_str();}   // never freed: holster_pouch_key and a queued request may hold the pointer up to DLL unload
     return d2vr::gadget_drop::equip_key(kind);
+}
+static int hook_mode_of(const char* key) noexcept {
+    if constexpr(d2vr::game_traits::hook_mine_equipment_vtable==0) {(void)key;return -1;}
+    else return key && !std::strcmp(key,holster_equip_key(d2vr::gadget_drop::Kind::hook_mine))?d2vr::NativePowerObserver::latest().hook_mine_mode:-1;
 }
 static std::array<std::atomic<int>,2> holster_place_now{},holster_dist_mm{};static UINT64 holster_update_tick{};static std::array<bool,2> holster_sheath_in{};
 static d2vr::Vec3 holster_head_pos{},holster_head_fwd{};static UINT64 holster_head_tick{};   // under hand_state_mutex: the eye of the last publication
@@ -6638,9 +7230,33 @@ static bool holster_is_draw_place(d2vr::HolsterPlace p) noexcept {using P=d2vr::
 // Once per frame (controls thread), before the sheath and the gadget / Heart blocks: the body frames, each hand's held item, its place.
 // 2026-11-27 the holster / pouch hint (holster_hint.hpp): per hand, the place it can use, world metres (hand_state_mutex). build/no-holster-hint.
 static std::array<std::optional<d2vr::HolsterHint>,2> holster_hint_world{};static UINT64 holster_hint_world_tick{};static bool holster_hint_enabled=true;
+// 2026-11-28 gun recoil (gun_recoil.hpp; user: "a recoil for the guns, so it slightly pushes up when the player shoots"): each hand's kick, fired
+// by its shots (copies: the control thread's NativeRangedFire::fire; native guns: NativeShotAim's launch, read once per hands publication) and
+// applied to that hand's target after the palm offset. build/no-gun-recoil: no kick and no native-shot pulse.
+static std::mutex gun_recoil_mutex;static std::array<d2vr::gun_recoil::Recoil,2> gun_recoil_state{};static bool gun_recoil_enabled=true;
+static std::array<std::atomic<UINT64>,2> gun_kicks{};   // [native, copy]
+static double gun_clock() noexcept {return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+static void gun_kick(unsigned side,const d2vr::gun_recoil::Kick& k,bool native) {
+    if(!gun_recoil_enabled) return;
+    {std::lock_guard<std::mutex> l(gun_recoil_mutex);gun_recoil_state[side&1u].fire(gun_clock(),k);}
+    gun_kicks[native?0:1].fetch_add(1,std::memory_order_relaxed);
+}
+// 2026-11-27 (user: "a mine or grenade I put on a holster stays visible there, like the guns, so I can grab it quickly"): the belt gadget. On a stow
+// it is the kind put back and the side of the place it went to; NativeWeaponHands::service_belt shows a stand-in at that side's pouch while the pouch
+// gives that kind (holster_pouch_key), the inventory still has one and it is not the gadget in the hand. The stand-in is the game's own purely
+// visual grenade (regular_grenade_attachment.def: an idEntity with no components; the tripod trap's grenade) for every kind: no pickup, loot,
+// physics or live mine logic. build/no-belt-gadget.
+// v1512 headset: nothing showed: the kind came from the equip POSE name ("Mine"), which names no kind. The kind is now the pouch's own (the
+// record it was put back from: holster_pouch_key), and the stand-in is that kind's own world pickup (user: "the same 3D model that can be
+// thrown"): a mod-spawned pickup never starts physics (no grab, no fall); should the game ever loot it, the count jump is taken back.
+static bool belt_gadget_enabled=true;static std::atomic<UINT64> belt_loot_undone{},belt_use_blocked{};
+// v1515 (user, headset v1514: "the grenade and mine are still not shown on my belt"; status: belt spawns 0): why the belt item was not wanted, per
+// control tick: 0 wanted, 1 off / not gameplay / wheel, 2 no pouch side, 3 the pouch key names no kind, 4 none of that kind left, 5 a gadget in the
+// hand, 6 no pickup model; the count seen; put-backs whose gadget was still in the hand 0.5 s later
+static std::array<std::atomic<UINT64>,7> belt_why{};static std::array<std::atomic<int>,2> pouch_count{};static std::atomic<UINT64> put_back_stuck{},put_back_left{};   // pouch_count: -1 none, per pouch (v1516)
 static void holster_frame_update(bool gameplay) {
     const auto now=GetTickCount64();
-    {static UINT64 seen{};if(const auto e=holster_forget_epoch.load(std::memory_order_relaxed);e!=seen) {seen=e;holster_rig=d2vr::HolsterRig{holster_config};holster_was={};holster_pouch_key.store(nullptr);}}
+    {static UINT64 seen{};if(const auto e=holster_forget_epoch.load(std::memory_order_relaxed);e!=seen) {seen=e;holster_rig=d2vr::HolsterRig{holster_config};holster_was={};pouch_clear_all();}}
     {std::lock_guard<std::mutex> lock(hand_state_mutex);
      if(holster_body_tick) {const auto keep_head=holster_frames;holster_frames=holster_body_frames;holster_frames.head=keep_head.head;holster_frames.head_forward=keep_head.head_forward;
          holster_frames_tick=holster_body_tick;}}
@@ -6657,13 +7273,17 @@ static void holster_frame_update(bool gameplay) {
     // spec 7.1 fallback: without a fresh body solve the places hang from the head (the eye of the last publication, level heading)
     holster_frames.head=head;holster_frames.head_forward=head_fwd;
     holster_frames.head_valid=gameplay && head_tick && now>=head_tick && now-head_tick<=250 && d2vr::finite(head) && d2vr::finite(head_fwd);
-    const bool gadget=left_gadget.load(),gun=left_gun_model.load()!=0,heart=!gadget && !gun && name.find("eart")!=std::string::npos;
-    if(gadget) if(const auto key=d2vr::gadget_drop::equip_key(d2vr::gadget_drop::classify(name))) holster_pouch_key.store(key);   // the pouch gives the last gadget held
+    // 2026-11-27 (user, headset v1505: "the hip hint shows for the crossbow with its default bolt only"; status barrel_aim no_model 956,
+    // gun_item_frames 0): with another bolt the slot's item does not resolve to the weapon model, so left_gun_model stays 0; the equip name
+    // ("Crossbow", "Gun") still says a gun is in the hand, as the gun hip itself takes it.
+    const bool gadget=left_gadget.load(),gun=left_gun_model.load()!=0 || (!gadget && (slot_bits&1u) && d2vr::is_gun_equip_name(name)),heart=!gadget && !gun && name.find("eart")!=std::string::npos;
+    // v1516: no "the pouch gives the last gadget held" any more: a pouch gives what was put back into it (pouch_keys)
     for(unsigned h=0;h<2;++h) {
         using K=d2vr::HeldKind;K kind=K::empty;
         if(h==rh) kind=gadget?K::gadget:heart?K::heart:gun?K::gun:(slot_bits&1u)?K::other:K::empty;
         if(h==rh && gun && (left_forearm_gun.load() || d2vr::game_traits::ranged_player_weapon_is_voltaic)) kind=K::empty;   // a forearm gun (DOTO's Voltaic): the hand's grip is free
         if(kind==K::empty && h==mh && (slot_bits&2u)) kind=K::sword;   // the arms are independent (both slots can ride one arm)
+        if(kind!=K::gun && kind!=K::sword && d2vr::arm::native_gun(arm_copy_now(h))) kind=K::gun;   // 2026-11-27: a dual-wield copy gun in this hand
         if(busy[h]) kind=K::other;
         holster_held[h]=kind;
         const bool fresh=(frames_ok || holster_frames.head_valid) && tick[h] && now>=tick[h] && now-tick[h]<=200 && d2vr::finite(pos[h]);
@@ -6673,19 +7293,36 @@ static void holster_frame_update(bool gameplay) {
             holster_shoulder_in[h]=d2vr::length(pos[h]-*c)<holster_config.places[static_cast<std::size_t>(h?d2vr::HolsterPlace::shoulder_right:d2vr::HolsterPlace::shoulder_left)].radius;
         const auto place=holster_in[h].place;
         holster_place_now[h].store(static_cast<int>(place));holster_dist_mm[h].store(place==d2vr::HolsterPlace::none?-1:static_cast<int>(holster_in[h].distance*1000));
+        {   // v1516 (user, headset v1515: "a grenade or mine in a holster blocks the right or left hip weapon pickup"; the zones overlap ~11 cm)
+            holster_hip_first[h]=holster_pouch_first[h]=false;
+            if(fresh && kind==K::empty) {
+                double hip_d=1e9;const double hip_r=holster_config.places[static_cast<std::size_t>(d2vr::HolsterPlace::hip_left)].radius;
+                for(unsigned s=0;s<2;++s) if(hip_full(s)) if(const auto c=holster_rig.centre(s?d2vr::HolsterPlace::hip_right:d2vr::HolsterPlace::hip_left,holster_frames)) {
+                    const double d=d2vr::length(pos[h]-*c);if(d<hip_r) hip_d=std::min(hip_d,d);}
+                // v1518 (review): the same "gives something" test as the draw (din.have_item) and the belt stand-in: a key, one left, not in a hand
+                const char* pk=pouch_key_at(place);const int ps=pouch_side(place);const char* held=left_gadget.load()?slot1_gadget_key.load():nullptr;
+                const bool pouch=pk && (ps<0 || pouch_count[static_cast<unsigned>(ps)].load()!=0) &&
+                    !(held && (ps<0?!std::strcmp(held,pk):pouch_same(static_cast<unsigned>(ps),held,hook_mode_of(held))));   // v145838: the other mode's pouch still gives
+                if(pouch && hip_d<1e8) (holster_in[h].distance<hip_d?holster_pouch_first:holster_hip_first)[h]=true;
+                else if(pouch) holster_pouch_first[h]=true;
+            }
+        }
         // the enter tick (edge only, 0.25 x 14 ms): a pouch / the pocket for an empty hand with something to give, any place for a gadget or the Heart
         // (the shoulder and hip keep their own ticks for the sword and guns)
         const bool offer=(kind==K::empty && holster_is_draw_place(place) && holster_draw_enabled &&
-                          (place==d2vr::HolsterPlace::heart_pocket?heart_pocket_enabled:holster_pouch_key.load()!=nullptr)) ||
+                          (place==d2vr::HolsterPlace::heart_pocket?heart_pocket_enabled:pouch_key_at(place)!=nullptr)) ||
                          (((kind==K::gadget && gadget_stow_enabled) || (kind==K::heart && heart_pocket_enabled)) && place!=d2vr::HolsterPlace::none);
         if(place!=holster_was[h] && place!=d2vr::HolsterPlace::none && offer && game_xr) {game_xr->pulse(h,.25f,.014f);++holster_enters;}
         holster_was[h]=place;
         std::optional<d2vr::HolsterHint> hint;
         if(holster_hint_enabled && fresh) {
-            using P=d2vr::HolsterPlace;const bool pouch_item=holster_pouch_key.load()!=nullptr;
+            using P=d2vr::HolsterPlace;
             hint=d2vr::holster_hint::pick(pos[h],[&](P p){return holster_rig.centre(p,holster_frames);},
                 [&](P p){return holster_config.places[static_cast<std::size_t>(p)].radius;},
-                [&](P p){return d2vr::holster_hint::usable(kind,p,gadget_stow_enabled,heart_pocket_enabled,holster_draw_enabled,pouch_item);});
+                [&](P p){const unsigned own=own_hip(h);const bool full=hip_full(own);   // v1533: a gun may go to its full hip (the swap)
+                    return d2vr::holster_hint::usable(kind,p,gadget_stow_enabled,heart_pocket_enabled,holster_draw_enabled,pouch_key_at(p)!=nullptr,own) ||
+                        (kind==K::empty && full && p==(own?P::hip_right:P::hip_left));});   // an empty hand at its loaded hip: draw it
+            if(hint) hint->icon=d2vr::holster_hint::icon_for(hint->place,kind);
         }
         {std::lock_guard<std::mutex> l(hand_state_mutex);holster_hint_world[h]=hint;holster_hint_world_tick=now;}
     }
@@ -6697,8 +7334,9 @@ static std::string holster_json() {
      <<",\"place\":[\""<<holster_place_name(static_cast<d2vr::HolsterPlace>(holster_place_now[0].load()))<<"\",\""<<holster_place_name(static_cast<d2vr::HolsterPlace>(holster_place_now[1].load()))<<"\"]"
      <<",\"dist_mm\":["<<holster_dist_mm[0].load()<<','<<holster_dist_mm[1].load()<<"],\"enters\":"<<holster_enters.load()<<",\"armed\":"<<holster_armed.load()
      <<",\"draws\":"<<holster_draws.load()<<",\"draw_failed\":"<<holster_draw_failed.load()<<",\"cancelled\":"<<holster_cancelled.load()<<",\"empty\":"<<holster_empty.load()
-     <<",\"stows_gadget\":"<<holster_stows_gadget.load()<<",\"stows_heart\":"<<holster_stows_heart.load()<<",\"shoulder_chest_frames\":"<<holster_shoulder_union.load()
-     <<",\"pouch_key\":\""<<(holster_pouch_key.load()?holster_pouch_key.load():"")<<"\",\"gadget_decl\":\""<<[]{std::lock_guard<std::mutex> dl(holster_gadget_decl_mutex);std::string v=holster_gadget_decl;for(auto& ch:v) if(ch=='"'||ch=='\\'||static_cast<unsigned char>(ch)<32) ch='?';return v;}()<<"\"}";
+     <<",\"stows_gadget\":"<<holster_stows_gadget.load()<<",\"stows_heart\":"<<holster_stows_heart.load()<<",\"stow_empty\":"<<(slot1_stow_empty.load()?"true":"false")<<",\"stow_trigger_kills\":"<<stow_trigger_kills.load()<<",\"block_yields\":"<<block_yields.load()<<",\"slash_left_vetoes\":"<<d2vr::NativeManualEquipRuntime::slash_left_vetoes.load()
+     <<",\"hook_mode\":["<<hook_mode_restores.load()<<','<<pouch_hook_mode[0].load()<<','<<pouch_hook_mode[1].load()<<']'<<",\"shoulder_chest_frames\":"<<holster_shoulder_union.load()
+     <<",\"pouch_keys\":[\""<<(pouch_keys[0].load()?pouch_keys[0].load():"")<<"\",\""<<(pouch_keys[1].load()?pouch_keys[1].load():"")<<"\"],\"gadget_decl\":\""<<[]{std::lock_guard<std::mutex> dl(holster_gadget_decl_mutex);std::string v=holster_gadget_decl;for(auto& ch:v) if(ch=='"'||ch=='\\'||static_cast<unsigned char>(ch)<32) ch='?';return v;}()<<"\"}";
     return o.str();
 }
 // v1105: slot 1's component type (1 pistol, 2 crossbow, 0 other/unknown), read once from the verified hand-state snapshot in the control
@@ -6812,6 +7450,20 @@ static std::string item_decl_name(std::uintptr_t item) noexcept {
        !read_self(decl+0x48,&name,8) || !d2vr::rig::pointer(name) || !read_self(name,text.data(),text.size()-1)) return {};
     return text.data();
 }
+// 2026-11-27 (user, headset v1507: "no hip hint and no holster for the pistol and for the crossbow with any special bolt; it falls on the floor";
+// status barrel_aim no_model 2556 / ok 348, gun_item_frames 0): the selected slot item does not lead to the weapon entity for those, so the gun
+// was "not a gun" (no GunGrip holster: the release dropped it). The weapon model from the player's own pistol / crossbow component instead.
+static std::atomic<UINT64> gun_model_fallbacks{};
+static std::uintptr_t gun_model_from_component(bool crossbow) noexcept {
+    if constexpr(d2vr::game_traits::ranged_player_weapon_is_voltaic) {(void)crossbow;return 0;}   // DOTO: the forearm Voltaic, no hand-held gun
+    else try {
+        auto r=&read_self;const auto comp=d2vr::NativeWeaponHands::player_weapon(image_base,r,crossbow);if(!comp) return 0;
+        std::uintptr_t entity{},model{},vt{};
+        if(!read_self(comp+0x10,&entity,8) || !d2vr::rig::pointer(entity) || !read_self(entity,&vt,8) || vt!=image_base+0x1ce1e98 ||
+           !read_self(entity+0xf0,&model,8) || !d2vr::rig::pointer(model) || !read_self(model,&vt,8) || vt!=image_base+0x1b0d628) return 0;
+        ++gun_model_fallbacks;return model;
+    } catch(...) {return 0;}
+}
 static bool item_is_gun(std::uintptr_t item) noexcept {
     const auto name=item_decl_name(item);
     return !name.empty() && d2vr::is_gun_equip_name(name) && gun_model_of(item)!=0; // the same weapon-entity/model vtable validation the barrel read uses: a non-gun item never engages barrel aim
@@ -6897,7 +7549,7 @@ static void refresh_finger_geometry() {
     finger_geometry_for=snapshot;finger_geometry={};finger_hinges={};
     if(snapshot) for(unsigned side=0;side<2;++side) try {
         const auto& b=snapshot->bindings[side];
-        finger_geometry[side]=d2vr::rig::hand_geometry(b.fingers.open,b.parents,b.finger_chains,b.palm,b.chain.wrist,b.bind_grip);
+        finger_geometry[side]=d2vr::rig::hand_geometry(b.fingers.open,b.parents,b.finger_chains,b.palm,b.chain.wrist,b.bind_grip,legacy_finger_rest?d2vr::rig::no_rest_pose:side);
         finger_hinges[side]=d2vr::rig::hinge_axes(*finger_geometry[side],b.bind_grip);
         geometry_dump_due[side]=true; // written by flush_diag_dumps, off this timed path
     } catch(const std::invalid_argument&) {finger_geometry[side].reset();finger_hinges[side].reset();}
@@ -6976,7 +7628,7 @@ static void refresh_clamp_probes(unsigned side,const d2vr::WorldTrackedPose& gri
             geometry[s].reset();clamp_probes[s]={};clamp_tip[s]=d2vr::default_clamp_tip();clamp_wall_tip[s]=d2vr::default_clamp_wall_tip();
             if(snapshot) try {
                 const auto& b=snapshot->bindings[s];
-                geometry[s]=d2vr::rig::hand_geometry(b.fingers.open,b.parents,b.finger_chains,b.palm,b.chain.wrist,b.bind_grip);
+                geometry[s]=d2vr::rig::hand_geometry(b.fingers.open,b.parents,b.finger_chains,b.palm,b.chain.wrist,b.bind_grip,legacy_finger_rest?d2vr::rig::no_rest_pose:s);
             } catch(const std::exception&) {geometry[s].reset();}
         }
     }
@@ -7743,7 +8395,7 @@ static std::string run_test_command(const std::string& line) {
         if(what=="item") {   // 2026-11-26: "give item <name> [count]": an inventory record's count raised by the game's AddItem (D2; the record must exist)
             static std::string item_name;int count=1;in>>count;if(!in) count=1;
             if(name.empty() || name.size()>40 || count<1 || count>9) return "usage: give item <name> [count 1-9]";
-            if constexpr(d2vr::game_traits::power_mimic_vtable!=0) return "give: Dishonored 2 only";
+            // v1519: DOTO too (its AddItem 0x66b240 = D2's 0x6156e0: the same 32 code bytes, only the later branch offsets differ; read from both exes)
             item_name=name;d2vr::NativeWeaponHands::Request r{};r.op=d2vr::NativeWeaponHands::Op::test_give_item;r.decl=item_name.c_str();r.target=static_cast<std::uintptr_t>(count);
             return d2vr::NativeWeaponHands::request(r)?"give item requested":"give queue full";}
         const int power=name=="possession"?7:name=="far_reach"?6:0;
@@ -7796,23 +8448,29 @@ static std::string run_test_command(const std::string& line) {
         o<<" -> "<<h.name<<" d="<<h.d<<" at=("<<h.at[0]<<','<<h.at[1]<<','<<h.at[2]<<") "<<line;return o.str();}
     if(verb=="console") {std::string rest;std::getline(in,rest);const auto at=rest.find_first_not_of(' ');if(at==std::string::npos) return "usage: console <engine command line>";
         d2vr::NativeInteractionAim::request_console(rest.substr(at));return "console requested (result follows)";}
+    // v1519 test (sim) "wheel left|right <item>": that hand's wheel closed on <item> (the names of "equip"): the controls thread makes the real
+    // wheel commit for the hand (ArmSet ticket, the Voltaic arms' commit), then equips it as "equip" does. The sim stick cannot drive the wheel.
+    int wheel_hand=-1;
+    if(verb=="wheel") {std::string hand;in>>hand;wheel_hand=hand=="left"?0:hand=="right"?1:-1;if(wheel_hand<0) return "usage: wheel left|right <equip item>";verb="equip";}
     if(verb=="equip") { // test (sim, v765): the wheel's own equip of the pistol or crossbow (NativeWeaponHands::Op::test_equip)
         std::string what;in>>what; // v769: gadgets too (their weapon entity's decl names them)
         static constexpr const char* known[]{"pistol","crossbow","regular_grenade","sticky_grenade","stun_mine","springrazor","heart"};
         const char* decl=nullptr;for(const char* k:known) if(what==k) decl=k;
-        static std::string power_decl;   // the request keeps a pointer until the game thread serves it (one test equip at a time)
+        static std::set<std::string> power_decls;   // the request keeps a pointer until the game thread serves it: interned (v1519 review), nodes never move
         // 2026-11-24: a power by name, equipped through its inventory record (NativeWeaponHands::test_equip "power:<vtable rva>")
         static constexpr std::pair<const char*,d2vr::PowerKind> powers[]{{"blink",d2vr::PowerKind::blink},{"far_reach",d2vr::PowerKind::far_reach},
             {"doppelganger",d2vr::PowerKind::doppelganger},{"possession",d2vr::PowerKind::possession},{"domino",d2vr::PowerKind::domino},
             {"mesmerize",d2vr::PowerKind::mesmerize},{"windblast",d2vr::PowerKind::windblast},{"bendtime",d2vr::PowerKind::bendtime},
             {"dark_vision",d2vr::PowerKind::dark_vision},{"shadow_walk",d2vr::PowerKind::shadow_walk},{"devouring_swarm",d2vr::PowerKind::devouring_swarm},
             {"displace",d2vr::PowerKind::displace},{"foresight",d2vr::PowerKind::foresight},{"semblance",d2vr::PowerKind::semblance}};
+        if(what=="voltaic" && d2vr::game_traits::voltaic_comp_vtable) decl="voltaic";   // v1519 (sim, DOTO): the Voltaic Gun (NativeWeaponHands::test_equip)
         if(what=="hook" && d2vr::game_traits::hook_mine_equipment_vtable) {   // DOTO's Hook Mine: by its equipment component's vtable
-            std::ostringstream o;o<<"gadget:"<<std::hex<<d2vr::game_traits::hook_mine_equipment_vtable;power_decl=o.str();decl=power_decl.c_str();}
+            std::ostringstream o;o<<"gadget:"<<std::hex<<d2vr::game_traits::hook_mine_equipment_vtable;decl=power_decls.insert(o.str()).first->c_str();}
         if(!decl) for(const auto& [name,kind]:powers) if(what==name)
             for(const auto& e:d2vr::PowerVtables::current().entries) if(e.kind==kind && e.vtable) {
-                std::ostringstream o;o<<"power:"<<std::hex<<e.vtable;power_decl=o.str();decl=power_decl.c_str();}
+                std::ostringstream o;o<<"power:"<<std::hex<<e.vtable;decl=power_decls.insert(o.str()).first->c_str();}
         if(!decl) return "usage: equip pistol|crossbow|regular_grenade|sticky_grenade|stun_mine|springrazor|heart|hook|<power: blink far_reach possession displace foresight semblance ...>";
+        if(wheel_hand>=0) {std::lock_guard<std::mutex> l(wheel_test_m);wheel_test_hand=wheel_hand;wheel_test_decl=decl;wheel_test_pending.store(true,std::memory_order_release);return "wheel requested";}
         d2vr::NativeWeaponHands::Request r{};r.op=d2vr::NativeWeaponHands::Op::test_equip;r.decl=decl;
         return d2vr::NativeWeaponHands::request(r)?"equip requested":"equip queue full";}
     if(verb=="voltaic") { // test (sim, v145744, DOTO dual wield): which forearms carry the Voltaic Gun, as a wheel choice would set them
@@ -7825,6 +8483,10 @@ static std::string run_test_command(const std::string& line) {
         // v145764 (R3 G-b1): "voltaic bolt left|right <index>": entry <index> of the gun's ammo list (the entries the wheel offers) as that hand's wheel
         // choice; the reply names it. "voltaic bolts": both hands' current bolts and the list, as JSON.
         if(what=="bolts") {auto rd=&read_self;return d2vr::NativeRangedFire::bolts_report(image_base,rd);}
+        // v145826 (sim): "voltaic shift X Y Z": the right gun's shift (mm along its own axes) as build/voltaic-right-shift sets it, live
+        if(what=="shift") {std::array<float,3> v{};if(!(in>>v[0]>>v[1]>>v[2])) return "usage: voltaic shift X Y Z (mm, the right gun's own axes)";
+            for(unsigned k=0;k<3;++k) voltaic_right_shift_mm[k]=std::isfinite(v[k])?std::clamp(v[k],-80.f,80.f):0.f;
+            return "voltaic shift "+std::to_string(voltaic_right_shift_mm[0])+" "+std::to_string(voltaic_right_shift_mm[1])+" "+std::to_string(voltaic_right_shift_mm[2]);}
         if(what=="bolt") {std::string hand;int index=-1;in>>hand>>index;const int h=hand=="left"?0:hand=="right"?1:-1;if(h<0 || index<0) return "usage: voltaic bolt left|right <index>";
             auto rd=&read_self;const auto name=d2vr::NativeRangedFire::test_bolt(image_base,rd,static_cast<unsigned>(h),index);
             return name.empty()?"voltaic bolt: that hand shows no gun, or it offers no entry "+std::to_string(index):"voltaic bolt "+hand+" "+std::to_string(index)+": "+name;}
@@ -7842,6 +8504,11 @@ static std::string run_test_command(const std::string& line) {
     if(verb=="gadget") { // test (sim, v766): "gadget spawn stun_mine|spring_razor|grenade": a free pickup 20 cm under the right hand (NativeGadgetDrop
         // spawn_free: nothing leaves the inventory); status gadget_drop.stun_probe/razor_probe say whether its mine component started and its state.
         std::string op,what;in>>op>>what;using K=d2vr::NativeGadgetDrop::Kind;
+        // v145829 (sim): "gadget count": the inventory's mines and grenades (this game's kinds), to follow a stack through a test script
+        if(op=="records") {auto rd=&read_self;return d2vr::NativeGadgetDrop::records_report(image_base,rd);}   // v145830 (sim): every inventory record
+        if(op=="count") {auto rd=&read_self;
+            return "gadget count mines "+std::to_string(d2vr::NativeGadgetDrop::kind_count(image_base,rd,d2vr::gadget_drop::game_kind(K::stun_mine)))+
+                   " grenades "+std::to_string(d2vr::NativeGadgetDrop::kind_count(image_base,rd,d2vr::gadget_drop::game_kind(K::regular_grenade)));}
         const K k=what=="stun_mine"?K::stun_mine:what=="spring_razor"?K::spring_razor:what=="grenade"?K::regular_grenade:K::any;
         if(op!="spawn" || k==K::any) return "usage: gadget spawn stun_mine|spring_razor|grenade";
         d2vr::WorldTrackedPose hw{};{std::lock_guard<std::mutex> l(hand_state_mutex);hw=hand_world[1];}
@@ -8506,6 +9173,7 @@ void observe_eye_begin(void* view) noexcept {
         if(d2vr::ObjectMotion::held_mask.load(std::memory_order_relaxed) && d2vr::ObjectMotion::alternate()) publish_held_mask(); // v1183
         if(eye>=0 && arm_slip_fix) arm_snap_latch(frames.load());   // v1247: the rig frames of the Setup this render draws (first eye Begin since the Present; one-view frames too)
         if(eye==0 && image_skin_enabled && full_body_requested && tracked_arms_requested) {full_body.begin_image(frames.load());   // v861: the image this render draws
+            publish_hints();   // 2026-11-28: the hip/pouch hint icons on this image's pelvis
             publish_weapon_draw(address);   // v930: its held weapons, placed at their draws
             publish_voltaic_copy();   // v145799 (DOTO dual wield): the right forearm's Voltaic copy, from this render's forearm
             publish_voltaic_native();   // v145773 (DOTO): the left forearm's engine gun, from this render's forearm while its frame is not there (its shot)
@@ -9125,7 +9793,7 @@ static std::optional<d2vr::Vec3> body_world_point(std::uintptr_t body,UINT64 epo
 // Use query routed along its aim ray with the game's own Use reach (as the grip's gaze route does), so the game offers its own prompt and
 // Loot where it allows them; the grip's Use is withheld for that hand (no carry from where you point).
 static bool player_carrying();
-static d2vr::body_target::Tracker body_tracker{};
+static d2vr::body_target::Tracker body_tracker{};static bool body_prompt_part_anchor{};   // v1523 build/body-prompt-part-anchor: the prompt over the part under the hand (v1250)
 static std::vector<std::uintptr_t> body_scan_list,body_scan_found;static unsigned body_scan_cursor{};
 static struct BodyLos {std::uintptr_t body{};d2vr::body_target::Los los{};UINT64 tick{};} body_los{};
 static std::array<std::pair<d2vr::Vec3,UINT64>,2> body_aim_world{};   // the hands' game-world aim origins (interaction publish, render thread)
@@ -9183,8 +9851,12 @@ static void body_target_update(UINT64 now) {
             }
             if(live_body && live->owner==body) {o.palm=std::min(o.palm,0.);if(o.palm_side<0) o.palm_side=live->identity.side<2?static_cast<int>(live->identity.side):0;}
             o.los=body_los.body==body && now>=body_los.tick && now-body_los.tick<=bt::los_ttl_ms?body_los.los:bt::Los::unknown;
-            const int part=bt::keeps_palm(o)?o.palm_part:o.point_part;
-            const auto& at=part>=0 && static_cast<std::size_t>(part)<n?parts[static_cast<std::size_t>(part)].at:*origin;
+            // v1523 (user, D2 headset v1522: "the loot / carry prompt on a body flickers and jumps between its parts"; status body_prompt: 87 part
+            // switches in 29 s of targeting): ONE point per body, its parts' centroid, never the limb under the hand. build/body-prompt-part-anchor = v1250.
+            d2vr::Vec3 at=*origin;
+            if(body_prompt_part_anchor) {const int part=bt::keeps_palm(o)?o.palm_part:o.point_part;
+                if(part>=0 && static_cast<std::size_t>(part)<n) at=parts[static_cast<std::size_t>(part)].at;}
+            else if(n) {d2vr::Vec3 c{};for(std::size_t i=0;i<n;++i) c=c+parts[i].at;at=c*(1./static_cast<double>(n));}
             o.anchor={at.x,origin->y+bt::prompt_up_m,at.z};o.anchor_valid=true;
             if(o.point_gap<=bt::point_leave_tolerance_m && o.along<los_along && o.point_part>=0 && static_cast<std::size_t>(o.point_part)<n) {
                 los_along=o.along;los_want=body;los_part_world=world[static_cast<std::size_t>(o.point_part)];los_side=o.point_side;}
@@ -9926,7 +10598,9 @@ void publish_native_hud_art(UINT64 now) {
                     if(!head_ahead()) {fail();continue;}
                 } else {
                     point=*placed;if(!retained_npc)point.y+=.05;
-                    else {std::uint8_t body{};if(read_self(entry.owner+0xd1,&body,1) && !(body&0x28)) npc_near_gaze(point);}
+                    else {std::uint8_t body{};if(read_self(entry.owner+0xd1,&body,1) && !(body&0x28)) npc_near_gaze(point);
+                        // v1523: a body's prompt drawn by the game this frame stands where the cached art does (the tracker's one point per body)
+                        else if(!body_prompt_part_anchor && entry.owner==body_tracker.body && body_tracker.anchored && metadata.epoch==game_xr->pose_epoch()) point=body_tracker.anchor;}
                     if(const auto views=game_xr->tracking_views()) {
                         const d2vr::Vec3 head{((*views)[0].pose.position.x+(*views)[1].pose.position.x)*.5,
                             ((*views)[0].pose.position.y+(*views)[1].pose.position.y)*.5,((*views)[0].pose.position.z+(*views)[1].pose.position.z)*.5};
@@ -9948,7 +10622,18 @@ void publish_native_hud_art(UINT64 now) {
             const auto& frame=native_hud_world_frame;
             if(!target && !take) {
                 // No known object (some food/door prompts): never flat - show it ahead of the player instead.
-                if(!head_ahead()) {fail();continue;}
+                bool card=false;
+                if(slot==0 && foresight_card_anchor && d2vr::foresight_spirit.load(std::memory_order_relaxed) && frame.epoch==metadata.epoch) {
+                    d2vr::Vec3 cw{};UINT64 ct{};{std::lock_guard<std::mutex> l(crosshair_world_mutex);cw=crosshair_world;ct=crosshair_world_tick;}
+                    if(ct && now>=ct && now-ct<=150) if(const auto placed=d2vr::native_marker_world_point(cw,frame,metadata.epoch,frames.load()-1,now,now)) {
+                        point=*placed;point.y+=.25;
+                        if(const auto views=game_xr->tracking_views()) {
+                            const d2vr::Vec3 head{((*views)[0].pose.position.x+(*views)[1].pose.position.x)*.5,((*views)[0].pose.position.y+(*views)[1].pose.position.y)*.5,
+                                ((*views)[0].pose.position.z+(*views)[1].pose.position.z)*.5};
+                            art_width=stage_width(std::max(1.,d2vr::length(point-head)));card=true;++foresight_card_frames;}
+                    }
+                }
+                if(!card && !head_ahead()) {fail();continue;}
             } else {
             // NPC prompts (choke/kill, talk) sit at one stable place over the character's head, whichever path (hand ray, gaze,
             // takedown sensor) found it: switching anchors and target identities between paths made them jump and blink.
@@ -10749,8 +11434,19 @@ void prepare_head_view(void* view) noexcept {
                 const double smooth_t=static_cast<double>(smooth_now.QuadPart)/static_cast<double>(smooth_freq.QuadPart);
                 constexpr double units_per_metre=1.0; // game units per metre (1 today, as in every other anchor conversion here)
                 // v730 (user: the v721-v725 cutscene camera smoothing turned the boat ride over): back to the gameplay smoother for every frame
-                const auto smoothed=anchor_smoother.update({raw_anchor_position[0]/units_per_metre,raw_anchor_position[1]/units_per_metre,raw_anchor_position[2]/units_per_metre},
+                // 2026-11-27: the Foresight spirit's flight uses the velocity-tracking filter (FlightZFilter); both filters restart at each edge
+                // 2026-11-27 (headset v145808: "still unstable sometimes"): x and y too (the flight's wall repulsion and flutter move them), a shorter tau
+                static d2vr::FlightZFilter flight_z,flight_x{.10},flight_y{.10};static bool was_flying{};
+                const bool flying=flight_smoothing_enabled && d2vr::foresight_spirit.load(std::memory_order_relaxed);
+                if(flying!=was_flying) {anchor_smoother.reset();flight_z.reset();flight_x.reset();flight_y.reset();}
+                was_flying=flying;
+                auto smoothed=anchor_smoother.update({raw_anchor_position[0]/units_per_metre,raw_anchor_position[1]/units_per_metre,raw_anchor_position[2]/units_per_metre},
                     smooth_t-anchor_smooth_t,head_pose_epoch);
+                if(flying) {const double fdt=smooth_t-anchor_smooth_t;
+                    smoothed.z=flight_z.update(raw_anchor_position[2]/units_per_metre,fdt,head_pose_epoch);
+                    anchor_flight_xy={flight_x.update(raw_anchor_position[0]/units_per_metre,fdt,head_pose_epoch)*units_per_metre,
+                        flight_y.update(raw_anchor_position[1]/units_per_metre,fdt,head_pose_epoch)*units_per_metre};++flight_smooth_frames;}
+                anchor_flight_on=flying;
                 anchor_smooth_t=smooth_t;anchor_smooth_frame=frames.load();
                 anchor_smooth_z=std::isfinite(smoothed.z)?smoothed.z*units_per_metre:static_cast<double>(raw_anchor_position[2]);
                 if(cutscene_frame) { // v723 diagnostic: every cutscene frame's raw and held scene position (cutscene-anchor.csv, 40000 rows a session)
@@ -10767,6 +11463,8 @@ void prepare_head_view(void* view) noexcept {
                 }
             }
             source_anchor.position[2]=static_cast<float>(anchor_smooth_z);
+            if(anchor_flight_on && std::isfinite(anchor_flight_xy[0]) && std::isfinite(anchor_flight_xy[1])) {
+                source_anchor.position[0]=static_cast<float>(anchor_flight_xy[0]);source_anchor.position[1]=static_cast<float>(anchor_flight_xy[1]);}
         }
         const auto compensation=native_turning_requested?native_turning.head_compensation(game_xr->reference_epoch()):0;
         auto anchor_state=*body;
@@ -11283,6 +11981,7 @@ void prepare_head_view(void* view) noexcept {
                     const bool equip_changed=aim_equip_seen!=equip_revision;
                     if(equip_changed) {aim_smoother.reset();aim_equip_seen=equip_revision;}
                     if(!aim_hand || (attachment_pose_installed && (attachment_pose.cross_mask()&1u))) barrel_aim(left); // the native gun's barrel, on the hand it rides (dual wield: crossed)
+                    if constexpr(d2vr::game_traits::ranged_player_weapon_is_voltaic) if(left_forearm_gun.load()) voltaic_barrel(aim_hand,left);   // 2026-11-27: the forearm gun's barrel
                     aim_offset(left);smooth_aim(left,anchor,per_frame_target,game_xr->pose_epoch(),game_xr->reference_epoch());
                     {   // Very slight (<= 0.1 deg, 6 ms) micro-jitter filter on the one aim that shots, powers and the crosshair all read.
                         static d2vr::WeaponPoseStabilizer aim_filter;
@@ -11301,8 +12000,22 @@ void prepare_head_view(void* view) noexcept {
                     const auto copy_gate_out=d2vr::ranged_aim_gate(copy_gate);
                     if(copy_gate_out.shots || copy_gate_out.reticle) {
                         const auto& p=ca.pose;
-                        const auto copy_aim=d2vr::to_game_pose(d2vr::camera_relative_controller(
+                        auto copy_aim=d2vr::to_game_pose(d2vr::camera_relative_controller(
                             {{p.position.x,p.position.y,p.position.z},{p.orientation.x,p.orientation.y,p.orientation.z,p.orientation.w}},hand_centre,head_origin.position),head_origin,anchor,1.0);
+                        voltaic_barrel(cs,copy_aim);   // 2026-11-27: along the drawn gun's barrel on this forearm
+                        // v145821 (user, DOTO headset v145820: "the copied gun's crosshair still tremors a lot"): this aim was built raw (v145799) while the
+                        // native's goes through the One Euro aim smoother and the micro-jitter stabilizer; each copy now has its own of both (the
+                        // native's parameters), reset when slot 1 changes. Its ring and its shots read it. build/voltaic-copy-raw-aim = raw.
+                        if(!voltaic_copy_raw_aim && aim_smoothing_enabled) {
+                            static std::array<d2vr::WeaponPoseStabilizer,2> copy_stabilizer{};static std::array<std::uint64_t,2> copy_rev{~0ull,~0ull};
+                            const auto rev=left_aim_equip_revision.load(std::memory_order_acquire);
+                            if(copy_rev[cs]!=rev) {voltaic_copy_smoother[cs].reset();copy_stabilizer[cs].clear();copy_rev[cs]=rev;}
+                            d2vr::WorldTrackedPose frame{};frame.position={anchor.position[0],anchor.position[1],anchor.position[2]};
+                            for(unsigned axis=0;axis<3;++axis) frame.basis[axis]={anchor.basis[axis*3],anchor.basis[axis*3+1],anchor.basis[axis*3+2]};
+                            const auto us=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+                            copy_aim=voltaic_copy_smoother[cs].sample(copy_aim,frame,per_frame_target,game_xr->pose_epoch(),game_xr->reference_epoch(),us);
+                            if(const auto steady=copy_stabilizer[cs].sample(copy_aim,{body->camera,game_xr->pose_epoch(),game_xr->reference_epoch(),static_cast<std::uint32_t>(body->camera_identity.generation),0},us,true)) copy_aim=*steady;
+                        }
                         std::lock_guard<std::mutex> l(voltaic_aim_mutex);
                         if(copy_gate_out.reticle) {voltaic_copy_ring_aim[cs]=copy_aim;voltaic_copy_ring_tick[cs]=GetTickCount64();}   // G-c5: the ring does not wait for the 500 ms sword-swing clearance
                         if(copy_gate_out.shots) {voltaic_copy_aim[cs]=copy_aim;voltaic_copy_aim_tick[cs]=GetTickCount64();voltaic_stats[7].fetch_add(1,std::memory_order_relaxed);}
@@ -11326,7 +12039,10 @@ void prepare_head_view(void* view) noexcept {
                     // Task 11 (DOTO Displace): the hand also owns the aim for as long as the Swapper's native aim is up (power+0xa4, observer), so the
                     // marker follows the hand through the whole aim, not only while the trigger is above .1 (+400 ms).
                     if((aim_hand?game_xr->controller_input.right_trigger:game_xr->controller_input.left_trigger)>=.1f ||
-                       (d2vr::game_traits::power_swapper_vtable && d2vr::NativePowerObserver::latest().swapper_aiming)) {hand_aim_until=now_g+400;left_aim_wanted=true;}
+                       (d2vr::game_traits::power_swapper_vtable && d2vr::NativePowerObserver::latest().swapper_aiming) ||
+                       // 2026-11-27 (user, DOTO: "in Foresight follow my left-hand crosshair to place Displace markers and mark enemies"): the spirit
+                       // aims with the hand; Mark (the game's Use query) and the Displace marker read the camera aim block this publishes
+                       (foresight_buttons && d2vr::foresight_spirit.load(std::memory_order_relaxed))) {hand_aim_until=now_g+400;left_aim_wanted=true;}
                     return native_left_aim_requested && now_g>=hand_aim_until;}()) {
                 ++gaze_takedown_frames;native_gameplay_aim_trace.clear();if(native_blink_aim_installed) native_blink_aim.clear();
                 // Publish the head itself (not "clear"): released, the camera kept the last written pitch (e.g. the holster's
@@ -11388,14 +12104,14 @@ void prepare_head_view(void* view) noexcept {
                 // turned with the pelvis, not the head: the body yaw lags the head, and looking down at the hip swung a head-left
                 // offset into the thigh (headset v447: "rendered in the leg"). The pelvis joint's horizontal axis nearest the head's
                 // left is the body's left.
-                static d2vr::Vec3 hip_at{},hip_left{};static UINT64 hip_at_tick{},hip_at_epoch{};static std::uintptr_t hip_player{};static d2vr::Vec3 hip_at_root{};static bool hip_at_root_ok{};
+                static d2vr::Vec3 hip_at{},hip_left{},hip_pelvis{};static UINT64 hip_at_tick{},hip_at_epoch{};static std::uintptr_t hip_player{};static d2vr::Vec3 hip_at_root{};static bool hip_at_root_ok{};
                 const auto hip_now=GetTickCount64();
                 if(hip_at_epoch!=game_xr->pose_epoch() || hip_player!=body->player) hip_at_tick=0;
                 hip_at_epoch=game_xr->pose_epoch();hip_player=body->player;
                 bool hip_fresh_now=false;d2vr::Vec3 hip_drawn_root{};
                 if(const auto solved=full_body.diagnostic();solved.body_valid && solved.output_age_seconds<.25 && d2vr::finite(solved.pelvis.p)) {
                     auto body_left=solved.pelvis_left;body_left.z=0;const double body_left_length=d2vr::length(body_left);
-                    if(body_left_length>.5) {hip_left=body_left*(1/body_left_length);hip_at=solved.pelvis.p+hip_left*.21+down*.05;hip_at_tick=hip_now;
+                    if(body_left_length>.5) {hip_left=body_left*(1/body_left_length);hip_at=solved.pelvis.p+hip_left*.21+down*.05;hip_at_tick=hip_now;hip_pelvis=solved.pelvis.p;
                         hip_drawn_root=solved.body_frame.rigid.p;hip_fresh_now=d2vr::finite(hip_drawn_root);hip_at_root=hip_drawn_root;hip_at_root_ok=hip_fresh_now;}   // the model frame this body was uploaded with: its root
                 }
                 {   // 2026-11-26 the holstered gun's steadiness: the copy's placement drawn with this body against the hip of this body. The game thread
@@ -11419,19 +12135,62 @@ void prepare_head_view(void* view) noexcept {
                     }
                 }
                 const bool hip_valid=hip_at_tick && hip_now>=hip_at_tick && hip_now-hip_at_tick<=250;
-                auto at=hip_at;if(hip_valid) {left=hip_left;f=d2vr::cross(left,{0,0,1});}
+                auto at=hip_at;if(hip_valid) {left=hip_left;f=d2vr::cross(left,{0,0,1});if(active_hip_side()==1u) at=at-left*.42;}   // the right hip: mirrored across the pelvis
                 auto barrel=f*.2+down*.98;barrel=barrel*(1/d2vr::length(barrel));const auto up=d2vr::cross(barrel,left);
                 bool empty_left{};{std::lock_guard<std::mutex> l(hand_state_mutex);empty_left=(hand_weapon_bits&1u)==0;}
                 const auto fl3=[](double v){return static_cast<float>(v);};
                 {std::lock_guard<std::mutex> hip_lock(hand_state_mutex);
                     hip_xr_position=hip_valid?std::optional<d2vr::Vec3>{d2vr::world_to_xr_controller(at,head_origin,hands.head_anchor,1.0,hand_centre,head_origin.position)}:std::nullopt;
+                    for(unsigned s=0;s<2;++s) hip_xr_side[s]=hip_valid?std::optional<d2vr::Vec3>{d2vr::world_to_xr_controller(s?hip_at-hip_left*.42:hip_at,head_origin,hands.head_anchor,1.0,hand_centre,head_origin.position)}:std::nullopt;
                     hip_pose_tick=hip_now;hip_pose_epoch=game_xr->pose_epoch();}
                 {   // the holster / pouch hint: the controls thread's world place, into XR local space with the same mapping as the hip
                     std::array<std::optional<d2vr::HolsterHint>,2> hints{};
                     {std::lock_guard<std::mutex> l(hand_state_mutex);if(holster_hint_world_tick && hip_now-holster_hint_world_tick<=200) hints=holster_hint_world;}
+                    static d2vr::Vec3 hint_last_root{};
+                    const bool hint_walking=hip_fresh_now && d2vr::finite(hint_last_root) && d2vr::length(hip_drawn_root-hint_last_root)>.005;   // > 5 mm a frame
+                    if(hip_fresh_now) hint_last_root=hip_drawn_root;
+                    player_walking_now.store(hint_walking,std::memory_order_relaxed);
+                    // 2026-11-27 (user, headset v1512: "the hint icons do not follow the body hips, they lag behind"): a hip or pouch hint stands on the
+                    // DRAWN pelvis (this frame's image), not the controls thread's latched tick frame
+                    // v1514 (user, headset v1513: "the icons still lag behind when I walk"): this runs at Setup entry for the NEXT frame, before its image
+                    // exists, so image_pelvis(frames) fell back to the previous frame's pelvis every time, mapped with this Setup's anchor: one frame of
+                    // the walk behind. The pelvis of the solve this Setup uploads (the hip gun's own source) belongs to the same frame as the mapping.
+                    std::optional<std::pair<d2vr::Vec3,d2vr::Vec3>> hint_pel;
+                    if(hip_fresh_now) hint_pel=std::pair<d2vr::Vec3,d2vr::Vec3>{hip_pelvis,hip_left};
+                    else {hint_pel=full_body.image_pelvis(frames.load());if(!hint_pel) hint_pel=full_body.image_pelvis(frames.load()-1);}
+                    // v1516 (user, headset v1515: "the icons still lag behind when walking"): that pelvis sits on the root its body was UPLOADED with; this
+                    // Setup's anchor (the camera, and the XR mapping below) rides the player's model frame as read now. Walking, the two roots differ by a
+                    // frame's step or more, which the mapping turned into a lag. The pelvis is moved by the root's motion since its upload.
+                    if(hip_fresh_now && hint_pel && hint_root_follow) if(const auto root_binding=arm_binding_cache.load()) {
+                        std::array<float,15> anchor_root{};
+                        if(const auto body_model=d2vr::rig::value<std::uintptr_t>(read_self,root_binding->arms[0].player+0xf0);
+                           body_model && d2vr::rig::pointer(*body_model) && read_self(*body_model+0x1860,anchor_root.data(),sizeof(anchor_root))) try {
+                            const auto step=d2vr::fullbody::frame_of(anchor_root).rigid.p-hip_drawn_root;
+                            if(d2vr::finite(step) && d2vr::length(step)<1.) {hint_pel->first=hint_pel->first+step;hint_root_shifts.fetch_add(1,std::memory_order_relaxed);
+                                const float mm=static_cast<float>(d2vr::length(step)*1000);if(mm>hint_root_shift_max_mm.load(std::memory_order_relaxed)) hint_root_shift_max_mm.store(mm,std::memory_order_relaxed);}
+                        } catch(...) {}
+                    }
+                    // 2026-11-28: with the render's image solve, the hints are published at that render's begin on its drawn pelvis (publish_hints);
+                    // this Setup only keeps them, with its mapping and its own pelvis (the fallback, and the measure of what the draw fixes)
+                    const bool hints_at_draw=hint_place_at_draw && image_skin_enabled && full_body_requested && tracked_arms_requested;
+                    bool hints_here=!hints_at_draw;
+                    if(hints_at_draw) {std::lock_guard<std::mutex> l(hint_stash_m);
+                        if(hint_stash.valid) {hints_here=true;hint_setup_fallbacks.fetch_add(1,std::memory_order_relaxed);}   // no render took the last ones: this Setup shows its own
+                        hint_stash.world=hints;hint_stash.origin=head_origin;hint_stash.anchor=hands.head_anchor;hint_stash.head=hand_centre;
+                        hint_stash.setup_pel=hint_pel;hint_stash.walking=hint_walking;hint_stash.valid=true;
+                        // 2026-11-28: the body model's frame as this Setup reads it, with this Setup's mapping (publish_hints: hints from one tick)
+                        const std::uintptr_t stash_model=image_skin_slots[2].model.load(std::memory_order_relaxed);
+                        hint_stash.root_ok=stash_model && read_self(stash_model+0x1860,hint_stash.root.data(),sizeof hint_stash.root);}
                     for(auto& h:hints) if(h) {
+                        using P=d2vr::HolsterPlace;
+                        if(hint_pel && (h->place==P::hip_left || h->place==P::hip_right || h->place==P::pouch_left || h->place==P::pouch_right)) {
+                            const auto& off=holster_config.places[static_cast<std::size_t>(h->place)].offset;const d2vr::Vec3 hup{0,0,1};
+                            const auto hleft=hint_pel->second,hfwd=d2vr::cross(hleft,hup);
+                            const double sgn=h->place==P::hip_right || h->place==P::pouch_right?-1.:1.;
+                            h->centre=hint_pel->first+hfwd*off.x+hleft*(sgn*off.y)+hup*off.z;
+                        }
                         if(const auto xr=d2vr::world_to_xr_controller(h->centre,head_origin,hands.head_anchor,1.0,hand_centre,head_origin.position)) h->centre=*xr;else h.reset();}
-                    game_xr->holster_hints(hints);
+                    if(hints_here) game_xr->holster_hints(hints);
                 }
                 d2vr::NativeWeaponHands::Hip hip_request{hip_valid && hip_loaded && empty_left && !left_gun_model.load() && game_logic_mask()==2,hip_kind.load(),hip_owner.load(),
                     {fl3(at.x),fl3(at.y),fl3(at.z)},{fl3(barrel.x),fl3(barrel.y),fl3(barrel.z),fl3(left.x),fl3(left.y),fl3(left.z),fl3(up.x),fl3(up.y),fl3(up.z)},GetTickCount64(),std::nullopt};
@@ -11442,6 +12201,17 @@ void prepare_head_view(void* view) noexcept {
                 if(hip_valid && hip_at_root_ok && !legacy_hip_root) {hip_request.root={fl3(hip_at_root.x),fl3(hip_at_root.y),fl3(hip_at_root.z)};hip_request.root_valid=true;}
                 else if(const auto drawn_root=render_player_root()) {hip_request.root={fl3(drawn_root->x),fl3(drawn_root->y),fl3(drawn_root->z)};hip_request.root_valid=true;}   // the copy is carried from this root (service_hip)
                 hip_shown_last=hip_request.show;hip_shown_tick=GetTickCount64();
+                if(hip_valid) {   // each body place's pose from the pelvis of this solve: the hips for a parked copy (2026-11-27), the belt pouches for the belt gadget
+                    // 2026-11-28: all four from body_place_pose, the function the draw-time targets use (publish_weapon_draw). Pouches, v1530: rows out of
+                    // the body (pelvis axis -> pouch, level) / along it / up: the belt item rests on the body there (held_copy::rest_on_body), never half inside it
+                    const d2vr::Vec3 pelvis=hip_at-hip_left*.21-down*.05;
+                    const auto& po=holster_config.places[static_cast<std::size_t>(d2vr::HolsterPlace::pouch_left)].offset;
+                    for(unsigned s=0;s<4;++s) {
+                        const auto bp=body_place_pose(pelvis,hip_left,static_cast<int>(s),{po.x,po.y,po.z});
+                        const std::array<float,9> rows{fl3(bp.basis[0].x),fl3(bp.basis[0].y),fl3(bp.basis[0].z),fl3(bp.basis[1].x),fl3(bp.basis[1].y),fl3(bp.basis[1].z),
+                            fl3(bp.basis[2].x),fl3(bp.basis[2].y),fl3(bp.basis[2].z)};
+                        d2vr::NativeWeaponHands::park_pose(s,{fl3(bp.position.x),fl3(bp.position.y),fl3(bp.position.z)},rows,hip_request.root,hip_request.root_valid);}
+                }
                 d2vr::NativeWeaponHands::hip(hip_request);
             }
             // Native ownership of the arms (C9: the hand clamp yields to authored animations), known before the hands are drawn.
@@ -11471,6 +12241,8 @@ void prepare_head_view(void* view) noexcept {
                 raw_grips=hands.grips; // the tracked poses, before the palm offset and before world collision moves the drawn hands
                 {   unsigned steady_bits{};{std::lock_guard<std::mutex> l(hand_state_mutex);
                         if(hand_state_tick && GetTickCount64()-hand_state_tick<=300) steady_bits=hand_loadout_bits(hand_weapon_bits);}
+                    steady_bits|=voltaic_arms_now.load(std::memory_order_relaxed)&3u;   // 2026-11-27 (user, DOTO): a forearm Voltaic (Billie's or a copy) is steadied too
+                    warp_steady_bits=steady_bits&hands.hands;   // v1534: these grips are drawn through the steadying filter
                     for(unsigned side=0;side<2;++side) if(hands.hands&(1u<<side))
                         steady_weapon_grip(side,(steady_bits>>side)&1u,hands.grips[side],anchor,frames.load(),game_xr->pose_epoch(),game_xr->reference_epoch());}
                 {   // G5/C6/C12: the controller's grip origin is not the palm. Move it onto the palm for the clamp, the reach clamp, the arm IK and the
@@ -11487,6 +12259,27 @@ void prepare_head_view(void* view) noexcept {
                     for(unsigned side=0;side<2;++side){const double tilt=palm_tilt[side].update(((occupied>>side)&1u)!=0,palm_dt);if(!(hands.hands&(1u<<side)))continue;try{
                         hands.grips[side]=d2vr::apply_palm_offset(hands.grips[side],game_xr->palm_offset(side),tilt);
                     }catch(...){}}
+                }
+                if(gun_recoil_enabled) {   // 2026-11-28 gun recoil: the player's own native shot since the last publication kicks the gun hand; every kick moves its target
+                    static std::uint64_t shot_seen{};static double native_kick_at{};
+                    if(const auto seq=d2vr::NativeShotAim::shot_seq.load(std::memory_order_acquire);seq!=shot_seen) {
+                        shot_seen=seq;
+                        const auto w=d2vr::NativeShotAim::shot_weapon.load(std::memory_order_relaxed);auto rd=&read_self;
+                        const bool voltaic=d2vr::game_traits::ranged_player_weapon_is_voltaic;
+                        const std::uintptr_t pistol=voltaic?0:d2vr::NativeWeaponHands::player_weapon(image_base,rd,false),xbow=d2vr::NativeWeaponHands::player_weapon(image_base,rd,true);
+                        const double now_k=gun_clock();
+                        if(w && (w==pistol || w==xbow) && now_k-native_kick_at>.06) {   // one kick per shot (a multi-target launch calls once per target)
+                            native_kick_at=now_k;const unsigned charge=d2vr::NativeShotAim::shot_charge.load(std::memory_order_relaxed);
+                            const auto& k=voltaic?((charge&2u)?d2vr::gun_recoil::voltaic_overcharged:(charge&1u)?d2vr::gun_recoil::voltaic_charged:d2vr::gun_recoil::voltaic):
+                                w==pistol?d2vr::gun_recoil::pistol:d2vr::gun_recoil::crossbow;
+                            const unsigned gun_hand=(voltaic_pinned()?voltaic_native_hand:slot1_arm_now())&1u;
+                            gun_kick(gun_hand,k,true);game_xr->pulse(gun_hand,k.haptic_amp,k.haptic_s);   // native shots had no pulse
+                        }
+                    }
+                    std::lock_guard<std::mutex> l(gun_recoil_mutex);const double now_r=gun_clock();warp_kick_bits=0;
+                    for(unsigned side=0;side<2;++side) if(hands.hands&(1u<<side)) {
+                        if(gun_recoil_state[side].value(now_r)>0) warp_kick_bits|=1u<<side;   // v1534: kicked off the controller
+                        hands.grips[side]=gun_recoil_state[side].apply(hands.grips[side],now_r);}
                 }
                 palm_grips=hands.grips; // the calibrated palms: the clamp's input (C9: drawn hand, reach clamp, arm IK and drawn weapon read these)
                 if(controller_aim_requested && physical_grab_requested && !authored_camera && game_logic_mask()==2) {
@@ -11559,6 +12352,8 @@ void prepare_head_view(void* view) noexcept {
                         gun_drawn_frame[side]=gun_frame;
                         const d2vr::Vec3 barrel_axis=gun_frame?gun_frame->basis[0]:d2vr::sword_blade_axis(g,sword_side && reverse_sword);
                         const d2vr::Vec3 barrel_offset=gun_frame?gun_frame->position-g.position:blade_offset;
+                        if(armed) {drawn_weapon_line[side]=d2vr::weapon_line_local(g,g.position+barrel_offset,barrel_axis,sword_side?sword_blade_length:shape[2],sword_side?sword_blade_body_radius:shape[3],sword_side);drawn_weapon_tick[side]=GetTickCount64();}
+                        else drawn_weapon_tick[side]=0;
                         // This frame's weapon-segment (slot 1) and, with build/no-hand-clamp only, hand (slot 0) surfaces. With the hand clamp the
                         // query is the blade's alone (slot 1); the pre-clamp path asks the palm first (slot 0), then the blade.
                         std::optional<d2vr::CollisionHit> blade_hit,palm_hit;unsigned slot=hand_clamp_enabled?1u:0u;
@@ -11914,8 +12709,16 @@ void prepare_head_view(void* view) noexcept {
                                     if(legacy_sword_contact && !rear_side) ++d2vr::NativeInteractionAim::stealth_reject_[0];
                                 }
                                 // TODO(near-pass assist): a stealth contact that only just misses the guard (blade passes within a hand span) could still count.
+                                // 2026-11-27 (user, both games: "the hit lands 0.2-0.3 s after the blade"; native-combat.csv: a calm first touch was dropped on the
+                                // game thread yet committed the once-per-swing gate, so the cut that followed waited out SwordHitGate's 450 ms, 172-422 ms late): a
+                                // calm (stealth-only) contact no longer spends the swing; it is queued at most every 100 ms per entity. build/legacy-calm-gate = old.
+                                static std::uintptr_t calm_entity{};static UINT64 calm_at{};
+                                const bool calm_contact=owned_contact && owned_contact->stealth_only && !legacy_sword_contact && !legacy_calm_gate;
+                                if(calm_contact && contact->entity==calm_entity && now>=calm_at && now-calm_at<100) owned_contact.reset();
                                 if(owned_contact && d2vr::NativeInteractionAim::request_sword_contact(*owned_contact)) {
-                                    sword_hit_gate.commit(contact->entity,now);++contact_gates[7];
+                                    if(calm_contact) {calm_entity=contact->entity;calm_at=now;++calm_contacts_ungated;}
+                                    else sword_hit_gate.commit(contact->entity,now);
+                                    ++contact_gates[7];
                                     if(legacy_sword_contact && d2vr::arms_native_attack(owned_contact->stealth_strike,owned_contact->stealth_only,owned_contact->native_offer_victim,d2vr::NativeInteractionAim::stealth_enabled_.load())) contact_attack_tick=now;
                                     // Hit height above the guard's feet (entity +0x300 is the origin at the feet; z is up): leg < 0.9 m, torso to 1.5 m, head above.
                                     if(std::isfinite(npc_at[2])) {const float h=f(q.z)-npc_at[2];++d2vr::NativeInteractionAim::hit_height_[h<.9f?0:h<=1.5f?1:2];}
@@ -12128,7 +12931,9 @@ void prepare_head_view(void* view) noexcept {
                         const auto v=hdt>1e-4 && hdt<.1?(gp.position-hwc_last[side])*(1./hdt):d2vr::Vec3{};hwc_last[side]=gp.position;
                         h.part[0]={gp.position,gp.position,.045};h.vel[0]=v;h.vel[1]=v;
                         const bool sword_here=side==sword_arm_now() && ((hwc_armed>>side)&1u) && !native_grab.holding(side);
-                        if(sword_here) {h.has_weapon=h.weapon_is_blade=true;h.part[1]={gp.position,gp.position+d2vr::sword_blade_axis(gp,reverse_sword)*sword_blade_length,sword_blade_body_radius};}
+                        if(((hwc_armed>>side)&1u) && !native_grab.holding(side) && drawn_weapon_tick[side] && hwc_now-drawn_weapon_tick[side]<=100) {   // the sweep's weapon: a copy's too
+                            const auto& wl=drawn_weapon_line[side];h.has_weapon=true;h.weapon_is_blade=wl.blade;h.part[1]=d2vr::weapon_capsule(gp,wl);
+                        } else if(sword_here) {h.has_weapon=h.weapon_is_blade=true;h.part[1]={gp.position,gp.position+d2vr::sword_blade_axis(gp,reverse_sword)*sword_blade_length,sword_blade_body_radius};}
                         // v1065: a gun is its barrel too - the drawn gun frame this frame's weapon sweep read (authored_gun_frame), the gun shape's length
                         // and radius - so the other hand and a sword meet the barrel the player sees, not only the hand holding it.
                         else if(((hwc_armed>>side)&1u) && gun_drawn_frame[side] && !native_grab.holding(side)) {
@@ -12136,11 +12941,14 @@ void prepare_head_view(void* view) noexcept {
                             h.has_weapon=true;h.weapon_is_blade=false;h.part[1]={gf.position,gf.position+d2vr::unit(gf.basis[0])*shape[2],shape[3]};
                         }
                     }
-                    const auto r=hwc.update(hs,hdt);
+                    if(weapon_pair_enabled) for(unsigned side=0;side<2;++side) if(hs[side].has_forearm && ((voltaic_arms_now.load(std::memory_order_relaxed)>>side)&1u)) {   // DOTO: the Voltaic worn on it
+                        hs[side].forearm.radius=voltaic_body_radius;hs[side].forearm_weapon=true;}
+                    const auto r=hwc.update(hs,hdt,weapon_pair_enabled);
                     if(r.contact && r.forearm) {++forearm_contact_frames;const double mm=r.depth*1000;if(mm>forearm_contact_max_mm.load()) forearm_contact_max_mm.store(mm);}
+                    if(r.contact && r.weapons) ++weapon_pair_frames;
                     for(unsigned side=0;side<2;++side) hands.grips[side].position=hands.grips[side].position+r.correction[side];
                     if(r.event) {const float a=r.event->clash?.9f:std::clamp(static_cast<float>(.2+.15*r.event->rel_speed),.2f,.6f);
-                        game_xr->pulse(0,a,r.event->clash?.06f:.025f);game_xr->pulse(1,a,r.event->clash?.06f:.025f);++(r.event->clash?hand_weapon_clashes:hand_weapon_contacts);}
+                        game_xr->pulse(0,a,r.event->clash?.06f:.025f);game_xr->pulse(1,a,r.event->clash?.06f:.025f);++(r.event->clash?hand_weapon_clashes:hand_weapon_contacts);if(player_walking_now.load(std::memory_order_relaxed)) ++hand_weapon_events_walking;}
                 }
                 // B16 part 2 (fix round 1 ruling): a capped motor hold follows the DRAWN hand: the controller moved toward the hand body by B15's body_weight
                 // (1 while B15 draws the body: contact within 0.10/0.12 m or agreement within 0.02 m; ramped over its 0.15 s blend; 0 in free air): no weight,
@@ -12464,6 +13272,21 @@ void prepare_head_view(void* view) noexcept {
                                 if(const auto hit=d2vr::NativeInteractionAim::weapon_hit(side,slot,fk_now); hit && hit->entity) hit_entities[hit_count++]=hit->entity;
                             if(hit_count) native_interaction_aim.add_probe_hints(static_cast<int>(side),hit_entities.data(),hit_count,GetTickCount64());
                         }
+                        // 2026-11-28 (docs/hand-pair-collision.md): the other hand's palm, its drawn fingers and its held weapon are shapes like any other
+                        // (the reference mod's hands_meet): last frame's drawn turns; a weapon fist or a game-animated hand gives its palm (and weapon) alone
+                        if(finger_other_hand_enabled && tracked && !(hands.native_hands>>side&1u) && !(hands.native_hands>>(side^1u)&1u)) {
+                            const unsigned o=side^1u;
+                            if(finger_geometry[o] && (hands.hands>>o&1u)) {
+                                const bool own_fingers=finger_turn_last_valid[o] && !((fk_weapon_bits>>o)&1u);
+                                const auto* turns=own_fingers?&finger_turn_last[o]:nullptr;
+                                std::optional<d2vr::HwcCapsule> weapon;
+                                if(((fk_weapon_bits>>o)&1u) && drawn_weapon_tick[o] && fk_now-drawn_weapon_tick[o]<=100) weapon=d2vr::weapon_capsule(hands.grips[o],drawn_weapon_line[o]);
+                                const unsigned before=count;
+                                count=d2vr::rig::add_other_hand_shapes(*finger_geometry[o],drawn_palm_frame(o,hands.grips[o]),turns,weapon?&*weapon:nullptr,palm.position,
+                                    shapes.data(),kinds.data(),count,d2vr::rig::max_contact_shapes);
+                                finger_other_hand_shapes[side].fetch_add(count-before,std::memory_order_relaxed);
+                            }
+                        }
                         fk_shapes+=count;finger_route_hold[side].store(tracked && holding);
                         auto contact=d2vr::rig::free_curls();std::array<float,5> touch_wants{};bool touch_curl=false;
                         if(tracked) {
@@ -12540,7 +13363,7 @@ void prepare_head_view(void* view) noexcept {
                                 finger_timing_on?d2vr::rig::finger_pose_close_time:0.,finger_timing_on?d2vr::rig::finger_pose_max_rate:0.);   // G8: quick into a bend, out at pose_smooth, <= 6 rad/s
                             if(free_hand && finger_put_out_enabled) {   // G1 (the reference mod's put-out): the eased finger never lies deeper in a probe shape than the solve allowed
                                 std::array<d2vr::rig::HeldShape,d2vr::rig::max_contact_shapes> probe{};unsigned probe_n=0;
-                                for(unsigned i=0;i<count && probe_n<probe.size();++i) if(kinds[i] && std::strcmp(kinds[i],"probe")==0) probe[probe_n++]=shapes[i];
+                                for(unsigned i=0;i<count && probe_n<probe.size();++i) if(kinds[i] && (std::strcmp(kinds[i],"probe")==0 || std::strcmp(kinds[i],"hand")==0)) probe[probe_n++]=shapes[i];
                                 if(probe_n) if(const auto moved=finger_pose_filter[side].put_out(*geometry,palm,probe.data(),probe_n,put_target)) {
                                     finger_turn[side]=finger_pose_filter[side].turn;finger_put_outs[side].fetch_add(moved,std::memory_order_relaxed);}
                             }
@@ -12643,7 +13466,7 @@ void prepare_head_view(void* view) noexcept {
                         std::optional<d2vr::rig::HandGeometry> geometry;
                         if(snapshot) try {
                             const auto& b=snapshot->bindings[side];
-                            geometry=d2vr::rig::hand_geometry(b.fingers.open,b.parents,b.finger_chains,b.palm,b.chain.wrist,b.bind_grip);
+                            geometry=d2vr::rig::hand_geometry(b.fingers.open,b.parents,b.finger_chains,b.palm,b.chain.wrist,b.bind_grip,legacy_finger_rest?d2vr::rig::no_rest_pose:side);
                         } catch(const std::invalid_argument&) {}
                         solid_hands.set_geometry(side,geometry);
                     }
@@ -12723,6 +13546,9 @@ void prepare_head_view(void* view) noexcept {
                 std::lock_guard<std::mutex> l(spacewarp_weapons_mutex);spacewarp_weapons=bodies;
             }
             warp_grips=hands.grips;warp_grip_bits=hands.hands; // v802: the hands as drawn this frame (stale-eye warp: did they hold still?)
+            warp_drawn_bits=0;   // v1534: drawn off the controller: the filter, the kick, or the clamp moved the drawn hand > 5 mm from its palm target
+            for(unsigned side=0;side<2;++side) if(hands.hands>>side&1u)
+                if(((warp_steady_bits|warp_kick_bits)>>side&1u) || d2vr::length(hands.grips[side].position-palm_grips[side].position)>.005) warp_drawn_bits|=1u<<side;
             if(d2vr::sim_pose_hold::on.load()) {std::lock_guard<std::mutex> l(hand_stages_mutex);auto& st=hand_stage_slot(alt_display); // v1193 diagnostic
                 for(unsigned side=0;side<2;++side) st.hand[side][5]=hands.grips[side].position;st.head_origin=head_origin.position;st.hand_centre=hand_centre;st.centre=centre;}
             if(hand_trace.on && hand_trace.rows<60000) try { // v1196: one row per hand (the chain of this Setup), then cleared
@@ -13097,6 +13923,8 @@ void prepare_head_view(void* view) noexcept {
             if(mono && alt_eye<0) game_xr->eye_reticle(reticle_eye^1u,empty_reticle);
             if(aim && aim->current({body->player,body->camera,body->camera_identity.generation},per_frame_target,game_xr->pose_epoch(),game_xr->reference_epoch())) {
                 const auto target=aim->target(crosshair_distance_m);
+                if(per_frame) {std::lock_guard<std::mutex> l(crosshair_world_mutex);const auto now_cw=GetTickCount64();   // eased 30 % a frame; a gap or a 3 m jump restarts it
+                    crosshair_world=crosshair_world_tick && now_cw-crosshair_world_tick<=200 && d2vr::length(target-crosshair_world)<3.?crosshair_world+(target-crosshair_world)*.3:target;crosshair_world_tick=now_cw;}
                 const auto d=target-world.position;
                 const double depth=d2vr::dot(d,world.basis[0]);
                 if(depth>.1) {
@@ -13196,7 +14024,7 @@ void prepare_head_view(void* view) noexcept {
             const int logical_eye=alt_eye>=0?alt_eye:eye;
             const XrView recorded=game_xr->rendered_view(static_cast<UINT>(logical_eye),{render_fov.left,render_fov.right,render_fov.up,render_fov.down},cant?&rendered_orientation:nullptr);
             alt_pending.record(alt_display,logical_eye,recorded,game_xr->pose_epoch(),game_xr->tracking_prediction_time(),game_xr->locate_cpu_time());
-            if(!authored_camera) alt_cameras.record(alt_display,logical_eye,{world,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms},game_xr->pose_epoch(),0,0); // v796: the camera it renders (v802: and the hands)
+            if(!authored_camera) alt_cameras.record(alt_display,logical_eye,{world,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms,warp_drawn_bits},game_xr->pose_epoch(),0,0); // v796: the camera it renders (v802: and the hands)
             std::optional<d2vr::WarpPlaySpace> play; // v1184: the play space of this Setup (same for the companion: one head pose, one play space)
             if(!authored_camera) try {play=d2vr::warp_play_space(d2vr::to_game_pose({head_origin.position,{0,0,0,1}},head_origin,anchor,1.0),warp_grips,warp_grip_bits);} catch(...) {}
             if(play) alt_play.record(alt_display,logical_eye,*play,game_xr->pose_epoch(),0,0);
@@ -13222,7 +14050,7 @@ void prepare_head_view(void* view) noexcept {
                     if(!authored_camera) { // v796: that eye's game camera at this Setup (its own pupil and rendered orientation)
                         const auto& o=companion->pose.orientation;const d2vr::Vec3 other_pupil{v.pose.position.x,v.pose.position.y,v.pose.position.z};
                         const auto target_pose=d2vr::to_game_pose({head_origin.position+head_offset+(other_pupil-centre),{o.x,o.y,o.z,o.w}},head_origin,anchor,1.0);
-                        alt_cameras.record_companion(alt_display,static_cast<int>(other),{target_pose,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms});
+                        alt_cameras.record_companion(alt_display,static_cast<int>(other),{target_pose,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms,warp_drawn_bits});
                         if(rig_target_knob) {const auto& f=companion->fov; // v1190: the rig target's cameras (E is made at the end of Setup)
                             rig_target_pending={true,world,target_pose,std::tan(f.angleLeft),std::tan(f.angleRight),std::tan(f.angleUp),std::tan(f.angleDown),logical_eye};}
                         if(play) alt_play.record_companion(alt_display,static_cast<int>(other),*play);
@@ -13239,7 +14067,7 @@ void prepare_head_view(void* view) noexcept {
                 if(mono) recorded.pose.position=xr_eye.pose.position;
                 alt_pending.record(alt_display,static_cast<int>(sync_eye),recorded,game_xr->pose_epoch(),game_xr->tracking_prediction_time(),game_xr->locate_cpu_time());
                 if(spacewarp_knob && !mono && !authored_camera) // spacewarp: the game camera this eye renders (and the drawn hands), for its frame in between
-                    alt_cameras.record(alt_display,static_cast<int>(sync_eye),{world,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms},game_xr->pose_epoch(),0,0);
+                    alt_cameras.record(alt_display,static_cast<int>(sync_eye),{world,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms,warp_drawn_bits},game_xr->pose_epoch(),0,0);
                 if(alt_pose_trace_on()) alt_pose_trace_setup(alt_display,static_cast<int>(sync_eye),recorded,position,basis);
             }
         } else if(mono) { // the one image serves both projection layers: same centre pose, same (union) FOV, so rendered_mask_ reaches 3
@@ -14021,7 +14849,8 @@ std::string feedback_status_json() {    std::ostringstream out;
                << ",\"layer_pose_sync\":{\"enabled\":" << (layer_pose_sync_on()?"true":"false") << ",\"synced\":" << layer_pose_synced.load() << ",\"fallbacks\":" << layer_pose_sync_fallbacks.load() << '}'
                << ",\"comfort\":" << [&]{std::lock_guard<std::mutex> l(comfort_mutex);auto text=comfort_meter.json();std::ostringstream v;v<<",\"vignette\":{\"enabled\":"<<(comfort_vignette.enabled() && comfort_vignette.max_opacity()>0?"true":"false")<<",\"max\":"<<comfort_vignette.max_opacity()<<",\"frames_shown\":"<<(game_xr?game_xr->vignette_layers:0)<<",\"color_scale\":"<<(game_xr && game_xr->vignette_color_scale()?"true":"false")<<",\"turn_ramp\":"<<(turn_ramp_enabled?"true":"false")<<"}";text.insert(text.size()-1,v.str());return text;}()
                << ",\"scripted_view\":" << [&]{std::lock_guard<std::mutex> l(comfort_mutex);const auto& sv=scripted_view_status;std::ostringstream o;o<<"{\"entries\":"<<sv.entries<<",\"reaims\":"<<sv.reaims<<",\"folds\":"<<sv.folds<<",\"skipped_small\":"<<sv.skipped_small<<",\"easing\":"<<(sv.easing?"true":"false")<<",\"residual_easing\":"<<(sv.residual_easing?"true":"false")<<",\"last_delta_deg\":"<<sv.last_delta_deg<<",\"last_state_index\":"<<sv.last_state_index<<",\"enabled\":"<<(scripted_recenter_enabled && scripted_recenter_setting.load() && !legacy_authored_camera?"true":"false")<<",\"cutscene\":"<<cutscene_status_json()<<'}';return o.str();}() << ",\"cinematic_probe\":" << cinematic_probe_status_json() << ",\"carry\":" << carry_diagnostics.json() << ",\"shoulder_carry\":{\"enabled\":" << (shoulder_carry_on?"true":"false") << ",\"native\":" << (shoulder_native_on?"true":"false") << ",\"placed\":" << shoulder_places.load() << ",\"presses\":" << shoulder_presses.load() << ",\"started\":" << shoulder_started.load() << ",\"loot\":" << shoulder_loot_blocked.load() << ",\"failed\":" << shoulder_failed.load() << ",\"takeoffs\":" << shoulder_takeoffs.load() << ",\"dock_queries\":" << shoulder_dock_queries.load() << ",\"facing_waived\":" << d2vr::NativeInteractionAim::shoulder_forced.load() << ",\"trigger_frames\":" << trigger_carry_presses.load() << ",\"offer\":" << shoulder_offer.load() << ",\"left_rewrites\":" << d2vr::NativeManualEquipRuntime::carry_left_kept.load() << ",\"left_unequips\":" << d2vr::NativeManualEquipRuntime::carry_left_unequips.load() << ",\"left_redraws\":" << carry_left_redraws.load() << "}" << ",\"hand_body\":" << d2vr::HandBodyRuntime::status_json(hand_body_requested.load()) << ",\"upgrade_rollbacks\":" << d2vr::NativeWeaponHands::rollbacks() << ",\"corpse_collision\":[" << corpse_collision.counters().swapped << ',' << corpse_collision.counters().restored << ',' << corpse_collision.counters().skipped << ',' << corpse_collision.counters().refused << ',' << corpse_collision.counters().deferred_frames << ']' << ",\"held_collision\":{\"swapped\":" << held_body_collision.counters().swapped << ",\"restored\":" << held_body_collision.counters().restored << ",\"refused\":" << held_body_collision.counters().refused << ",\"skipped\":" << held_body_collision.counters().skipped << ",\"reasserted\":" << held_body_collision.counters().reasserted << ",\"legacy\":" << (legacy_held_collision?"true":"false") << '}' << ",\"hand_visual\":" << hand_visual_stats.json() << ",\"hold_coupling\":" << hold_coupling_stats.json() << ",\"hold_sync\":" << d2vr::hold_sync().json() << ",\"held_render_pose\":" << d2vr::held_render_pose().json() << ",\"held_rig\":" << d2vr::held_render_pose().rig_json() << ",\"coupled_releases\":" << native_grab.coupled_releases_.load() << ",\"hold_y\":{\"enabled\":" << (hold_y_menu_enabled?"true":"false") << ",\"fires\":" << (game_xr?game_xr->y_hold_fires.load():0) << ",\"blocked_presses\":" << (game_xr?game_xr->y_hold_blocked_presses.load():0) << ",\"last_hold_ms\":" << (game_xr?game_xr->y_hold_last_ms.load():0) << ",\"old_panel_blocked\":" << (game_xr?game_xr->old_panel_blocked.load():0) << ",\"imgui\":[" << (game_xr?game_xr->imgui_hold_opens:0) << ',' << (game_xr?game_xr->imgui_undrawable_closes:0) << ',' << (game_xr?game_xr->imgui_menu_frames:0) << ']' << ",\"combined\":[" << (game_xr?game_xr->combined_to_guide.load():0) << ',' << (game_xr?game_xr->combined_to_settings.load():0) << ',' << (game_xr?game_xr->combined_page_steps.load():0) << ',' << (game_xr?game_xr->combined_max_page.load():0) << ',' << (game_xr && game_xr->settings_open()?1:0) << ',' << (game_xr && game_xr->guide_open()?1:0) << ']' << "}" << "," << (game_xr?game_xr->palm_offset_status():std::string("\"palm_offset\":null")) << ",\"hand_push\":{\"force_n\":" << native_grab.hand_contact().config.push_force_n << ",\"capped\":[" << native_grab.hand_contact().capped_writes[0].load() << ',' << native_grab.hand_contact().capped_writes[1].load() << "],\"time_factor\":" << d2vr::NativeHandContact::time_factor << ",\"time_factor_verified\":false,\"mass_verified\":false}" << ",\"weapon_body\":{\"enabled\":" << (weapon_body_enabled?"true":"false") << ",\"publishes\":" << native_grab.hand_contact().weapon_publishes.load() << ",\"touches\":" << native_grab.hand_contact().weapon_touches.load() << ",\"pushes\":" << native_grab.hand_contact().weapon_pushes.load() << ",\"gun\":[" << native_grab.hand_contact().weapon_touches_kind[0].load() << ',' << native_grab.hand_contact().weapon_pushes_kind[0].load() << "],\"blade\":[" << native_grab.hand_contact().weapon_touches_kind[1].load() << ',' << native_grab.hand_contact().weapon_pushes_kind[1].load() << ']' << '}' << ",\"hud_relayouts\":" << d2vr::NativeHudChildDraw::hud_relayouts.load() << ",\"hud_panel_children\":" << d2vr::NativeHudChildDraw::panel_children.load() << ",\"sword_aim_frames\":" << sword_aim_frames.load() << ",\"gaze_takedown_frames\":" << gaze_takedown_frames.load() << ",\"overlay_hidden\":" << d2vr::NativeHudChildDraw::overlay_draws.load() << ",\"scabbard\":[" << scabbard_entries.load() << ',' << holster_fires.load() << "]" << ",\"dual_wield\":{\"enabled\":" << (dual_wield_enabled?"true":"false") << ",\"avatar_emily\":" << avatar_emily.load() << ",\"hip_owner\":" << hip_owner.load() << ",\"quick_health\":[" << d2vr::NativeInteractionAim::quick_health_counts[1].load() << ',' << d2vr::NativeInteractionAim::quick_health_counts[2].load() << ',' << d2vr::NativeInteractionAim::quick_health_counts[3].load() << ',' << d2vr::NativeInteractionAim::quick_health_counts[4].load() << ',' << d2vr::NativeInteractionAim::quick_health_counts[5].load() << ']' << ",\"depth_class\":" << depth_class_json() << ",\"melee_hand\":" << melee_hand.load() << ",\"swaps\":" << dual_wield_swaps.load() << ",\"copies\":" << d2vr::NativeWeaponHands::mirror_status() << ",\"guns\":" << d2vr::NativeWeaponHands::gun_status()
-               << ",\"fire\":" << d2vr::NativeRangedFire::status_json() << voltaic_bolts_status() << voltaic_brief() << ",\"gadget_drop\":" << d2vr::NativeGadgetDrop::status_json() << ",\"gadget_mode\":{\"enabled\":" << (mine_mode_hold?"true":"false") << ",\"holds\":" << gadget_mode_status.holds.load() << ",\"switch_releases\":" << gadget_mode_status.switch_releases.load() << ",\"presses\":" << gadget_mode_status.taps.load() << "}" << ",\"mine_throw\":{\"enabled\":" << (mine_throw_stick?"true":"false") << ",\"throw_place\":" << mine_throw_status.throw_place.load() << ",\"fallback_drops\":" << mine_throw_status.fallback_drops.load() << ",\"slow_drops\":" << mine_throw_status.slow_drops.load() << ",\"last_speed\":" << mine_throw_status.last_speed.load() << ",\"count\":" << d2vr::NativeWeaponHands::slot1_count() << ",\"override_sensors\":[" << d2vr::NativeGadgetAim::override_placements.load() << ',' << d2vr::NativeGadgetAim::override_throw_hits.load() << "]}"
+               << ",\"fire\":" << d2vr::NativeRangedFire::status_json() << voltaic_bolts_status() << voltaic_brief() << ",\"gadget_drop\":" << d2vr::NativeGadgetDrop::status_json() << ",\"gadget_mode\":{\"enabled\":" << (mine_mode_hold?"true":"false") << ",\"holds\":" << gadget_mode_status.holds.load() << ",\"switch_releases\":" << gadget_mode_status.switch_releases.load() << ",\"presses\":" << gadget_mode_status.taps.load() << "}" << ",\"mine_throw\":{\"enabled\":" << (mine_throw_stick?"true":"false") << ",\"throw_place\":" << mine_throw_status.throw_place.load() << ",\"fallback_drops\":" << mine_throw_status.fallback_drops.load() << ",\"slow_drops\":" << mine_throw_status.slow_drops.load() << ",\"placed\":" << mine_throw_status.placed.load() << ",\"refused\":" << mine_throw_status.refused.load() << ",\"flew_off\":" << mine_throw_status.flew_off.load() << ",\"retries\":" << mine_throw_status.retries.load() << ",\"delay_ms\":" << mine_throw_status.delay_ms.load() << ",\"legacy\":" << (legacy_mine_throw?"true":"false") << ",\"visuals\":" << d2vr::NativeGadgetDrop::throw_json() << ",\"last_speed\":" << mine_throw_status.last_speed.load() << ",\"count\":" << d2vr::NativeWeaponHands::slot1_count() << ",\"override_sensors\":[" << d2vr::NativeGadgetAim::override_placements.load() << ',' << d2vr::NativeGadgetAim::override_throw_hits.load() << "]"
+               << ",\"presses\":[" << mine_valid_presses.load() << ',' << mine_forced_presses.load() << "],\"check_swap\":" << (d2vr::NativeGadgetAim::result_swap_on.load()?"true":"false") << ",\"thrown_skips\":" << d2vr::NativeGadgetAim::thrown_skips.load() << ",\"withheld\":" << mine_withheld.load() << ",\"near_places\":" << mine_near_places.load() << ",\"natural_places\":" << mine_natural_places.load() << ",\"near_enabled\":" << (mine_near_place?"true":"false") << ",\"restick_enabled\":" << (mine_restick?"true":"false") << ",\"restick\":" << d2vr::NativeGadgetDrop::restick_json() << "}"
                << ",\"guard\":" << d2vr::NpcWeaponPickup::status_json() << ",\"extra\":" << extra_kinds.load() << ",\"cross\":[" << attachment_pose.cross_substitutions()
                << ',' << attachment_pose.cross_skipped() << ',' << attachment_pose.cross_skewed() << ',' << attachment_pose.cross_skew_peak_mm() << ',' << attachment_pose.cross_correction_axis(0) << ',' << attachment_pose.cross_correction_axis(1) << "]}" << ",\"game_sword_draws\":{\"vetoed\":" << d2vr::NativeManualEquipRuntime::right_draw_vetoes.load() << ",\"allowed\":" << d2vr::NativeManualEquipRuntime::right_draws_allowed.load() << ",\"draw_ends\":" << d2vr::NativeManualEquipRuntime::right_draw_ends.load() << ",\"kept\":" << d2vr::NativeManualEquipRuntime::right_draws_kept.load() << ",\"first\":" << d2vr::NativeManualEquipRuntime::right_draws_first.load() << ",\"left_instant\":" << d2vr::NativeManualEquipRuntime::left_equips_instant.load() << ",\"hold_kept\":" << d2vr::NativeManualEquipRuntime::hold_swords_kept.load() << ",\"hold_unlocked\":" << d2vr::NativeManualEquipRuntime::hold_locks_dropped.load() << ",\"veto\":" << (d2vr::NativeManualEquipRuntime::right_draw_veto.load()?"true":"false") << '}' << ",\"hand_bits\":" << hand_bits_json() << ",\"sword_grip\":{\"actions\":[" << sword_actions[1].load() << ',' << sword_actions[2].load() << ',' << sword_actions[3].load() << ',' << sword_actions[4].load() << ',' << sword_actions[5].load() << ',' << sword_actions[6].load() << "],\"held\":" << (sword_grip.held()?"true":"false") << ",\"gun\":[" << gun_actions[1].load() << ',' << gun_actions[2].load() << ',' << (gun_grip.held()?1:0) << ',' << (hip_loaded?1:0) << "],\"reversed\":" << (sword_reversed.load()?"true":"false") << ",\"blade_self_hits\":" << blade_self_hits.load() << ",\"thrown\":[" << d2vr::NativeWeaponHands::thrown_hits.load() << ',' << d2vr::NativeWeaponHands::flight_frames.load() << ',' << d2vr::NativeWeaponHands::thrown_peak.load() << ',' << sword_release_speed.load() << ',' << right_hand_peak.load() << ',' << d2vr::NativeWeaponHands::services.load() << "],\"last_shove\":" << d2vr::NativeWeaponHands::last_shove.load() << ",\"ragdolls\":[" << d2vr::NativeWeaponHands::ragdolls.load() << ',' << d2vr::NativeWeaponHands::last_ragdoll.load() << ',' << yank_requests.load() << ',' << d2vr::NativeWeaponHands::yanks.load() << ',' << yank_peak[0].load() << ',' << yank_peak[1].load() << ',' << yank_gate[0].load() << ',' << yank_gate[1].load() << ',' << d2vr::NativeGrab::yank_holds_.load() << ',' << d2vr::NativeWeaponHands::wakes.load() << ',' << d2vr::NativeWeaponHands::holds_down.load() << ',' << d2vr::NativeWeaponHands::squeezes.load() << ',' << d2vr::NativeWeaponHands::guard_grabs.load() << ',' << d2vr::NativeWeaponHands::last_guard_d.load() << ',' << d2vr::NativeWeaponHands::last_guard_up.load() << ']' << ",\"look_uses\":" << look_uses.load() << ",\"look_hits\":" << look_hits.load() << ",\"stealth\":[" << d2vr::NativeMelee::unaware_asked.load() << ',' << d2vr::NativeMelee::unaware_yes.load() << ']' << ",\"use_diag\":[" << use_diag[0].load() << ',' << use_diag[1].load() << ',' << use_diag[2].load() << ',' << use_diag[3].load() << ',' << use_diag[4].load() << ',' << use_diag[5].load() << ',' << use_diag[6].load() << ',' << use_diag[7].load() << ',' << use_diag[8].load() << ',' << use_diag[9].load() << ']' << ",\"door_controller\":" << [&]{const auto state=d2vr::NativeDoorInteraction::process_owner().status();const auto metrics=native_interaction_aim.door_metrics();std::ostringstream value;value<<"{\"ownership\":"<<state.ownership<<",\"active\":"<<(state.active?"true":"false")<<",\"pending\":"<<(state.pending?"true":"false")<<",\"closing\":"<<(state.closing?"true":"false")<<",\"blocked\":"<<(state.blocked?"true":"false")<<",\"queries\":"<<metrics.queries<<",\"qualified\":"<<metrics.qualified<<",\"qpc_ticks\":"<<metrics.service_ticks<<",\"worst_qpc_ticks\":"<<metrics.worst_service_ticks<<'}';return value.str();}() << ",\"carry_head_pushes\":" << carry_head_pushes.load() << ",\"fist_takes\":" << fist_takes.load() << ",\"limb_hints\":" << limb_hints.load() << ",\"body_use_blocked\":" << body_use_blocked.load() << ",\"body_loot_passes\":" << body_loot_passes.load() << ",\"corpse_loot\":" << [&]{const auto a=native_interaction_aim.loot_offer_state(0),b=native_interaction_aim.loot_offer_state(1);std::ostringstream o;o<<"[{\"primary\":"<<a.primary<<",\"secondary\":"<<a.secondary<<",\"raw\":"<<(a.raw?"true":"false")<<",\"receipt\":"<<(a.receipt?"true":"false")<<",\"component\":"<<a.component_rva<<"},{\"primary\":"<<b.primary<<",\"secondary\":"<<b.secondary<<",\"raw\":"<<(b.raw?"true":"false")<<",\"receipt\":"<<(b.receipt?"true":"false")<<",\"component\":"<<b.component_rva<<"}]";return o.str();}() << ",\"native_carry_auto_drops\":" << native_carry_auto_drops.load() << ",\"stealth_kill_pulses\":" << stealth_kill_pulses.load() << ",\"carry_release\":[" << carry_drops.load() << ',' << carry_throws.load() << ',' << carry_docks.load() << ']' << ",\"dock_diag\":[" << dock_diag[0].load() << ',' << dock_diag[1].load() << ',' << dock_diag[2].load() << ',' << dock_diag[3].load() << ',' << dock_diag[4].load() << ',' << dock_diag[5].load() << ',' << dock_last_lag_mm.load() << ',' << dock_faults.load() << ']' << ",\"carries\":" << d2vr::NativeWeaponHands::carries.load() << ",\"block\":[" << block_pose_frames.load() << ',' << block_wanted.load() << ',' << gesture_blocks.load() << ',' << block_not_free.load() << ',' << block_not_held.load() << ',' << (d2vr::NativeWeaponHands::block_keeps_gun()?1:0) << ']' << ",\"hip_frames\":" << d2vr::NativeWeaponHands::hip_frames.load() << ",\"hip_carried\":" << d2vr::NativeWeaponHands::hip_carried.load() << ",\"hip_offset_mm\":[" << hip_offset_max_mm.load() << ',' << (hip_offset_n.load()?hip_offset_sum_mm.load()/static_cast<double>(hip_offset_n.load()):0.) << ',' << hip_offset_n.load() << ',' << hip_offset_attempts.load() << ']' << ",\"props_thrown\":[" << d2vr::NativeWeaponHands::props_marked.load() << ',' << d2vr::NativeWeaponHands::prop_hits.load() << ',' << (d2vr::NativeWeaponHands::phys_decl_ok.load()?1:0) << "],\"native\":[" << d2vr::NativeWeaponHands::ops.load() << ',' << d2vr::NativeWeaponHands::failures.load() << ',' << d2vr::NativeWeaponHands::spawned.load() << ',' << d2vr::NativeWeaponHands::removed.load() << "],\"copy\":" << [&]{const auto c=d2vr::NativeWeaponHands::copy();std::ostringstream o;if(!c.present) return std::string("null");o << "{\"pos\":[" << c.pos[0] << ',' << c.pos[1] << ',' << c.pos[2] << "],\"blade\":[" << c.blade[0] << ',' << c.blade[1] << ',' << c.blade[2] << "],\"flying\":" << (c.flying?"true":"false") << ",\"trace\":\"" << c.trace << "\"}";return o.str();}() << "}" << ",\"blade_pokes\":" << native_grab.pokes_.load() << ",\"interact\":[" << interact_bits.load() << ',' << interact_presses.load() << ']' << ",\"crank_hold_frames\":" << crank_hold_frames.load() << ",\"ragdoll_tows\":" << native_grab.tows_.load() << ",\"prop_grasp_point\":" << (native_grab.prop_grasp_point()?"true":"false") << ",\"prop_seat_gap_m\":" << prop_seat_gap_m.load() << ",\"corpse_cost_us\":[" << native_grab.corpse_cost_us() << ',' << native_grab.corpse_cost_max_us() << "],\"corpse_velocity_unknown\":" << native_grab.velocity_unknown() << ",\"corpse_lock_refused\":" << native_grab.lock_refused() << ",\"hand_contact\":[" << native_grab.hand_contact().publishes.load() << ',' << native_grab.hand_contact().services.load() << ',' << native_grab.hand_contact().tested.load() << ',' << native_grab.hand_contact().touches.load() << ',' << native_grab.hand_contact().pushes.load() << ',' << native_grab.hand_contact().faults.load() << ',' << native_grab.hand_contact().cost_us.load() << ',' << native_grab.hand_contact().cost_max_us.load() << ',' << native_grab.hand_contact().scan_us.load() << ',' << native_grab.hand_contact().body_us.load() << ',' << native_grab.hand_contact().math_us.load() << ',' << native_grab.hand_contact().slow_services.load() << ',' << native_grab.hand_contact().preempted.load() << ',' << native_grab.hand_contact().write_us.load() << ',' << native_grab.hand_contact().write_max_us.load() << ',' << native_grab.hand_contact().slow_writes.load() << ',' << native_grab.hand_contact().cast_seen.load() << ',' << native_grab.hand_contact().cast_held.load() << ',' << native_grab.hand_contact().discoveries.load() << ',' << native_grab.hand_contact().discover_us.load() << ',' << native_grab.hand_contact().discover_max_us.load() << ',' << native_grab.hand_contact().meets.load() << ',' << native_grab.hand_contact().meet_shifts.load() << ',' << native_grab.hand_contact().meet_latches.load() << ',' << native_grab.hand_contact().keepouts.load() << ']' << ",\"left_equip\":\"" << [&]{std::lock_guard<std::mutex> l(hand_state_mutex);std::string n(left_equip_name);for(auto& ch:n) if(ch=='"'||ch==92||static_cast<unsigned char>(ch)<32) ch='?';return n;}() << "\"" << ",\"hand_weapon_bits\":" << [&]{std::lock_guard<std::mutex> l(hand_state_mutex);return hand_weapon_bits;}() << ",\"prompt_latency_ms\":[" << prompt_latency_last.load() << ',' << prompt_latency_max.load() << "]" << ",\"sword_tip_ndc\":[" << sword_tip_ndc_x.load() << ',' << sword_tip_ndc_y.load() << "]" << ",\"wheel_zone\":{\"frames\":" << wheel_dbg_frames.load() << ",\"plane_frames\":" << wheel_dbg_plane.load() << ",\"size\":[" << wheel_dbg_w.load() << ',' << wheel_dbg_h.load() << "],\"uv\":[" << wheel_dbg_u.load() << ',' << wheel_dbg_v.load() << "],\"clicks\":" << wheel_zone_clicks.load() << ",\"last\":" << wheel_zone_last.load() << ",\"stage\":[" << wheel_stage_x.load() << ',' << wheel_stage_y.load() << "]}" << ",\"wrist_early_publications\":" << wrist_early_publications.load() << ",\"hud_holder_hidden\":" << d2vr::NativeHudChildDraw::holder_hidden.load() << ",\"hud_eye_node\":" << (d2vr::NativeHudChildDraw::eye_node.load()?"true":"false") << ",\"prompt_world\":" << (d2vr::NativeHudChildDraw::prompt_world.load()?"true":"false") << ",\"passive_gaze_preview\":" << (native_interaction_aim.passive_preview_active()?"true":"false") << ",\"world_prompt_frames\":" << world_prompt_frames.load() << ",\"prompt_anchor_fallbacks\":" << prompt_anchor_fallbacks.load()
           
@@ -14058,7 +14887,7 @@ std::string feedback_status_json() {    std::ostringstream out;
             << ",\"kind_frames\":" << native_body_prompt_stats.kind << ",\"kind_cache_loaded\":" << body_kind_cache_loaded << ",\"kind_cache_saved\":" << body_kind_cache_saved.load()
             << ",\"kind_save_ms_max\":" << body_kind_save_ms_max.load() << ",\"kind_save_frame_us_max\":" << body_kind_frame_us_max.load() << ",\"kind_deferred_maps\":" << body_kind_deferred_maps.load() << ",\"target\":" << body_target_json()
             << ",\"kind_cache_rejected\":" << body_kind_cache_rejected << ",\"hides_carried\":" << native_body_prompt_stats.hide_reasons[5]
-            << ",\"hand_los\":" << native_interaction_aim.body_hand_los() << ",\"eye_los\":" << native_interaction_aim.body_eye_los() << "}" <<",\"takedown_hints\":" << d2vr::NativeHudChildDraw::takedown_hints.load() << ",\"takedown_anchor\":{\"enabled\":" << (prompt_target_anchor?"true":"false") << ",\"frames\":" << takedown_anchor_frames.load() << ",\"object_conflicts\":" << takedown_anchor_object_conflicts.load() << '}' << ",\"npc_blade_contacts\":" << npc_blade_contacts.load() << ",\"contact_hits\":[" << d2vr::NativeInteractionAim::melee_applied_.load() << ',' << d2vr::NativeInteractionAim::melee_rejected_.load() << ',' << d2vr::NativeInteractionAim::melee_faults_.load() << ']' << ",\"contact_rejects\":[" << d2vr::NativeInteractionAim::melee_why_[0].load() << ',' << d2vr::NativeInteractionAim::melee_why_[1].load() << ',' << d2vr::NativeInteractionAim::melee_why_[2].load() << ']' << ",\"corpse_chops\":" << d2vr::NativeMelee::chops.load() << ",\"bodyless_motion\":[" << (d2vr::BodylessMotionGuard::installed()?1:0) << ',' << d2vr::BodylessMotionGuard::skips() << ',' << d2vr::BodylessMotionGuard::body_skips() << ',' << d2vr::BodylessMotionGuard::motion_skips() << ',' << d2vr::BodylessMotionGuard::link_skips() << ',' << d2vr::BodylessMotionGuard::ring_repairs() << ',' << d2vr::BodylessMotionGuard::ring_skips() << ']' << ",\"bodyless_motion_log\":[" << [] {std::ostringstream o;const auto e=d2vr::BodylessMotionGuard::events();for(unsigned i=0;i<16 && i<d2vr::BodylessMotionGuard::event_total();++i) o<<(i?",":"")<<'['<<e[i].kind<<','<<e[i].caller<<','<<e[i].asked<<','<<e[i].held<<']';return o.str();}() << ']' << ",\"sun_sprite_aspect\":[" << d2vr::SunSpriteAspect::state() << ',' << d2vr::SunSpriteAspect::applied() << ']' << ",\"sun_sprite_shape\":[" << d2vr::SunSpriteShape::state() << ',' << d2vr::SunSpriteShape::calls() << ']' << ",\"tip_speed\":[" << tip_speed_now[0].load() << ',' << tip_speed_now[1].load() << ']' << ",\"slash_speed\":" << (d2vr::NativeSlashSceneRate::process_owner().enabled()?slash_speed_factor:1.f) << ",\"slash_scene_rate\":{\"enabled\":" << (d2vr::NativeSlashSceneRate::process_owner().enabled()?"true":"false") << ",\"accelerations\":" << d2vr::NativeSlashSceneRate::process_owner().accelerations() << ",\"setter_failures\":" << d2vr::NativeSlashSceneRate::process_owner().setter_failures() << "}" << ",\"block_unequip_vetoes\":" << d2vr::NativeBlockEligibility::process_owner().vetoes() << ",\"takedown_range\":" << (native_interaction_aim.takedown_ranges_applied()?"true":"false") << ",\"takedown_kill_rules\":" << native_interaction_aim.takedown_range_kill_rules() << ",\"layer\":" << d2vr::NativeHeldObject::layer_json() << ",\"release_watch\":" << d2vr::NativeInteractionAim::release_watch_json() << ",\"held_clamp\":{\"enabled\":" << (held_clamp_enabled?"true":"false") << ",\"sweeps\":" << held_clamp_status.sweeps.load() << ",\"hits\":" << held_clamp_status.hits.load() << ",\"self_hits\":" << held_clamp_status.self_hits.load() << ",\"clamped_frames\":" << held_clamp_status.clamped_frames.load() << ",\"cast_us\":" << held_clamp_status.cast_us.load() << ",\"cast_us_max\":" << held_clamp_status.cast_us_max.load() << ",\"no_bounds\":" << held_clamp_status.no_bounds.load() << ",\"held_clamp_no_bounds\":" << held_clamp_status.no_bounds.load() << ",\"overlap_on_release\":" << held_clamp_status.overlap_on_release.load() << ",\"release_depen_frames\":" << held_clamp_status.release_depen_frames.load() << ",\"release_overlap_unresolved\":" << held_clamp_status.release_overlap_unresolved.load() << ",\"drawn_hand_gap_m\":" << held_clamp_status.drawn_hand_gap_m.load() << ",\"layer_at_release\":" << held_clamp_status.layer_at_release.load() << ",\"forced_drops\":" << held_clamp_status.forced_drops.load() << ",\"releases\":" << held_clamp_status.releases.load() << ",\"layer_reasserts\":" << d2vr::NativeHeldObject::layers_reasserted.load() << ",\"depen_writes\":" << native_grab.depen_writes_.load() << ",\"depen_rejected\":" << native_grab.depen_rejected_.load() << "}" << ",\"barrel_aim\":{\"ok\":" << barrel_ok.load() << ",\"bad_frame\":" << barrel_bad_frame.load() << ",\"no_model\":" << barrel_no_model.load() << ",\"gun_item_frames\":" << gun_item_frames.load() << ",\"name_miss_frames\":" << gun_name_miss_frames.load() << "},\"gadget_aim\":{\"enabled\":" << (gadget_hand_aim_enabled?"true":"false") << ",\"placement\":[" << d2vr::NativeGadgetAim::placement_calls.load() << ',' << d2vr::NativeGadgetAim::placement_swapped.load() << "],\"throw_hit\":[" << d2vr::NativeGadgetAim::throw_calls.load() << ',' << d2vr::NativeGadgetAim::throw_swapped.load() << "],\"stale\":" << d2vr::NativeGadgetAim::stale.load() << ",\"bad_pointer\":" << d2vr::NativeGadgetAim::bad_pointer.load() << ",\"restore_skipped\":" << d2vr::NativeGadgetAim::restore_skipped.load() << ",\"palm\":" << d2vr::NativeGadgetAim::palm_placements.load() << ",\"left_gadget\":" << (left_gadget.load()?"true":"false") << ",\"left_power\":" << (left_power.load()?"true":"false") << "}"
+            << ",\"hand_los\":" << native_interaction_aim.body_hand_los() << ",\"eye_los\":" << native_interaction_aim.body_eye_los() << "}" <<",\"takedown_hints\":" << d2vr::NativeHudChildDraw::takedown_hints.load() << ",\"takedown_anchor\":{\"enabled\":" << (prompt_target_anchor?"true":"false") << ",\"frames\":" << takedown_anchor_frames.load() << ",\"object_conflicts\":" << takedown_anchor_object_conflicts.load() << '}' << ",\"npc_blade_contacts\":" << npc_blade_contacts.load() << ",\"contact_hits\":[" << d2vr::NativeInteractionAim::melee_applied_.load() << ',' << d2vr::NativeInteractionAim::melee_rejected_.load() << ',' << d2vr::NativeInteractionAim::melee_faults_.load() << ']' << ",\"contact_rejects\":[" << d2vr::NativeInteractionAim::melee_why_[0].load() << ',' << d2vr::NativeInteractionAim::melee_why_[1].load() << ',' << d2vr::NativeInteractionAim::melee_why_[2].load() << ']' << ",\"corpse_chops\":" << d2vr::NativeMelee::chops.load() << ",\"bodyless_motion\":[" << (d2vr::BodylessMotionGuard::installed()?1:0) << ',' << d2vr::BodylessMotionGuard::skips() << ',' << d2vr::BodylessMotionGuard::body_skips() << ',' << d2vr::BodylessMotionGuard::motion_skips() << ',' << d2vr::BodylessMotionGuard::link_skips() << ',' << d2vr::BodylessMotionGuard::ring_repairs() << ',' << d2vr::BodylessMotionGuard::ring_skips() << ']' << ",\"bodyless_motion_log\":[" << [] {std::ostringstream o;const auto e=d2vr::BodylessMotionGuard::events();for(unsigned i=0;i<16 && i<d2vr::BodylessMotionGuard::event_total();++i) o<<(i?",":"")<<'['<<e[i].kind<<','<<e[i].caller<<','<<e[i].asked<<','<<e[i].held<<']';return o.str();}() << ']' << ",\"sun_sprite_aspect\":[" << d2vr::SunSpriteAspect::state() << ',' << d2vr::SunSpriteAspect::applied() << ']' << ",\"sun_sprite_shape\":[" << d2vr::SunSpriteShape::state() << ',' << d2vr::SunSpriteShape::calls() << ']' << ",\"tip_speed\":[" << tip_speed_now[0].load() << ',' << tip_speed_now[1].load() << ']' << ",\"slash_speed\":" << (d2vr::NativeSlashSceneRate::process_owner().enabled()?slash_speed_factor:1.f) << ",\"slash_scene_rate\":{\"enabled\":" << (d2vr::NativeSlashSceneRate::process_owner().enabled()?"true":"false") << ",\"accelerations\":" << d2vr::NativeSlashSceneRate::process_owner().accelerations() << ",\"setter_failures\":" << d2vr::NativeSlashSceneRate::process_owner().setter_failures() << "}" << ",\"block_unequip_vetoes\":" << d2vr::NativeBlockEligibility::process_owner().vetoes() << ",\"takedown_range\":" << (native_interaction_aim.takedown_ranges_applied()?"true":"false") << ",\"takedown_kill_rules\":" << native_interaction_aim.takedown_range_kill_rules() << ",\"layer\":" << d2vr::NativeHeldObject::layer_json() << ",\"release_watch\":" << d2vr::NativeInteractionAim::release_watch_json() << ",\"held_clamp\":{\"enabled\":" << (held_clamp_enabled?"true":"false") << ",\"sweeps\":" << held_clamp_status.sweeps.load() << ",\"hits\":" << held_clamp_status.hits.load() << ",\"self_hits\":" << held_clamp_status.self_hits.load() << ",\"clamped_frames\":" << held_clamp_status.clamped_frames.load() << ",\"cast_us\":" << held_clamp_status.cast_us.load() << ",\"cast_us_max\":" << held_clamp_status.cast_us_max.load() << ",\"no_bounds\":" << held_clamp_status.no_bounds.load() << ",\"held_clamp_no_bounds\":" << held_clamp_status.no_bounds.load() << ",\"overlap_on_release\":" << held_clamp_status.overlap_on_release.load() << ",\"release_depen_frames\":" << held_clamp_status.release_depen_frames.load() << ",\"release_overlap_unresolved\":" << held_clamp_status.release_overlap_unresolved.load() << ",\"drawn_hand_gap_m\":" << held_clamp_status.drawn_hand_gap_m.load() << ",\"layer_at_release\":" << held_clamp_status.layer_at_release.load() << ",\"forced_drops\":" << held_clamp_status.forced_drops.load() << ",\"releases\":" << held_clamp_status.releases.load() << ",\"layer_reasserts\":" << d2vr::NativeHeldObject::layers_reasserted.load() << ",\"depen_writes\":" << native_grab.depen_writes_.load() << ",\"depen_rejected\":" << native_grab.depen_rejected_.load() << "}" << ",\"barrel_aim\":{\"ok\":" << barrel_ok.load() << ",\"bad_frame\":" << barrel_bad_frame.load() << ",\"no_model\":" << barrel_no_model.load() << ",\"model_fallbacks\":" << gun_model_fallbacks.load() << ",\"gun_item_frames\":" << gun_item_frames.load() << ",\"name_miss_frames\":" << gun_name_miss_frames.load() << "},\"gadget_aim\":{\"enabled\":" << (gadget_hand_aim_enabled?"true":"false") << ",\"placement\":[" << d2vr::NativeGadgetAim::placement_calls.load() << ',' << d2vr::NativeGadgetAim::placement_swapped.load() << "],\"throw_hit\":[" << d2vr::NativeGadgetAim::throw_calls.load() << ',' << d2vr::NativeGadgetAim::throw_swapped.load() << "],\"result\":[" << d2vr::NativeGadgetAim::result_calls.load() << ',' << d2vr::NativeGadgetAim::result_swapped.load() << ',' << (d2vr::NativeGadgetAim::result_hooked()?1:0) << "],\"stale\":" << d2vr::NativeGadgetAim::stale.load() << ",\"bad_pointer\":" << d2vr::NativeGadgetAim::bad_pointer.load() << ",\"restore_skipped\":" << d2vr::NativeGadgetAim::restore_skipped.load() << ",\"palm\":" << d2vr::NativeGadgetAim::palm_placements.load() << ",\"left_gadget\":" << (left_gadget.load()?"true":"false") << ",\"left_power\":" << (left_power.load()?"true":"false") << "}"
                << ",\"grenade_throw\":{\"enabled\":" << (grenade_hand_throw_enabled?"true":"false") << ",\"calls\":" << d2vr::NativeGrenadeThrow::calls.load() << ",\"rewritten\":" << d2vr::NativeGrenadeThrow::rewritten.load() << ",\"not_grenade\":" << d2vr::NativeGrenadeThrow::not_grenade.load() << ",\"no_gesture\":" << d2vr::NativeGrenadeThrow::no_gesture.load() << ",\"faults\":" << d2vr::NativeGrenadeThrow::faults.load() << ",\"last_speed\":" << d2vr::NativeGrenadeThrow::last_speed.load() << ",\"last_delay_ms\":" << d2vr::NativeGrenadeThrow::last_delay_ms.load() << ",\"scene_rate\":" << d2vr::NativeGrenadeThrow::scene_rate.load() << ",\"scenes_sped\":" << d2vr::NativeGrenadeThrow::scenes_sped.load() << "}"
                << ",\"ocean_eval\":{\"enabled\":" << (ocean_eval_gate_enabled?"true":"false") << ",\"dispatches\":" << d2vr::NativeOceanEval::dispatches.load() << ",\"skipped\":" << d2vr::NativeOceanEval::skipped.load() << "}"
                << ",\"held_object\":{\"installed\":" << (held_object_installed?"true":"false") << ",\"placed\":" << d2vr::NativeHeldObject::placed.load() << ",\"rejected_targets\":" << d2vr::NativeHeldObject::rejected_targets.load() << ",\"anchored\":" << d2vr::NativeHeldObject::anchored.load() << ",\"sim_invulnerable_blocked\":" << d2vr::NativeSimInvulnerable::blocked.load() << ",\"swarm_kill_skipped\":" << d2vr::NativeSwarmKillGuard::skipped.load() << ",\"swarm_why\":[" << d2vr::NativeMelee::swarm_why[0].load() << ',' << d2vr::NativeMelee::swarm_why[1].load() << ',' << d2vr::NativeMelee::swarm_why[2].load() << ',' << d2vr::NativeMelee::swarm_why[3].load() << "],\"thrown\":" << d2vr::NativeHeldObject::thrown.load() << ",\"throw_kept\":" << d2vr::NativeHeldObject::throw_kept.load() << ",\"throws\":" << held_throws.load() << ",\"drops\":" << held_drops.load() << "}"
@@ -15665,7 +16494,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                             for(UINT slot_eye=0;slot_eye<2;++slot_eye) if(alt_slot->mask&(1u<<slot_eye))
                                 game_xr->record_rendered_view(slot_eye,alt_slot->view[slot_eye],alt_slot->display_time[slot_eye],alt_slot->locate_cpu_time[slot_eye]);
                         if(game_xr) {game_xr->spacewarp_enabled=spacewarp_knob && !alternate_on();game_xr->spacewarp_always=spacewarp_always_knob;
-                            game_xr->spacewarp_palm_reach=spacewarp_palm_reach_knob;game_xr->spacewarp_held_far=!spacewarp_no_held_far_knob;game_xr->spacewarp_tint_held=spacewarp_tint_held_knob;game_xr->spacewarp_soft_edges=!spacewarp_legacy_edges_knob;game_xr->spacewarp_sharp=!spacewarp_bilinear_knob;game_xr->spacewarp_body=!spacewarp_no_body_knob;game_xr->spacewarp_overlays=!spacewarp_baked_overlays_knob;game_xr->spacewarp_tint_classes=spacewarp_tint_classes_knob;
+                            game_xr->spacewarp_palm_reach=spacewarp_palm_reach_knob;game_xr->spacewarp_drawn_step=!spacewarp_raw_hands_knob;game_xr->spacewarp_held_far=!spacewarp_no_held_far_knob;game_xr->spacewarp_tint_held=spacewarp_tint_held_knob;game_xr->spacewarp_soft_edges=!spacewarp_legacy_edges_knob;game_xr->spacewarp_sharp=!spacewarp_bilinear_knob;game_xr->spacewarp_body=!spacewarp_no_body_knob;game_xr->spacewarp_overlays=!spacewarp_baked_overlays_knob;game_xr->spacewarp_tint_classes=spacewarp_tint_classes_knob;
                             if(spacewarp_knob) {std::lock_guard<std::mutex> l(spacewarp_weapons_mutex);game_xr->spacewarp_weapon=spacewarp_weapons;}
                             game_xr->spacewarp_body_root=spacewarp_knob && !spacewarp_no_body_knob?render_player_root():std::nullopt;  // v1432: the player's body cylinder
                             game_xr->spacewarp_thread=!spacewarp_no_thread_knob;game_xr->spacewarp_inline=spacewarp_inline_knob;game_xr->spacewarp_force_inline=spacewarp_force_inline_knob;  // v1440
@@ -16117,16 +16946,29 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                         {const std::string_view n(left_equip_name);
                                          {const bool by_name=d2vr::is_gun_equip_name(n),by_item=(!body_carry || left_kept) && state->slots[0] && item_is_gun(state->slots[0]);
                                           if(by_item) {++gun_item_frames;if(!(n=="Gun" || n.find("rossbow")!=n.npos)) ++gun_name_miss_frames;} // miss = what the v612 exact-name rule would have dropped
-                                          left_gun_model=(!body_carry || left_kept) && state->slots[0] && (by_name || by_item)?gun_model_of(state->slots[0]):0;
+                                          left_gun_model=(!body_carry || left_kept) && state->slots[0] && (by_name || by_item)?[&]{auto m=gun_model_of(state->slots[0]);if(!m && by_name) m=gun_model_from_component(n.find("rossbow")!=n.npos);return m;}():0;
                                           left_barrel_model=d2vr::is_barrel_equip_name(n)?left_gun_model.load():0;} // isolate barrel routing from holster/draw tracking
                                          // v145727: the slot-1 weapon hangs on the forearm (DOTO's Voltaic Gun): no gun grip, no hip draw, the hand stays free
                                          {std::array<std::uintptr_t,2> ents{};weapon_models(&ents);voltaic_native_ent.store(ents[0],std::memory_order_relaxed);   // v145744
                                           // 2026-11-25 (sim semblance_choke, power-trigger-trace.csv): never a power. Semblance's equipment entity is not bound at the hand
                                           // joint either, so it counted as a forearm gun and its trigger became the gun chord (LT 0 for a trigger alone): the power
                                           // trigger could not take a face, grip + trigger cast it instead
-                                          left_forearm_gun=(!body_carry || left_kept) && state->slots[0] && !d2vr::is_power_equip_name(n) && ((ents[0] && weapon_bind_joint(ents[0],0,0)!=59u) ||
-                                              (d2vr::game_traits::ranged_player_weapon_is_voltaic && d2vr::is_voltaic_equip_name(n)));}   // v145799: or its pose name (a bind read before the arm skeleton resolves)
+                                          // v1519 (sim e2, DOTO): a Hook Mine being equipped read a bind joint other than 59 for a moment (its entity not bound yet), so
+                                          // it counted as the forearm gun: VoltaicArms saw the gun "arrive" after the wheel, gave that hand a Voltaic copy and equipped the
+                                          // other arm's power again, and the mine was gone (user: "the mine went to my other hand", "the mine replaced the Voltaic, then
+                                          // snapped back"). DOTO's only forearm gun is the Voltaic: by its pose name. build/voltaic-pin-by-bind = the bind test as before.
+                                          left_forearm_gun=(!body_carry || left_kept) && state->slots[0] && !d2vr::is_power_equip_name(n) &&
+                                              (d2vr::game_traits::ranged_player_weapon_is_voltaic && !voltaic_pin_by_bind?d2vr::is_voltaic_equip_name(n):
+                                               ((ents[0] && weapon_bind_joint(ents[0],0,0)!=59u) ||
+                                                (d2vr::game_traits::ranged_player_weapon_is_voltaic && d2vr::is_voltaic_equip_name(n))));   // v145799: or its pose name (a bind read before the arm skeleton resolves)
+                                          slot1_is_voltaic=d2vr::game_traits::ranged_player_weapon_is_voltaic && state->slots[0] && d2vr::is_voltaic_equip_name(n);
+                                          {   // v1521: a stow's slot 1 is watched until it reads Empty (the pose name says Empty before the slot clears)
+                                              const auto stow_at=slot1_stow_at.load(std::memory_order_relaxed);const bool empty_now=!state->slots[0] || n.empty() || n=="Empty";
+                                              if(stow_at && empty_now) {slot1_stow_empty.store(true,std::memory_order_relaxed);slot1_stow_at.store(0,std::memory_order_relaxed);}
+                                              else if(stow_at && GetTickCount64()-stow_at>2500) slot1_stow_at.store(0,std::memory_order_relaxed);
+                                              if(!stow_at && !empty_now) slot1_stow_empty.store(false,std::memory_order_relaxed);}}
                                          left_gadget=(!body_carry || left_kept) && state->slots[0] && !d2vr::NativeGadgetDrop::left_spent.load(std::memory_order_relaxed) && (d2vr::is_gadget_equip_name(n) || d2vr::is_gadget_equip_name(item_decl_name(state->slots[0]))); // pose "Grenade"; decls regular/sticky_grenade, stun_mine, springrazor
+                                         slot1_gadget_entity.store(left_gadget.load()?static_cast<std::uintptr_t>(state->slots[0]):0,std::memory_order_relaxed);
                                          if(left_gadget) {   // 2026-11-26 body holsters: what a belt pouch gives back is the last gadget held, by its item decl (the pose name is "Grenade" for all)
                                              const auto decl=item_decl_name(state->slots[0]);
                                              auto kind=d2vr::gadget_drop::classify(decl);if(kind==d2vr::gadget_drop::Kind::any) kind=d2vr::gadget_drop::classify(n);
@@ -16134,8 +16976,10 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                              if constexpr(!d2vr::game_traits::has_heart) if(kind==d2vr::gadget_drop::Kind::any) {   // DOTO: one mine (Hook Mine) and one grenade (concussion)
                                                  if(d2vr::contains_nocase(n,"mine") || d2vr::contains_nocase(decl,"mine")) kind=d2vr::gadget_drop::Kind::hook_mine;
                                                  else if(d2vr::contains_nocase(n,"grenade") || d2vr::contains_nocase(decl,"grenade")) kind=d2vr::gadget_drop::Kind::concussion_grenade;}
-                                             if(const auto key=holster_equip_key(kind)) holster_pouch_key.store(key);
+                                             kind=d2vr::gadget_drop::game_kind(kind);   // v145821: DOTO's one mine / one grenade (the slot-1 name can read as D2's)
+                                             slot1_gadget_key.store(holster_equip_key(kind));   // v1516: what a put-back stores in its pouch (no longer the pouch itself)
                                              {std::lock_guard<std::mutex> dl(holster_gadget_decl_mutex);holster_gadget_decl=decl.empty()?std::string("pose:")+std::string(n):decl;}}
+                                         else slot1_gadget_key.store(nullptr);
                                          left_power=!power_native_fingers && (!body_carry || left_kept) && state->slots[0] && !left_gadget && !left_gun_model && d2vr::is_power_equip_name(n);
                                          left_power_item=(!body_carry || left_kept) && state->slots[0] && !left_gadget && !left_gun_model && d2vr::is_power_equip_name(n);
                                          if(avatar_emily.load()>=0) hip_owner=avatar_emily.load(); // v776: the avatar's own guns (Emily's or Corvo's), for the hip clone and every copy
@@ -16982,7 +17826,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                      << ",\"shot_aim\":{\"installed\":" << native_shot_aim_installed << ",\"calls\":" << native_shot_aim.calls()
                                      << ",\"routed\":" << native_shot_aim.routed() << ",\"rejected\":" << native_shot_aim.rejected() << ",\"last_reason\":" << native_shot_aim.last_reason() << '}'
                                      << ",\"blink_aim\":" << native_blink_aim.status_json() << ",\"power_cancel\":" << native_power_cancel.status_json() << ",\"power_grip\":{\"enabled\":" << (power_grip_cancel_enabled?"true":"false") << ",\"cancels\":" << power_grip_cancels.load() << ",\"aim_exempt_frames\":" << power_aim_exempt_frames.load() << ",\"aim_held\":" << (power_cancel_latch.aim_held()?"true":"false") << ",\"choke_power_trigger_frames\":" << choke_power_trigger_frames.load() << ",\"choke_lt\":[" << choke_lt[0].load() << ',' << choke_lt[1].load() << ',' << choke_lt[2].load() << ',' << choke_lt[3].load() << ',' << choke_lt_kills.load() << "],\"offer_lt\":[" << offer_lt[0].load() << ',' << offer_lt[1].load() << ',' << offer_lt_kills.load() << ',' << offer_lt_kinds.load() << ',' << offer_lt_free.load() << "]}" << ",\"powers\":" << d2vr::NativePowerObserver::status_json() << ",\"guard_target\":" << [&]{const auto npc=last_guard_target.load();unsigned char st{};
-                                         return std::string("{\"set\":")+(npc?"true":"false")+",\"state\":"+std::to_string(npc && read_self(npc+0xd1,&st,1)?static_cast<int>(st):-1)+"}";}() << ",\"void_strike_test\":" << d2vr::VoidStrikeTest::json() << ",\"possession\":" << native_turning.possession_json() << ",\"possession_host_camera_frames\":" << possession_host_camera_frames.load() << ",\"holster_hint_layers\":" << (game_xr?game_xr->holster_hint_layers:0) << ",\"weapon_steady\":{\"enabled\":" << (weapon_steady_enabled?"true":"false") << ",\"frames\":" << weapon_steady_frames.load() << ",\"resets\":[" << weapon_steady[0].resets() << "," << weapon_steady[1].resets() << "]}" << ",\"teleport_fade\":{\"enabled\":" << (teleport_fade_enabled?"true":"false") << ",\"fades\":" << [&]{std::lock_guard<std::mutex> l(teleport_fade_mutex);return teleport_fade.fades();}() << ",\"last_ms\":" << teleport_fade_last_ms.load() << ",\"alpha_now\":" << teleport_fade_alpha_now.load() << "}"
+                                         return std::string("{\"set\":")+(npc?"true":"false")+",\"state\":"+std::to_string(npc && read_self(npc+0xd1,&st,1)?static_cast<int>(st):-1)+"}";}() << ",\"void_strike_test\":" << d2vr::VoidStrikeTest::json() << ",\"possession\":" << native_turning.possession_json() << ",\"possession_host_camera_frames\":" << possession_host_camera_frames.load() << ",\"belt\":" << d2vr::NativeWeaponHands::belt_json() << ",\"belt_loot_undone\":" << belt_loot_undone.load() << ",\"belt_use_blocked\":" << belt_use_blocked.load() << ",\"belt_never_offered\":" << d2vr::NativeInteractionAim::never_offered_.load() << ",\"belt_why\":[" << belt_why[0].load() << "," << belt_why[1].load() << "," << belt_why[2].load() << "," << belt_why[3].load() << "," << belt_why[4].load() << "," << belt_why[5].load() << "," << belt_why[6].load() << "]" << ",\"belt_svc_why\":[" << d2vr::NativeWeaponHands::belt_svc_why[0].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[1].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[2].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[3].load() << "]" << ",\"belt_count\":[" << pouch_count[0].load() << "," << pouch_count[1].load() << "]" << ",\"put_back\":{\"left\":" << put_back_left.load() << ",\"stuck\":" << put_back_stuck.load() << "}" << ",\"gadget_hide\":[" << d2vr::NativeWeaponHands::gadget_hides.load() << "," << d2vr::NativeWeaponHands::gadget_shows.load() << "]" << ",\"voltaic_ammo\":" << d2vr::NativeWeaponHands::voltaic_ammo_json() << ",\"voltaic_place\":{\"exact_native\":[" << voltaic_exact_native[0].load() << "," << voltaic_exact_native[1].load() << "],\"copy_lead\":[" << voltaic_copy_lead[0].load() << "," << voltaic_copy_lead[1].load() << "],\"copy_child\":[" << voltaic_copy_child[0].load() << "," << voltaic_copy_child[1].load() << "],\"gun_kicks\":[" << gun_kicks[0].load() << "," << gun_kicks[1].load() << "],\"copy_child_by\":[[" << voltaic_child[0][0].load() << "," << voltaic_child[0][1].load() << "],[" << voltaic_child[1][0].load() << "," << voltaic_child[1][1].load() << "]],\"exact_refused\":[" << voltaic_exact_refused[0].load() << "," << voltaic_exact_refused[1].load() << "],\"child_targeted\":[" << voltaic_child_targeted[0].load() << "," << voltaic_child_targeted[1].load() << "],\"right_tag\":" << voltaic_right_json() << ",\"bolt_draw\":[" << voltaic_bolt_draw[0].load() << "," << voltaic_bolt_draw[1].load() << "," << voltaic_bolt_draw[2].load() << "," << voltaic_bolt_draw[3].load() << "]}" << ",\"foresight_card_frames\":" << foresight_card_frames.load() << ",\"displace_despawns\":" << displace_despawns.load() << ",\"flight_smooth_frames\":" << flight_smooth_frames.load() << ",\"foresight_buttons\":[" << foresight_marks.load() << "," << foresight_displaces.load() << "]" << ",\"voltaic_barrel_frames\":" << voltaic_barrel_frames.load() << ",\"calm_contacts_ungated\":" << calm_contacts_ungated.load() << ",\"copy_hip\":{\"parks\":" << copy_parks.load() << ",\"placed\":" << d2vr::NativeWeaponHands::parks_placed.load() << ",\"kept\":" << hip_kept_parks.load() << "}" << ",\"hip_draw\":{\"placed\":" << hip_draw_placed.load() << ",\"refused\":" << hip_draw_refused.load() << ",\"children\":" << body_draw_children.load() << "}" << ",\"holster_hint_layers\":" << (game_xr?game_xr->holster_hint_layers:0) << ",\"hint_root\":[" << hint_root_shifts.load() << "," << hint_root_shift_max_mm.load() << "]" << hint_drawn_json() <<",\"weapon_steady\":{\"enabled\":" << (weapon_steady_enabled?"true":"false") << ",\"frames\":" << weapon_steady_frames.load() << ",\"resets\":[" << weapon_steady[0].resets() << "," << weapon_steady[1].resets() << "]}" << ",\"teleport_fade\":{\"enabled\":" << (teleport_fade_enabled?"true":"false") << ",\"fades\":" << [&]{std::lock_guard<std::mutex> l(teleport_fade_mutex);return teleport_fade.fades();}() << ",\"last_ms\":" << teleport_fade_last_ms.load() << ",\"alpha_now\":" << teleport_fade_alpha_now.load() << "}"
                                      << ",\"native_left_aim\":{\"requested\":" << native_left_aim_requested << ",\"calls\":" << native_left_aim.calls()
                                      << ",\"candidates\":" << native_left_aim.candidates() << ",\"applied\":" << native_left_aim.applied()
                                      << ",\"rejected\":" << native_left_aim.rejected() << ",\"overlaps\":" << native_left_aim.overlap()
@@ -17204,6 +18048,38 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     // 2026-11-26 body holsters: the frames and each hand's place, once per frame; the shoulder sheath also takes the hand inside the
                                     // chest-relative shoulder sphere (the head-relative one moves with the head: looking down or turning it moved the holster)
                                     holster_frame_update(logic==2 && !x_wheel.wheel());
+                                    {   // the belt gadgets' wants (NativeWeaponHands::service_belt), every control tick: v1516 one per pouch, each its own kind
+                                        const auto now_b=GetTickCount64();
+                                        const char* held_key=left_gadget.load()?slot1_gadget_key.load():nullptr;   // the gadget a hand holds now: only ITS pouch shows nothing
+                                        static std::array<UINT64,2> count_at{};static std::array<int,2> count{-1,-1};static std::array<d2vr::gadget_drop::Kind,2> count_kind{};
+                                        for(unsigned s=0;s<2;++s) {
+                                            const char* bdef=nullptr;const char* key=pouch_keys[s].load();const std::array<float,6>* bbounds=nullptr;
+                                            d2vr::gadget_drop::Kind bkind=d2vr::gadget_drop::Kind::any;   // the kind this pouch gives (the plain key or DOTO's hook-mine key)
+                                            if(key) for(const auto& ki:d2vr::gadget_drop::kinds) {
+                                                const char* a=d2vr::gadget_drop::equip_key(ki.kind);const char* b=holster_equip_key(ki.kind);
+                                                if((a && !std::strcmp(key,a)) || (b && !std::strcmp(key,b))) {bkind=ki.kind;break;}}
+                                            if(bkind==d2vr::gadget_drop::Kind::any) count[s]=-1;
+                                            else if(now_b-count_at[s]>=250 || count_kind[s]!=bkind) {
+                                                const int before=count_kind[s]==bkind?count[s]:-1;count_at[s]=now_b;count_kind[s]=bkind;auto r=&read_self;
+                                                count[s]=d2vr::NativeGadgetDrop::kind_count(image_base,r,bkind);
+                                                // the loot guard: this pouch's pickup vanished on its own and the count went up by one: the game looted it, take it back
+                                                if(d2vr::NativeWeaponHands::belt_lost[s].exchange(false) && before>=0 && count[s]==before+1) {d2vr::NativeGadgetDrop::remove_one(bkind);++belt_loot_undone;--count[s];}
+                                            }
+                                            if(belt_gadget_enabled && logic==2 && !x_wheel.wheel() && bkind!=d2vr::gadget_drop::Kind::any && count[s]>0) {
+                                                const bool in_hand=held_key && pouch_same(s,held_key,hook_mode_of(held_key));   // this pouch's own kind (v145838: and mode) is in a hand: it was drawn
+                                                const auto* ki=d2vr::gadget_drop::info(bkind);
+                                                if(!in_hand && ki && ki->belt_model && !ki->keep) {bdef=ki->belt_model;bbounds=&ki->belt_bounds;}   // v1530: the kind's plain model (no pickup outline)
+                                                belt_why[bdef?0:in_hand?5:6].fetch_add(1,std::memory_order_relaxed);
+                                            } else belt_why[!belt_gadget_enabled || logic!=2 || x_wheel.wheel()?1:!key?2:bkind==d2vr::gadget_drop::Kind::any?3:4].fetch_add(1,std::memory_order_relaxed);
+                                            pouch_count[s].store(count[s],std::memory_order_relaxed);
+                                            d2vr::NativeWeaponHands::belt_want(s,bdef,bbounds);
+                                        }
+                                        d2vr::NativeGrab::ignore_entities(d2vr::NativeWeaponHands::belt_entity[0].load(std::memory_order_relaxed),
+                                            d2vr::NativeWeaponHands::belt_entity[1].load(std::memory_order_relaxed));   // v1515: never grabbed (DOTO: 17 of 19 draws cancelled)
+                                        // v1517 (user, headset v1516: the belt item's pickup outline and glyph show whenever a hand passes near it): never the game's candidate
+                                        d2vr::NativeInteractionAim::never_offer(belt_offer_block?d2vr::NativeWeaponHands::belt_entity[0].load(std::memory_order_relaxed):0,
+                                            belt_offer_block?d2vr::NativeWeaponHands::belt_entity[1].load(std::memory_order_relaxed):0);
+                                    }
                                     static d2vr::TempleReach scabbard(-.17,-.10,-.10,.16,2u);
                                     auto sheath=scabbard.update(head,{f.x,f.y,f.z},{u.x,u.y,u.z},hands,{input.left_grip,input.right_grip},(logic==2 || game_xr->guide_open()) && !x_wheel.wheel(),GetTickCount64(),
                                         {false,holster_shoulder_in[1]});
@@ -17232,6 +18108,8 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                         const auto copy=d2vr::NativeWeaponHands::copy();std::array<bool,2> sword_take{},gun_take{};
                                         const auto now_t=GetTickCount64();
                                         {   // engine truth enters ArmSet only here (native_changed): a ticketed equip lands in its arm, a native item that replaces a copy makes it fall
+                                            // v1518: DOTO's hooked equip never reports gadget and power choices (no wheel_choice in the v145815/16 journals): wait longer before "same item"
+                                            arm_set.same_fallback=d2vr::game_traits::ranged_player_weapon_is_voltaic?2000u:d2vr::arm::ArmSet::same_fallback_ms;
                                             const unsigned wheel_mask=(arm_set.pend[0].on && arm_set.pend[0].wheel?1u:0u)|(arm_set.pend[1].on && arm_set.pend[1].wheel?2u:0u);
                                             const auto fx=arm_set.native_changed(arms_native_now(),now_t);
                                             if(fx.copy_displaced) dual_wield_event("\"ev\":\"copy_vs_native\",\"mask\":"+std::to_string(fx.copy_displaced)+",\"melee\":"+std::to_string(arm_set.derive().sword_arm)+",\"slot1\":"+std::to_string(arm_set.slot1_holder()>=0?1:0)+",\"sword\":"+std::to_string(drawn?1:0));
@@ -17244,7 +18122,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                             const bool pressed=grip_now[h]>=(take_down[h]?.4f:.6f),edge=pressed && !take_down[h] && !busy[h] && !(physical_grab_requested && native_grab.holding(h));take_down[h]=pressed;
                                             const bool at_copy=copy.present && d2vr::length(d2vr::Vec3{copy.pos[0],copy.pos[1],copy.pos[2]}-raw_w[h].position)<.45;
                                             sword_take[h]=edge && logic==2 && !drawn && (sheath.in[h] || at_copy);
-                                            gun_take[h]=edge && !left_gun_model.load() && hip_loaded && near_hip(h); // a lying gun: the extras block takes it (v758)
+                                            gun_take[h]=edge && !left_gun_model.load() && hip_loaded && near_hip(h) && !(holster_fresh() && holster_pouch_first[h]); // a lying gun: the extras block takes it (v758); v1516: a nearer giving pouch wins
                                         }
                                         for(unsigned h=0;h<2;++h) { // each take touches its own arm only (sword_take / hip_draw); a role that moves restarts only its own grip machine
                                             const auto plan=arm_set.derive();
@@ -17446,10 +18324,64 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                         {std::lock_guard<std::mutex> hand_lock(hand_state_mutex);empty=(hand_weapon_bits&1u)==0;busy=(dual_wield_enabled?hand_busy(rh):hand_carrying_bits!=0 || hand_holding_object) ||
                                             !hand_state_tick || hip_now<hand_state_tick || hip_now-hand_state_tick>300;hip_carry=controls_carry_snapshot;
                                          other=!empty && std::string_view(left_equip_name)!="Empty";} // the slot outlives the equip name through a holster clip (sim v409)
-                                        const bool gun=left_gun_model.load()!=0;if(gun) hip_loaded=true;else if(other) hip_loaded=false; // a power drawn: the hip is empty
+                                        const bool gun=left_gun_model.load()!=0;
+                                        {   // v1516 (user, headset v1515: "a weapon holstered on my hip, I select another weapon: I expect the weapon on my hip to be preserved for
+                                            // quick access"): the hip showed the engine's holstered gun (hip_loaded, slot 1 empty); any other slot-1 item (the other gun, a power,
+                                            // a gadget, the Heart) took it off the hip. It stays there as a parked copy of itself (gun_drop park, drawn back by a squeeze there).
+                                            static bool hip_was_shown{};static unsigned hip_was_kind{};
+                                            // v1517 (user, headset v1516: "a gun on my hip, I select a crossbow: the gun on my hip just disappeared"; journal 429.4 s: no
+                                            // hip_kept): the other gun arrives while the game is still leaving the wheel, the body frames then invalid, and the one chance
+                                            // was skipped. The keep is pending until it can be made (2.5 s), on the last known pelvis; park_place moves it onto the hip.
+                                            static struct {bool on{};unsigned side{},kind{};UINT64 until{};} hip_keep;
+                                            // v1518 (sim d2-d: the pistol let go away from the hip was DROPPED, then the crossbow parked a second pistol on the hip): the
+                                            // hip shows nothing while the native gun lies in the world (NativeWeaponHands hip: gun_native_lying_), so nothing is kept then
+                                            // (v1519 review: a keep still pending when the dropped gun shows up in the world is dropped too)
+                                            bool native_lying=false;for(const auto& c:d2vr::NativeWeaponHands::gun_copies()) native_lying=native_lying || (c.present && c.native);
+                                            if(native_lying) hip_keep={};
+                                            // v1518 (review): the arriving gun and its kind by the equip NAME too (a crossbow with another bolt has no resolved model,
+                                            // left_gun_model 0: drawing it back must not leave a copy of it on the hip)
+                                            bool gun_named=gun;unsigned kind_now=hip_kind.load();
+                                            {std::lock_guard<std::mutex> hand_lock(hand_state_mutex);const std::string_view en(left_equip_name);
+                                             if(!empty && d2vr::is_gun_equip_name(en)) gun_named=true;
+                                             if(gun_named) kind_now=en.find("rossbow")!=std::string_view::npos?1u:0u;}
+                                            if(hip_was_shown && !empty && !native_lying && hip_keep_on_choice && dual_wield_enabled && copy_hip_park && !(gun_named && kind_now==hip_was_kind))
+                                                hip_keep={true,left_hip_only?0u:(hip_side.load()&1u),hip_was_kind,hip_now+2500};
+                                            if(hip_keep.on && (hip_now>hip_keep.until || (gun_named && kind_now==hip_keep.kind))) hip_keep={};   // drawn back meanwhile: nothing to keep
+                                            if(hip_keep.on && d2vr::finite(holster_frames.pelvis) && d2vr::finite(holster_frames.pelvis_forward) && d2vr::finite(holster_frames.pelvis_left) &&
+                                               d2vr::length(holster_frames.pelvis_left)>.5) {
+                                                const unsigned side=hip_keep.side;bool parked_there=false;
+                                                for(const auto& c:d2vr::NativeWeaponHands::gun_copies()) parked_there=parked_there || (c.present && c.park==static_cast<int>(side));
+                                                if(!parked_there) {
+                                                    const bool emily=(avatar_emily.load()>=0?avatar_emily.load():hip_owner.load())==1;
+                                                    d2vr::NativeWeaponHands::Request r{};r.op=d2vr::NativeWeaponHands::Op::gun_drop;r.side=side;r.park=true;
+                                                    r.decl=hip_keep.kind==1?(emily?"models/campaign/dunwall/midnightassets/crossbow_emily_midnight.def":"models/campaign/dunwall/midnightassets/crossbow_corvo_midnight.def"):
+                                                                           (emily?"models/campaign/dunwall/midnightassets/gun_emily_midnight.def":"models/campaign/dunwall/midnightassets/gun_corvo_midnight.def");
+                                                    const auto& fw=holster_frames.pelvis_forward;const auto& lf=holster_frames.pelvis_left;   // upright; park_place sets the hip's own frame each tick
+                                                    const d2vr::Vec3 at=holster_frames.pelvis+lf*(side?-.21:.21)+d2vr::Vec3{0,0,-.05};   // the hip formula (hip_at)
+                                                    r.pos={static_cast<float>(at.x),static_cast<float>(at.y),static_cast<float>(at.z)};
+                                                    r.axis={static_cast<float>(fw.x),static_cast<float>(fw.y),static_cast<float>(fw.z),static_cast<float>(lf.x),static_cast<float>(lf.y),static_cast<float>(lf.z),0.f,0.f,1.f};
+                                                    const bool queued=d2vr::NativeWeaponHands::request(r);if(queued) {++copy_parks;++hip_kept_parks;}
+                                                    dual_wield_event("\"ev\":\"hip_kept\",\"side\":"+std::to_string(side)+",\"kind\":"+std::to_string(hip_keep.kind)+",\"queued\":"+std::to_string(queued?1:0));
+                                                }
+                                                hip_keep={};
+                                            }
+                                            hip_was_shown=hip_loaded && empty && !native_lying;if(hip_was_shown) hip_was_kind=hip_kind.load();
+                                        }
+                                        if(gun) hip_loaded=true;else if(other) hip_loaded=false; // a power drawn: the hip is empty (v1516: its gun was kept there as a copy, above)
+                                        if(hip_loaded && !gun) {   // v1533 hip swap: the engine's gun went onto a hip that carried a parked copy: one gun per hip, the newest wins
+                                            const unsigned s=hip_side.load()&1u;static UINT64 unpark_at{};
+                                            bool parked=false;for(const auto& c:d2vr::NativeWeaponHands::gun_copies()) parked=parked || (c.present && !c.native && c.park==static_cast<int>(s));
+                                            if(parked && hip_now-unpark_at>=300) {unpark_at=hip_now;
+                                                d2vr::NativeWeaponHands::Request r{};r.op=d2vr::NativeWeaponHands::Op::gun_unpark;r.side=s;
+                                                const bool queued=d2vr::NativeWeaponHands::request(r);
+                                                dual_wield_event("\"ev\":\"hip_swap\",\"hip\":"+std::to_string(s)+",\"by\":\"native\",\"queued\":"+std::to_string(queued?1:0));}
+                                        }
                                         if(gun) {std::lock_guard<std::mutex> hand_lock(hand_state_mutex);hip_kind=std::string_view(left_equip_name).find("rossbow")!=std::string_view::npos?1u:0u;}
                                         const auto hip_current=hip_carry?d2vr::rig::native_carry_current(control_reader,image_base,*hip_carry):std::nullopt;
-                                        bool object_claim=native_interaction_aim.has_target(static_cast<int>(rh),hip_now) || (!sword_owns &&
+                                        // v1516 (user, headset v1515: "a grenade or mine in a holster blocks the hip weapon pickup"): a belt stand-in beside the hip is the
+                                        // game's Use target for this hand (a pickup); it is no object claim on the hip draw (its Use is blocked anyway)
+                                        bool object_claim=(native_interaction_aim.has_target(static_cast<int>(rh),hip_now) &&
+                                                           !d2vr::NativeWeaponHands::is_belt_entity(native_interaction_aim.target_owner(static_cast<int>(rh),hip_now))) || (!sword_owns &&
                                             (grip_intent_out[mh].use_started || grip_intent_out[mh].fist_started));
                                         bool physical_ready=true;
                                         if(physical_grab_requested) {
@@ -17465,7 +18397,9 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                         // v1224: a native catch claimed during the engine's unequip (gun_catch.hpp): the gun slot 1 still shows is the one on its way
                                         // back to this hand, not a gun this hand holds; the catch's expect stays armed until the equip lands
                                         bool catch_pending=false;for(const auto& c:d2vr::NativeWeaponHands::gun_copies()) catch_pending=catch_pending || (c.present && c.claimed);
-                                        in.zone=at_hip;in.drawn=gun && !catch_pending;in.empty=empty;in.loaded=hip_loaded;
+                                        // v1533: a full hip takes the gun too (the copy parked there goes back once it is holstered, below)
+                                        in.zone=at_hip && !(holster_fresh() && holster_pouch_first[rh]);   // v1516: a nearer giving pouch takes the squeeze
+                                        in.drawn=gun && !catch_pending;in.empty=empty;in.loaded=hip_loaded;
                                         // v763 (user, headset v762: the left hand could not let go of its gun; no drop or holster in the journal): the physical
                                         // lanes' readiness gates a draw (draw_authorized), not a gun already in the hand. Dual wield: it no longer blocks holding it.
                                         const bool lanes_busy=!hip_current || !physical_ready;
@@ -17506,6 +18440,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                             r.op=o.action==d2vr::GunGrip::Action::draw?d2vr::NativeWeaponHands::Op::gun_draw:d2vr::NativeWeaponHands::Op::gun_holster;
                                             if(o.expected) dual_wield_event("\"ev\":\"pickup_redraw\",\"hand\":"+std::to_string(rh));
                                             if(o.action==d2vr::GunGrip::Action::draw && choke_owner)r.manual_generation=manual_equip.reserve_hip(*choke_owner);
+                                            if(o.action==d2vr::GunGrip::Action::holster) hip_side=left_hip_only?0u:rh;   // the hip of the hand that holstered it
                                             if(o.action==d2vr::GunGrip::Action::holster && choke_owner) {
                                                 r.manual_generation=manual_equip.holster();r.manual_owner=*choke_owner;r.manual_xr_epoch=game_xr->pose_epoch();
                                             }
@@ -17591,8 +18526,9 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                             const std::array<bool,2> copy_now{copies_ok && (varms&1u) && !native,copies_ok && (varms&2u)};
                                             for(unsigned s=0;s<2;++s) voltaic_copy_at[s].store(copy_now[s],std::memory_order_relaxed);
                                             voltaic_copy_on.store(copy_now[0] || copy_now[1],std::memory_order_relaxed);   // v145743: on unless build/no-voltaic-copy
-                                            static const d2vr::held_copy::Pose forearm_offset=[]{const auto c=d2vr::power_hand::mirror_correction(d2vr::power_hand::weapon_tag_rot);
-                                                d2vr::held_copy::Pose p{};for(unsigned i=0;i<3;++i) p.basis[i]={c[i],c[3+i],c[6+i]};return p;}();   // right: item axis i = column i of C
+                                            // v145817: per tick (the skeleton's mirror resolves after the first calibration), with its offset
+                                            const d2vr::held_copy::Pose forearm_offset=[]{const auto t=voltaic_right();
+                                                d2vr::held_copy::Pose p{};for(unsigned i=0;i<3;++i) p.basis[i]={t.rot[i],t.rot[3+i],t.rot[6+i]};p.position={t.pos[0],t.pos[1],t.pos[2]};return p;}();   // right: item axis i = column i of the tag
                                             static const d2vr::held_copy::Pose left_offset=[]{d2vr::held_copy::Pose p{};p.basis={d2vr::Vec3{1,0,0},d2vr::Vec3{0,1,0},d2vr::Vec3{0,0,1}};return p;}();   // left: the engine's own tag (identity)
                                             d2vr::NativeWeaponHands::forearm_copy(0,copy_now[0]?&left_offset:nullptr);
                                             d2vr::NativeWeaponHands::forearm_copy(1,copy_now[1]?&forearm_offset:nullptr);
@@ -17628,10 +18564,24 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                                 if(d2vr::NpcWeaponPickup::take_lost(h)) {arm_set.release(h);ex=E::none;ex_held[h]=false;}
                                                 else if(released && ex_held[h] && logic==2) { // let go: at the hip a gun goes back (it never left the inventory); elsewhere it falls or flies
                                                     ex_held[h]=false;const auto v=d2vr::grab_limit(hv*1.5,20);
-                                                    dual_wield_event("\"ev\":\"release\",\"hand\":"+std::to_string(h)+",\"kind\":"+std::to_string(static_cast<unsigned>(ex))+",\"hip\":"+std::to_string(near_hip(h)?1:0));
+                                                    // 2026-11-27 (user, headset v1509: the copy crossbow / pistol fell on the floor at the hip, the right hand never had a hip):
+                                                    // a copy gun let go at THIS hand's own hip is parked there (gun_drop park: held at that hip, drawn back by a squeeze there)
+                                                    const unsigned own=own_hip(h);bool at_own=false;
+                                                    {const auto hn=GetTickCount64();std::lock_guard<std::mutex> hip_lock(hand_state_mutex);
+                                                     at_own=hands[h] && hip_xr_side[own] && hip_pose_epoch==game_xr->pose_epoch() && hn>=hip_pose_tick && hn-hip_pose_tick<=250 &&
+                                                        d2vr::length(d2vr::Vec3{(*hands[h])[0],(*hands[h])[1],(*hands[h])[2]}-*hip_xr_side[own])<=.17;}
+                                                    // v1533 (user: "a new gun on an occupied hip should replace the old one, as on the belt"): a full hip takes it too. Its parked
+                                                    // copy goes back (gun_drop's unpark); the engine's holstered gun leaves the hip (hip_loaded off: it stays in the inventory)
+                                                    const bool park=copy_hip_park && d2vr::arm::native_gun(ex) && at_own;
+                                                    if(park && hip_full(own)) {
+                                                        if(hip_loaded && !left_gun_model.load() && (hip_side.load()&1u)==own) hip_loaded=false;
+                                                        dual_wield_event("\"ev\":\"hip_swap\",\"hand\":"+std::to_string(h)+",\"hip\":"+std::to_string(own)+",\"by\":\"copy\"");
+                                                    }
+                                                    dual_wield_event("\"ev\":\"release\",\"hand\":"+std::to_string(h)+",\"kind\":"+std::to_string(static_cast<unsigned>(ex))+",\"hip\":"+std::to_string(near_hip(h)?1:0)+",\"park\":"+std::to_string(park?1:0)+",\"own_hip\":"+std::to_string(at_own?1:0));
                                                     if(ex==E::guard_sword || ex==E::guard_pistol) d2vr::NpcWeaponPickup::release(h,hw.position,v,rows);
-                                                    else if(!near_hip(h)) {d2vr::NativeWeaponHands::Request r{};r.op=d2vr::NativeWeaponHands::Op::gun_drop;r.side=h;r.decl=def_of(ex,h);
-                                                        r.pos={fl(hw.position.x),fl(hw.position.y),fl(hw.position.z)};r.vel={fl(v.x),fl(v.y),fl(v.z)};r.axis=rows;d2vr::NativeWeaponHands::request(r);}
+                                                    else if(park || !near_hip(h) || copy_hip_park) {d2vr::NativeWeaponHands::Request r{};r.op=d2vr::NativeWeaponHands::Op::gun_drop;r.side=h;r.decl=def_of(ex,h);r.park=park;
+                                                        r.pos={fl(hw.position.x),fl(hw.position.y),fl(hw.position.z)};if(!park) r.vel={fl(v.x),fl(v.y),fl(v.z)};r.axis=rows;
+                                                        if(d2vr::NativeWeaponHands::request(r) && park) ++copy_parks;}
                                                     arm_set.release(h);ex=E::none;game_xr->pulse(h,.25f,.05f);
                                                 }
                                             } else if(fresh_squeeze && logic==2 && !busy_ex[h] && arm_set.free_for_pickup(h) && !(h==mh && sword_owns) && !(h==rh && (gun_owns || hip_draw_reserved || slot1_ex))) {
@@ -17640,7 +18590,9 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                                 // v758: either hand takes either lying gun: the game's own when slot 1 is free (this hand then drives slot 1), else this hand's copy
                                                 // v763 (user: "juggle it like the sword"): a gun in flight is caught too
                                                 for(const auto& c:d2vr::NativeWeaponHands::gun_copies()) if(!taken && c.present && !c.claimed && c.def &&
-                                                    d2vr::held_copy::in_reach(hr.position,{c.pos[0],c.pos[1],c.pos[2]})) {
+                                                    (c.park<0?d2vr::held_copy::in_reach(hr.position,{c.pos[0],c.pos[1],c.pos[2]}):   // a parked copy: its own hip's hand, close (2026-11-27)
+                                                     c.park==static_cast<int>(own_hip(h)) && !(holster_fresh() && holster_pouch_first[h]) &&   // v1516: a nearer giving pouch takes the squeeze
+                                                     d2vr::held_copy::in_reach(hr.position,{c.pos[0],c.pos[1],c.pos[2]},.22))) {
                                                     const E kind=d2vr::held_copy::kind_of(c.def)==d2vr::held_copy::Kind::crossbow?E::crossbow:E::pistol;
                                                     // native only when the engine's slot 1 is free for this arm (ArmSet::pickup); with a power or gadget in the other arm, or a
                                                     // power in this one, the gun is this arm's copy (the power stays or swaps), never an overwrite
@@ -17674,37 +18626,53 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                             // pocket) and pulling out takes the gadget it last held (or the Heart). As a catch: this hand claims slot 1 (ArmSet::catch_gadget)
                                             // and the item is equipped by its inventory name (gadget_restore_item below). Nothing to give: an "empty" double tick.
                                             if(holster_draw_enabled) {
-                                                static std::array<UINT64,2> empty_tick_at{},check_until{};static std::array<bool,2> check_heart{};
-                                                {static UINT64 seen{};if(const auto e=holster_forget_epoch.load(std::memory_order_relaxed);e!=seen) {seen=e;empty_tick_at={};check_until={};check_heart={};}}   // a load: no pull carries over
+                                                static std::array<UINT64,2> empty_tick_at{},check_until{};static std::array<bool,2> check_heart{};static std::array<int,2> check_pouch{-1,-1};
+                                                {static UINT64 seen{};if(const auto e=holster_forget_epoch.load(std::memory_order_relaxed);e!=seen) {seen=e;empty_tick_at={};check_until={};check_heart={};check_pouch={-1,-1};}}   // a load: no pull carries over
                                                 const auto now_d=GetTickCount64();
                                                 if(empty_tick_at[h] && now_d>=empty_tick_at[h]) {empty_tick_at[h]=0;game_xr->pulse(h,.15f,.012f);}
                                                 if(check_until[h]) {   // the equip landed? checked every frame until the deadline (it may be thrown or put back again
                                                     // before then); never by the deadline: a failure, and a pouch whose gadget ran out forgets it
                                                     bool heart_now{};{std::lock_guard<std::mutex> l(hand_state_mutex);heart_now=std::string_view(left_equip_name).find("eart")!=std::string_view::npos;}
                                                     const bool landed=(slot1_arm_now()&1u)==h && (check_heart[h]?heart_now:left_gadget.load());
+                                                    // v145838: either mode is put back (a non-lethal pouch must not give a lethal mine either); the restore does nothing when it matches
+                                                    if(landed && check_pouch[h]>=0) if(const int m=pouch_hook_mode[static_cast<unsigned>(check_pouch[h])&1u].load(std::memory_order_relaxed);m>=0) {
+                                                        hook_mode_want.store(m,std::memory_order_relaxed);hook_mode_restore_at.store(now_d+350,std::memory_order_relaxed);}   // v1523: after the draw settles
                                                     if(landed || now_d>=check_until[h]) check_until[h]=0;
-                                                    if(!landed && !check_until[h]) {++holster_draw_failed;game_xr->pulse(h,.15f,.012f);empty_tick_at[h]=now_d+40;if(!check_heart[h]) holster_pouch_key.store(nullptr);
+                                                    if(!landed && !check_until[h]) {++holster_draw_failed;game_xr->pulse(h,.15f,.012f);empty_tick_at[h]=now_d+40;
+                                                        if(!check_heart[h] && check_pouch[h]>=0 && pouch_count[static_cast<unsigned>(check_pouch[h])].load()<=0) pouch_keys[static_cast<unsigned>(check_pouch[h])].store(nullptr);   // v1516: only a pouch whose kind ran out forgets it
                                                         dual_wield_event("\"ev\":\"pouch_draw_failed\",\"hand\":"+std::to_string(h)+",\"heart\":"+std::to_string(check_heart[h]?1:0));}
                                                 }
-                                                const auto place=holster_fresh()?holster_in[h].place:d2vr::HolsterPlace::none;const bool pocket=place==d2vr::HolsterPlace::heart_pocket;
-                                                bool claim=native_interaction_aim.has_target(static_cast<int>(h),now_d);   // the game offers this hand something: that Use wins
+                                                // v1516 (user, headset v1515: "a grenade or mine in a holster blocks the right or left hip weapon pickup"): the pouch (13 cm) and the
+                                                // hip (17 cm) zones overlap; a hand nearer a hip that holds a gun leaves the squeeze to that hip's draw (holster_hip_first)
+                                                const auto place=holster_fresh() && !holster_hip_first[h]?holster_in[h].place:d2vr::HolsterPlace::none;const bool pocket=place==d2vr::HolsterPlace::heart_pocket;
+                                                // v1514 (user, headset v1513 / DOTO v145813: "I cannot take the mine or grenade back from my belt"; DOTO: "it always appears in my
+                                                // right hand"): the belt's stand-in is a world pickup beside the pouch: the game offered it to the hand (a claim: D2 5 draws armed,
+                                                // 5 cancelled, 0 drawn; DOTO none armed) and its Use looted it (belt_loot_undone 6 / 3; DOTO then equipped the mine in slot 1's
+                                                // hand, the right). It claims nothing, and its Use is blocked (below, with the Heart's).
+                                                const bool any_belt=d2vr::NativeWeaponHands::belt_entity[0].load(std::memory_order_relaxed) || d2vr::NativeWeaponHands::belt_entity[1].load(std::memory_order_relaxed);
+                                                bool claim=native_interaction_aim.has_target(static_cast<int>(h),now_d) &&
+                                                    !d2vr::NativeWeaponHands::is_belt_entity(native_interaction_aim.target_owner(static_cast<int>(h),now_d));   // the game offers this hand something: that Use wins
                                                 if(physical_grab_requested) if(const auto lanes=native_grab.diagnostics(now_d)) {const auto& lane=(*lanes)[h];
-                                                    claim=claim || lane.focus || lane.held || lane.pending_release || lane.deferred || lane.occupied || lane.candidates!=0;}   // a body, a bottle in reach
+                                                    const bool at_belt=any_belt && (place==d2vr::HolsterPlace::pouch_left || place==d2vr::HolsterPlace::pouch_right);
+                                                    claim=claim || (lane.focus && !d2vr::NativeWeaponHands::is_belt_entity(lane.focus->entity)) || lane.held || lane.pending_release || lane.deferred || lane.occupied ||
+                                                        (lane.candidates!=0 && !at_belt);}   // a body, a bottle in reach (at the belt its stand-in is one)
                                                 const bool empty_hand=holster_held[h]==d2vr::HeldKind::empty && ex==E::none && !busy_ex[h] && !gadget_take.id && !gadget_restore_at && !check_until[h];
                                                 const bool suspended=logic!=2 || x_wheel.wheel() || claim || full_body.owned(2+h)>0 || authored_camera ||
                                                     (h==(sword_arm_now()&1u) && sword_owns) || (h==(slot1_arm_now()&1u) && (gun_owns || hip_draw_reserved));
                                                 d2vr::HolsterRig::DrawIn din{};din.grip=gnow[h];din.empty_hand=empty_hand;din.suspended=suspended || !empty_hand || holster_sheath_in[h] || holster_shoulder_in[h];   // anything in the hand mid-pull cancels it
-                                                din.have_item=pocket?heart_pocket_enabled:holster_pouch_key.load()!=nullptr;din.hand=hr.position;din.now=d2vr::precise_s();din.place=place;
+                                                const int dside=pouch_side(place);   // v1516: this pouch's own gadget, while the inventory has one (-1: not counted yet)
+                                                din.have_item=pocket?heart_pocket_enabled:pouch_key_at(place)!=nullptr && (dside<0 || pouch_count[static_cast<unsigned>(dside)].load()!=0);
+                                                din.hand=hr.position;din.now=d2vr::precise_s();din.place=place;
                                                 const auto dout=holster_rig.draw(h,din);
                                                 if(dout.armed) {++holster_armed;game_xr->pulse(h,.2f,.012f);dual_wield_event("\"ev\":\"pouch_armed\",\"hand\":"+std::to_string(h)+",\"place\":\""+holster_place_name(dout.place)+"\"");}
                                                 if(dout.cancelled) {++holster_cancelled;dual_wield_event("\"ev\":\"pouch_cancel\",\"hand\":"+std::to_string(h));}
                                                 if(dout.empty) {++holster_empty;game_xr->pulse(h,.15f,.012f);empty_tick_at[h]=now_d+40;dual_wield_event("\"ev\":\"pouch_empty\",\"hand\":"+std::to_string(h));}
                                                 if(dout.committed) {
-                                                    const bool heart_draw=dout.place==d2vr::HolsterPlace::heart_pocket;const char* key=heart_draw?"heart":holster_pouch_key.load();
+                                                    const bool heart_draw=dout.place==d2vr::HolsterPlace::heart_pocket;const char* key=heart_draw?"heart":pouch_key_at(dout.place);
                                                     const auto cfx=arm_set.catch_gadget(h,now_d,left_aim_equip_revision.load(std::memory_order_acquire));
                                                     if(key && !cfx.refused) {
                                                         arms_apply(cfx,"pouch_draw");arms_publish();gadget_claim_tick=now_d;gadget_restore_item=key;gadget_restore_at=now_d;
-                                                        check_until[h]=now_d+1500;check_heart[h]=heart_draw;++holster_draws;game_xr->pulse(h,.55f,.025f);
+                                                        check_until[h]=now_d+1500;check_heart[h]=heart_draw;check_pouch[h]=pouch_side(dout.place);++holster_draws;game_xr->pulse(h,.55f,.025f);
                                                         dual_wield_event("\"ev\":\"pouch_draw\",\"hand\":"+std::to_string(h)+",\"place\":\""+holster_place_name(dout.place)+"\",\"key\":\""+key+"\"");
                                                     } else {++holster_draw_failed;dual_wield_event("\"ev\":\"pouch_draw_refused\",\"hand\":"+std::to_string(h)+",\"key\":"+std::to_string(key?1:0));}
                                                 }
@@ -17730,7 +18698,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                             }
                                         }
                                         if(gadget_restore_at && g_wheel_commit_tick>gadget_claim_tick) {gadget_restore_at=0;gadget_restore_item=nullptr;} // v1090: the wheel's newer choice wins
-                                        if(gadget_restore_at && GetTickCount64()>=gadget_restore_at) { // a caught last grenade or the Heart: slot 1 emptied, equip it again
+                                        if(gadget_restore_at && GetTickCount64()>=gadget_restore_at && !left_equip_waits_block(gadget_restore_at)) { // a caught last grenade or the Heart: slot 1 emptied, equip it again (v1523: after Block)
                                             bool slot1_empty{};{std::lock_guard<std::mutex> l(hand_state_mutex);slot1_empty=(hand_weapon_bits&1u)==0;}
                                             // v779: an item that never left the inventory (the Heart) is equipped by its inventory name. v1046: that happens once the take succeeded, whatever slot 1 holds (the
                                             // other arm's gun follows ArmSet's arrival rules, like a wheel choice); only the hand's own unequip (60 ms) is waited for, else it would undo the equip.
@@ -17845,7 +18813,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                 // Dual wield: holding A opens the right hand's wheel, as X the left's (v779, user, headset v778: "jump on the right stick up,
                                 // A holds the wheel, mirrored with the left controller"; v762-v778 it was B, as a held A also swam up): the jump is the right
                                 // stick pushed up (JumpStick, below). B is free: its native hold (put the weapons away) is the hands' job in VR.
-                                const bool a_wheel=dual_wield_enabled && (logic==2 || x_wheel.wheel()) && game_xr->controller_input.a;
+                                const bool a_wheel=dual_wield_enabled && (logic==2 || x_wheel.wheel()) && game_xr->controller_input.a && !(foresight_buttons && d2vr::foresight_spirit.load(std::memory_order_relaxed));   // 2026-11-27: A is Mark in Foresight
                                 x_wheel.update(input.x,a_wheel,controls_focus && !input.menu_modifier && (logic==2 || x_wheel.wheel()),GetTickCount64()); // either hand points at the wheel
                                 static int wheel_open_hand=-1;if(x_wheel.wheel()) wheel_open_hand=x_wheel.hand();
                                 // Independent arm state (ArmSet): the wheel an arm opened routes its slot-1 item to THAT arm; the other arm keeps exactly what it holds (a
@@ -17876,6 +18844,16 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     dual_wield_event("\"ev\":\"wheel_commit\",\"hand\":"+std::to_string(wheel_open_hand)+",\"sector\":"+std::to_string(wheel_dial_sector)+",\"dial\":"+std::to_string(wheel_open_dial)+",\"stick\":"+std::to_string(wheel_open_stick)+",\"equip\":\""+[]{std::lock_guard<std::mutex> l(hand_state_mutex);std::string n(left_equip_name);for(auto& c:n) if(c=='"' || c==92 || static_cast<unsigned char>(c)<32) c='?';return n;}()+"\""+
                                         ",\"ranged\":"+std::to_string(plan.slot1_arm)+",\"gun\":"+std::to_string(d2vr::arm::native_gun(held)?static_cast<unsigned>(held):0u)+",\"other\":"+std::to_string(d2vr::arm::slot1_only(held)?1:0)+
                                         ",\"ticket\":"+std::to_string(arm_set.pend[h].ticket)+",\"decl\":"+std::to_string(static_cast<unsigned long long>(wheel_commit_decl)));}};
+                                if(dual_wield_enabled && !x_wheel.wheel() && wheel_test_pending.load(std::memory_order_acquire)) {   // v1519 test "wheel left|right <item>"
+                                    int t=-1;const char* decl=nullptr;{std::lock_guard<std::mutex> l(wheel_test_m);t=wheel_test_hand;decl=wheel_test_decl;wheel_test_pending.store(false,std::memory_order_relaxed);}
+                                    // ponytail: the equip skips the game's wheel equip 0x7fb350 (no wheel_choice_seq: the same item is decided by ArmSet's
+                                    // fallback, as DOTO's gadget/power picks are in play); a real same-item wheel test needs that hook's call
+                                    if(t>=0 && decl) {
+                                        wheel_open_hand=t;const int sector=wheel_dial_sector;wheel_dial_sector=0;
+                                        wheel_open_seq=d2vr::NativeManualEquipRuntime::wheel_choice_seq.load(std::memory_order_acquire);arm_set.wheel_open(GetTickCount64());
+                                        d2vr::NativeRangedFire::note_wheel_open(static_cast<unsigned>(t));wheel_to_hand();wheel_dial_sector=sector;
+                                        d2vr::NativeWeaponHands::Request r{};r.op=d2vr::NativeWeaponHands::Op::test_equip;r.decl=decl;
+                                        if(!d2vr::NativeWeaponHands::request(r)) dual_wield_event("\"ev\":\"wheel_test_queue_full\"");}}
                                 if(dual_wield_enabled && wheel_commit_hand>=0) {   // the chosen item: exact same-item test (or the 700 ms fallback inside ArmSet::native_changed)
                                     const unsigned h=static_cast<unsigned>(wheel_commit_hand);
                                     if(!(arm_set.pend[h].on && arm_set.pend[h].wheel && arm_set.pend[h].chosen==0)) wheel_commit_hand=-1;
@@ -18113,7 +19091,8 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                             shot.origin[0]=static_cast<float>(muzzle.x);shot.origin[1]=static_cast<float>(muzzle.y);shot.origin[2]=static_cast<float>(muzzle.z);
                                             for(unsigned r=0;r<3;++r) {shot.axis[r*3]=static_cast<float>(pose->basis[r].x);shot.axis[r*3+1]=static_cast<float>(pose->basis[r].y);shot.axis[r*3+2]=static_cast<float>(pose->basis[r].z);}
                                             {const auto ge=d2vr::NativeWeaponHands::held_copy_entity(h);shot.entity=ge.first;shot.entity_id=ge.second;} // the shot's sound and flash belong to this gun, not the native one in the other hand
-                                            if(d2vr::NativeRangedFire::fire(shot)) game_xr->pulse(h,.6f,.06f);else if(!edge) held_retry[h]=now_f+200;
+                                            if(d2vr::NativeRangedFire::fire(shot)) {game_xr->pulse(h,.6f,.06f);gun_kick(h,ex==E::crossbow?d2vr::gun_recoil::crossbow:d2vr::gun_recoil::pistol,false);}
+                                            else if(!edge) held_retry[h]=now_f+200;
                                         }
                                     }
                                     // v145799 (DOTO): the right forearm's Voltaic copy fires as the native forearm gun does: on its hand's grip + trigger only, never
@@ -18126,7 +19105,9 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     if constexpr(d2vr::game_traits::ranged_player_weapon_is_voltaic) if(logic==2) for(unsigned ch=0;ch<2;++ch) {
                                         static std::array<bool,2> copy_down{};static std::array<std::uint64_t,2> copy_retry{};
                                         if(!voltaic_copy_at[ch].load(std::memory_order_relaxed)) {copy_down[ch]=false;voltaic_charge[ch]={};copy_busy_bits.fetch_and(~(1u<<ch),std::memory_order_relaxed);continue;}
-                                        const bool copy_busy=grip_intent_out[ch].grab || (physical_grab_requested && native_grab.holding(ch)) || weapon_owns(ch) || fist_take[ch];
+                                        // v145818: an arm keeps its forearm gun while its hand holds a gadget (VoltaicArms::keep_on_other): the gadget's trigger is the gadget's
+                                        const bool copy_busy=grip_intent_out[ch].grab || (physical_grab_requested && native_grab.holding(ch)) || weapon_owns(ch) || fist_take[ch] ||
+                                            (ch==rh && left_gadget.load(std::memory_order_relaxed));
                                         if(copy_busy) copy_busy_bits.fetch_or(1u<<ch,std::memory_order_relaxed);else copy_busy_bits.fetch_and(~(1u<<ch),std::memory_order_relaxed);   // Task 8: the ring hides on the same predicate
                                         const bool pull=!copy_busy && raw_grip(ch)>=.55f && raw_trigger(ch)>=(copy_down[ch]?.35f:.55f),edge=pull && !copy_down[ch];copy_down[ch]=pull;
                                         const auto now_c=GetTickCount64();
@@ -18140,7 +19121,8 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                             d2vr::NativeRangedFire::Shot shot{};shot.side=ch;shot.kind=d2vr::NativeRangedFire::Shot::crossbow;shot.entity=ge.first;shot.entity_id=ge.second;shot.charged=step.charged;shot.overcharged=step.overcharged;
                                             shot.origin[0]=static_cast<float>(aim.position.x);shot.origin[1]=static_cast<float>(aim.position.y);shot.origin[2]=static_cast<float>(aim.position.z);
                                             for(unsigned r=0;r<3;++r) {shot.axis[r*3]=static_cast<float>(aim.basis[r].x);shot.axis[r*3+1]=static_cast<float>(aim.basis[r].y);shot.axis[r*3+2]=static_cast<float>(aim.basis[r].z);}
-                                            if(fresh && ge.first && d2vr::NativeRangedFire::fire(shot)) {voltaic_stats[1].fetch_add(1,std::memory_order_relaxed);if(step.charged) voltaic_charged_shots.fetch_add(1,std::memory_order_relaxed);game_xr->pulse(ch,step.charged?.9f:.6f,step.charged?.12f:.06f);}
+                                            if(fresh && ge.first && d2vr::NativeRangedFire::fire(shot)) {voltaic_stats[1].fetch_add(1,std::memory_order_relaxed);if(step.charged) voltaic_charged_shots.fetch_add(1,std::memory_order_relaxed);game_xr->pulse(ch,step.charged?.9f:.6f,step.charged?.12f:.06f);
+                                                gun_kick(ch,step.overcharged?d2vr::gun_recoil::voltaic_overcharged:step.charged?d2vr::gun_recoil::voltaic_charged:d2vr::gun_recoil::voltaic,false);}
                                             else {voltaic_stats[2].fetch_add(1,std::memory_order_relaxed);if(!edge) copy_retry[ch]=now_c+200;}
                                         } else if(step.charging && step.charge_started) game_xr->pulse(ch,.25f,.05f);   // the charge began
                                     }
@@ -18390,6 +19372,10 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                 // sword too). It comes out only by hand, from the hip.
                                 if(logic==2 && hip_loaded && !left_gun_model.load()) {bool empty{};{std::lock_guard<std::mutex> l(hand_state_mutex);empty=(hand_weapon_bits&1u)==0;}
                                     if(empty) {input.left_trigger=0;lt_kill|=8u;}}
+                                // v1521: a slot 1 emptied by a pouch or Heart stow stays empty: its trigger never redraws the last item (the mod's own
+                                // pointing Use still reads the physical trigger)
+                                if(logic==2 && !stow_trigger_redraw && slot1_stow_empty.load(std::memory_order_relaxed) && input.left_trigger>0) {
+                                    input.left_trigger=0;lt_kill|=256u;stow_trigger_kills.fetch_add(1,std::memory_order_relaxed);}
                                 // The sword attacks only by swinging; the right trigger just interacts (pointing).
                                 // A left trigger squeezed while the left grip is held (fist/grab) never fires.
                                 // Hand gestures (vr_gestures.hpp): sword held across the body blocks; optional power casts.
@@ -18436,7 +19422,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     if(crouch.crouched) ++crouch_native_frames;
                                     // Physical crouch: sitting down in real life crouches the character (native toggle pulse).
                                     {
-                                        const bool allowed=physical_crouch_enabled && crouch.valid && physical_drop_valid.load() && f.allowed;
+                                        const bool allowed=physical_crouch_enabled && crouch.valid && physical_drop_valid.load() && f.allowed && !d2vr::foresight_spirit.load(std::memory_order_relaxed);   // 2026-11-27: native B is "down" in the Foresight spirit
                                         if(physical_crouch.update(physical_drop.load(),crouch.crouched,crouch.forced,allowed,f.now_ms)) {physical_crouch_pulse=true;}
                                         else physical_crouch_pulse=false;
                                         const double lift=crouch_lift.update(physical_crouch_enabled && physical_crouch.compensate(crouch.crouched),native_camera_up.load(),f.now_ms);
@@ -18579,6 +19565,17 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                 const auto power_latch=power_cancel_latch.update(raw_trigger(rh),raw_grip(rh),
                                     logic==2 && power_grip_cancel_enabled && native_power_cancel_installed && left_power_item.load(std::memory_order_relaxed) && !left_gadget && !timepiece_out());
                                 if(power_latch.cancel_edge) {d2vr::NativePowerCancel::request(GetTickCount64());++power_grip_cancels;game_xr->pulse(rh,.35f,.04f);}
+                                {   // 2026-11-27 (user, DOTO: "I cannot despawn a Displace marker with the grip"): the flat game despawns it with Interact (native X ->
+                                    // DespawnSwapper, entered only while it is available: swapper_despawnable). A grip press of the power hand with nothing in it, no aim,
+                                    // no trigger, no Use target and outside the Foresight spirit (there X is Mark) sends a 100 ms X tap (a longer X is the holster toggle).
+                                    static bool dg_was{};const bool dg=raw_grip(rh)>=(dg_was?.35f:.55f),dg_edge=dg && !dg_was;dg_was=dg;
+                                    if constexpr(d2vr::game_traits::available_states_owner!=0) if(dg_edge && logic==2 && displace_grip_despawn) {
+                                        const auto ps=d2vr::NativePowerObserver::latest();
+                                        if(ps.swapper_despawnable && !ps.swapper_aiming && !power_latch.suppress_trigger && !power_latch.cancel_edge && raw_trigger(rh)<.25f &&
+                                           !native_grab.holding(rh) && !(rh?right_interaction:left_interaction).interact && !d2vr::foresight_spirit.load(std::memory_order_relaxed))
+                                            {displace_despawn_until=GetTickCount64()+100;++displace_despawns;game_xr->pulse(rh,.35f,.04f);}
+                                    }
+                                }
                                 if(logic==2) {
                                     if(deliberate_choke) input.right_grip=1;
                                     // The free right trigger blocks (native RB, like the right grip without a prop); so does the block pose.
@@ -18602,7 +19599,9 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                         // squeeze that is (or may become) a Use; a choke keeps its own RB (choke_route), a held gun its own grip.
                                         const bool left_use_squeeze=d2vr::block_yields_to_left_use(raw_grip(rh)>.35f,gun_grip.held(),
                                             choke_route.consume_use || choke_route.rb || deliberate_choke,grip_intent_out[rh].pending_use || grip_intent_out[rh].use);
-                                        if(right_free && sword_grip.held() && sword_in_hand && want && !attack_intent_block_off && !left_use_squeeze && input.left_trigger<=.55f) {input.right_grip=1;++gesture_blocks;} // Block would swallow the attack press
+                                        const auto now_b=GetTickCount64();const bool equip_yield=!block_holds_equip &&   // v1523: Block steps aside for a left equip
+                                            (now_b<block_yield_until.load(std::memory_order_relaxed) || x_wheel.wheel() || now_b-g_wheel_commit_tick<300);
+                                        if(right_free && sword_grip.held() && sword_in_hand && want && !attack_intent_block_off && !left_use_squeeze && !equip_yield && input.left_trigger<=.55f) {input.right_grip=1;++gesture_blocks;} // Block would swallow the attack press
                                         if(vr_combat_enabled && combat_decision.block) ++block_pose_frames;}
                                     if(!vr_combat_enabled && gesture.takedown_pulse) {takedown_strike_until=GetTickCount64()+150;++takedown_gestures;}
                                     if(power_gestures_enabled && gesture.power!=d2vr::PowerGesture::none) {
@@ -18743,6 +19742,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                         // arms a grenade (thrown when the grip opens, with the hand's motion: NativeGrenadeThrow) or places a mine; a grip let go
                                         // unarmed drops it (NativeGadgetDrop, caught again by either hand).
                                         static bool gadget_held{};static d2vr::GadgetFist gadget_fist;static d2vr::GadgetGrip gadget_grip;
+                                        gadget_grip.mine_trigger_arms=mine_trigger_arms_knob;   // v1517: off = the trigger while holding places the mine (the user's spec)
                                         if(dual_wield_enabled) {
                                             const bool grenade=left_gadget && []{std::lock_guard<std::mutex> l(hand_state_mutex);return std::string_view(left_equip_name).find("renade")!=std::string_view::npos;}();
                                             // Task 7: the hand's speed is an explicit input; with the knob off it reads 0, so an open is always today's drop
@@ -18752,6 +19752,15 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                             const d2vr::Vec3 hrel=hv-player_velocity;
                                             const double hand_speed=std::sqrt(hrel.x*hrel.x+hrel.y*hrel.y+hrel.z*hrel.z);
                                             const auto now_g=GetTickCount64();
+                                            if constexpr(d2vr::game_traits::hook_mine_equipment_vtable!=0) {   // v1523: a lethal Hook Mine drawn from its pouch is switched back
+                                                const auto at=hook_mode_restore_at.load(std::memory_order_relaxed);
+                                                if(at && now_g>=at) {
+                                                    const int want=hook_mode_want.load(std::memory_order_relaxed),mode=d2vr::NativePowerObserver::latest().hook_mine_mode;
+                                                    if(!left_gadget || mode<0 || mode==want || now_g>at+2000 || !mine_mode_hold || hook_mode_keep) hook_mode_restore_at.store(0,std::memory_order_relaxed);
+                                                    else if(!gadget_grip.switching()) {gadget_grip.switch_mode(now_g);hook_mode_restore_at.store(0,std::memory_order_relaxed);++hook_mode_restores;
+                                                        dual_wield_event("\"ev\":\"hook_mode_restore\",\"hand\":"+std::to_string(rh)+",\"from\":"+std::to_string(mode)+",\"to\":"+std::to_string(want));}
+                                                }
+                                            }
                                             const auto g=gadget_grip.update(left_gadget,grenade,raw_grip(rh),raw_trigger(rh),now_g,mine_throw_stick?hand_speed:0.,mine_mode_hold);
                                             const auto fl=[](double v){return static_cast<float>(v);};
                                             // The mine's own drop: the loot pickup flown with the mod's physics (never attaches). Used for a slow open and as the throw's fallback.
@@ -18759,28 +19768,184 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                                 d2vr::NativeGadgetDrop::drop(d2vr::gadget_drop::Kind::any,{fl(p.position.x),fl(p.position.y),fl(p.position.z)},{fl(v.x),fl(v.y),fl(v.z)},
                                                     {fl(p.basis[0].x),fl(p.basis[0].y),fl(p.basis[0].z),fl(p.basis[1].x),fl(p.basis[1].y),fl(p.basis[1].z),fl(p.basis[2].x),fl(p.basis[2].y),fl(p.basis[2].z)});};
                                             static struct {bool pending{};std::uint64_t deadline{};std::int32_t count{};d2vr::WorldTrackedPose pose{};d2vr::Vec3 vel{};unsigned hand{};bool grenade{};} throw_fallback;
-                                            if(g.throw_place) { // Task 7: the engine places it along the throw: a native tap (g.native_trigger) aimed by the 250 ms override
+                                            if(g.throw_place && legacy_mine_throw) { // v1512 (build/legacy-mine-throw): placed along the throw's chord, tapped 60 ms after the open
                                                 const auto ov=d2vr::make_throw_override({fl(hw.position.x),fl(hw.position.y),fl(hw.position.z)},{hrel.x,hrel.y,hrel.z},now_g);
                                                 mine_throw_status.last_speed.store(hand_speed);
-                                                if(ov) {d2vr::NativeGadgetAim::set_throw_override(*ov);++mine_throw_status.throw_place;
+                                                if(ov) {d2vr::NativeGadgetAim::set_throw_override(*ov);++mine_throw_status.throw_place;gadget_grip.schedule_tap(now_g+d2vr::GadgetGrip::throw_tap_delay_ms);
                                                     throw_fallback={true,now_g+1500,d2vr::NativeWeaponHands::slot1_count(),hw,hv,rh,grenade};
                                                     dual_wield_event("\"ev\":\"mine_throw_place\",\"hand\":"+std::to_string(rh)+",\"speed\":"+std::to_string(hand_speed));}
                                                 else toss(hw,hv),++mine_throw_status.fallback_drops,g_no_catch_until[rh&1u]=now_g+400; // no usable direction: the old toss
+                                            }
+                                            // v1514 (user, headset v1513: "a thrown mine does not stick to the first wall it hits, it bounces; sometimes an extra mine is thrown";
+                                            // logs: every throw's placement refused, the 1.5 s fallback tossed the stack): the stand-in left the hand along the placement ray (in its
+                                            // way) and bounced off walls. Now the game thread flies the throw ahead (sweeps, stuck at the first surface: throw_prediction), the
+                                            // stand-in replays that flight, the placement ray looks straight at its landing, and the tap is timed so the engine sets the mine
+                                            // down as the stand-in arrives (the engine's delay learned per throw). A refusal leaves the stand-in there as the mine's pickup (one
+                                            // mine out of the stack): never a second toss.
+                                            static struct {bool pending{},predicted{},landed{},used{};std::uint64_t seq{},t0{},tap_at{},land_at{};std::int32_t count{};unsigned hand{};d2vr::Vec3 at{},n{};
+                                                d2vr::Vec3 h0{},side{};std::uintptr_t gadget{};unsigned taps{};bool tap_wait{},valid_press{};std::uint64_t aside_until{};
+                                                bool near_spot{},npc{},near_ok{},natural{},sensor{};std::uint32_t npc_id{};d2vr::Vec3 aim{},aim_n{},press_n{},press_at{},near_at{};} mt;   // v1523: press_at, the cone near spot, natural (the engine's own ray)   // v1522: the engine's spot (landing or near), the press's sensor normal   // v1515: the hand at the throw, the hidden mine; v1516: a press waiting for a valid result; v1517: the stand-in aside until then
+                                            static struct {std::uintptr_t gadget{};std::uint64_t until{};std::int32_t count{};} mt_show_later;   // v1517: a refused throw's mine shows again only as the next of its stack
+                                            const auto sensor_json=[&]{   // v1516: the engine's Placement result now: [have, valid, mm from the aim, normal . landing normal]
+                                                const auto ps=d2vr::NativeGadgetAim::placement_state();const d2vr::Vec3 aim_now=mt.aim;   // v1523: from the spot pressed at (the near spot too)
+                                                const double mm=ps.have?d2vr::length(d2vr::Vec3{ps.hit[0],ps.hit[1],ps.hit[2]}-aim_now)*1000:-1;
+                                                const double nd=ps.have?d2vr::dot(d2vr::Vec3{ps.normal[0],ps.normal[1],ps.normal[2]},mt.n):0;
+                                                return std::string(",\"sensor\":[")+(ps.have?"1":"0")+","+(ps.valid?"1":"0")+","+std::to_string(static_cast<int>(mm))+","+std::to_string(nd)+"],\"valid_press\":"+(mt.valid_press?"1":"0");};
+                                            static std::uint64_t put_back_check_at{};
+                                            static std::uint64_t mine_seq{};
+                                            if(g.throw_place && !legacy_mine_throw) {
+                                                const d2vr::Vec3 player_v=hv-hrel,launch=hrel*1.5+player_v;const auto seq=++mine_seq;
+                                                mine_throw_status.last_speed.store(hand_speed);
+                                                const auto engine_eye=d2vr::NativeGadgetAim::engine_eye();   // v1523: the near spot's cone
+                                                if(d2vr::NativeGadgetDrop::throw_visual({fl(hw.position.x),fl(hw.position.y),fl(hw.position.z)},{fl(launch.x),fl(launch.y),fl(launch.z)},
+                                                    {fl(hw.basis[0].x),fl(hw.basis[0].y),fl(hw.basis[0].z),fl(hw.basis[1].x),fl(hw.basis[1].y),fl(hw.basis[1].z),fl(hw.basis[2].x),fl(hw.basis[2].y),fl(hw.basis[2].z)},seq,
+                                                    engine_eye?&*engine_eye:nullptr)) {
+                                                    if(mt.pending) d2vr::NativeGadgetDrop::end_visuals();   // a throw still unresolved ends with this one (its mine never left)
+                                                    mt={};mt.pending=true;mt.seq=seq;mt.t0=now_g;mt.count=d2vr::NativeWeaponHands::slot1_count();mt.hand=rh;++mine_throw_status.throw_place;
+                                                    mt.h0=hw.position;mt.gadget=slot1_gadget_entity.load(std::memory_order_relaxed);
+                                                    if(mine_restick) d2vr::NativeGadgetDrop::latch_ghost(seq);   // v1522: the placed mine will be this throw's ghost
+                                                    dual_wield_event("\"ev\":\"mine_throw_place\",\"hand\":"+std::to_string(rh)+",\"speed\":"+std::to_string(hand_speed));
+                                                } else {toss(hw,hv);++mine_throw_status.fallback_drops;g_no_catch_until[rh&1u]=now_g+400;}   // no stand-in: the plain drop
+                                            }
+                                            // v1522: the engine's placement aimed at the floor in front of the player (it accepts that spot), moved to the landing after
+                                            const auto set_near=[&](const char* why) {
+                                                d2vr::Vec3 f=mt.at-mt.h0;f.z=0;double fl=d2vr::length(f);
+                                                if(fl<.1) {f=hw.basis[0];f.z=0;fl=d2vr::length(f);}
+                                                if(fl<1e-3) {f={1,0,0};fl=1;}
+                                                f=f*(1/fl);
+                                                if(mt.near_ok && !mine_near_feet) {mt.aim=mt.near_at;mt.aim_n={0,0,1};}   // v1523: inside the engine's range and cone
+                                                else {const auto root=render_player_root();const d2vr::Vec3 feet=root?*root:d2vr::Vec3{mt.h0.x,mt.h0.y,mt.h0.z-1.};
+                                                    mt.aim=feet+f*mine_near_m;mt.aim_n={0,0,1};}
+                                                mt.near_spot=true;++mine_near_places;
+                                                dual_wield_event(std::string("\"ev\":\"mine_throw_near\",\"why\":\"")+why+"\",\"dist_m\":"+std::to_string(d2vr::length(mt.at-mt.h0))+",\"npc\":"+(mt.npc?"1":"0"));
+                                            };
+                                            if(mt.pending) {
+                                                if(!mt.predicted) {
+                                                    const auto p=d2vr::NativeGadgetDrop::throw_prediction();
+                                                    if(p.seq==mt.seq) {
+                                                        mt.predicted=true;mt.landed=p.landed;mt.land_at=mt.t0+16+static_cast<std::uint64_t>(p.flight_s*1000.);   // + the game thread's frame to start it
+                                                        if(p.landed) {
+                                                            mt.at={p.at[0],p.at[1],p.at[2]};mt.n={p.normal[0],p.normal[1],p.normal[2]};
+                                                            mt.aim=mt.at;mt.aim_n=mt.n;mt.npc=p.npc;mt.npc_id=p.npc_id;
+                                                            mt.near_ok=p.near_ok;mt.near_at={p.near_at[0],p.near_at[1],p.near_at[2]};mt.sensor=p.sensor;
+                                                            // v1528 (Fable 5.2 design): the Placeable's acquisition answers with this landing (MineSensorOverride), so the engine
+                                                            // accepts it at any range and angle: no near spot, and the press does not wait for its own ray's result
+                                                            if(!mt.sensor && mine_near_place && (p.npc || d2vr::length(mt.at-mt.h0)>mine_far_m)) set_near(p.npc?"npc":"far");
+                                                            // v1521 (DOTO v145820 log, read by a helper: the engine decides place-or-throw at the SPAWN, a delay after the press;
+                                                            // spawned 60 ms before the stand-in arrived, one still falling onto the landing failed the check and DOTO threw the
+                                                            // mine along the camera): set down 40 ms AFTER the stand-in arrives (it waits aside until then)
+                                                            const auto lead=static_cast<std::uint64_t>(std::max(0.,mine_throw_status.delay_ms.load()-40.));
+                                                            // v1515 (headset v1514: 6 of 10 refused, every one tapped the frame its aim was set): the tap waits until the sensor has run
+                                                            // on the new ray a few times (70 ms)
+                                                            // v1517 (headset v1516: every press made while the stand-in still flew was placed, those after it had landed refused): no fixed
+                                                            // 70 ms wait, the valid result (below) is the gate; a long throw still sets down just before the stand-in arrives
+                                                            mt.tap_at=std::max(now_g,mt.land_at>lead?mt.land_at-lead:0);mt.taps=1;
+                                                            if(mt.sensor) {mt.tap_wait=false;mt.valid_press=true;mt.press_at=mt.at;mt.press_n=mt.n;gadget_grip.schedule_tap(std::max(mt.tap_at,now_g+70));}
+                                                            else if(mine_press_when_valid) mt.tap_wait=true;else gadget_grip.schedule_tap(std::max(mt.tap_at,now_g+70));   // v1516: pressed below, once the result is valid
+                                                            mt.side={};   // v1517: the ray stays at the landing (the stand-in steps aside instead)
+                                                        }
+                                                        dual_wield_event("\"ev\":\"mine_throw_predicted\",\"landed\":"+std::to_string(p.landed?1:0)+",\"flight_ms\":"+std::to_string(static_cast<int>(p.flight_s*1000.))+
+                                                            ",\"tap_in_ms\":"+std::to_string(p.landed?static_cast<long long>(mt.tap_at-now_g):-1LL)+",\"dist_m\":"+std::to_string(d2vr::length(mt.at-mt.h0))+
+                                                            ",\"normal_z\":"+std::to_string(mt.n.z)+",\"npc\":"+(p.npc?"1":"0")+",\"npc_id\":"+std::to_string(p.npc_id)+",\"near\":"+(mt.near_spot?"1":"0")+",\"sensor\":"+(mt.sensor?"1":"0"));
+                                                    } else if(now_g-mt.t0>500) {mt.predicted=true;mt.landed=false;mt.land_at=now_g;}   // no prediction: nothing is placed
+                                                }
+                                                if(mt.landed && mt.natural && !mt.used) d2vr::NativeGadgetAim::set_throw_override(d2vr::ThrowAimOverride{});   // v1523: the engine's own ray (where the player looks)
+                                                else if(mt.landed) {   // the placement ray straight at the landing, refreshed while pending
+                                                    const d2vr::Vec3 aim=mt.aim,from=aim+mt.aim_n*.15;d2vr::ThrowAimOverride o;   // v1522: mt.aim = the landing, or the near spot
+                                                    o.origin={fl(from.x),fl(from.y),fl(from.z)};o.dir={fl(-mt.aim_n.x),fl(-mt.aim_n.y),fl(-mt.aim_n.z)};o.until_ms=now_g+300;
+                                                    o.eye_line=!mine_legacy_normal_ray;o.at={fl(aim.x),fl(aim.y),fl(aim.z)};   // v1521: the ray on the eye -> landing line (gadget_aim.hpp throw_eye_line)
+                                                    d2vr::Vec3 hd=aim-mt.h0;const double hl=d2vr::length(hd);   // v1515: ThrowHit (DOTO's Hook Mine) from the throwing hand at it
+                                                    if(hl>.05) {hd=hd*(1/hl);o.hit_set=true;o.hit_origin={fl(mt.h0.x),fl(mt.h0.y),fl(mt.h0.z)};o.hit_dir={fl(hd.x),fl(hd.y),fl(hd.z)};}
+                                                    d2vr::NativeGadgetAim::set_throw_override(o);
+                                                }
+                                                if(mt.gadget && !mt.used) d2vr::NativeWeaponHands::hide_gadget(mt.gadget);   // v1515: the mine is the flying one now
+                                                if(mt.landed && !mt.used && mt.tap_wait && now_g>=mt.tap_at) {   // v1516: press once the engine's own result is valid at the aim (R10 1.2)
+                                                    const auto ps=d2vr::NativeGadgetAim::placement_state();
+                                                    const bool ok=ps.have && ps.valid && (mt.natural || d2vr::length(d2vr::Vec3{ps.hit[0],ps.hit[1],ps.hit[2]}-mt.aim)<(mt.near_spot?.35:.08));
+                                                    if(ok) {mt.tap_wait=false;mt.tap_at=now_g;mt.valid_press=true;gadget_grip.schedule_tap(now_g);++mine_valid_presses;mt.press_n={ps.normal[0],ps.normal[1],ps.normal[2]};mt.press_at={ps.hit[0],ps.hit[1],ps.hit[2]};}
+                                                    // v1521: never pressed on a timeout (an invalid press: D2 refuses, DOTO throws it along the camera): withheld, the refused
+                                                    // path makes the stand-in the mine lying there. build/mine-forced-press = v1520 (pressed after 450 ms).
+                                                    else if(now_g>=mt.tap_at+450) {
+                                                        if(mine_forced_press) {mt.tap_wait=false;mt.tap_at=now_g;mt.valid_press=false;gadget_grip.schedule_tap(now_g);++mine_forced_presses;}
+                                                        else if(mine_near_place && !mt.near_spot) {set_near("withheld");mt.tap_at=now_g;}   // v1522: the engine's own spot instead, moved after
+                                                        // v1523 (sim d2-i: the engine places only within 3.3 m and 10 deg of where the player LOOKS, decl): the near spot refused too:
+                                                        // no override at all, the engine's own spot where the player looks, moved to the landing after. build/no-mine-natural: off.
+                                                        else if(mine_near_place && mine_restick && !mine_no_natural && !mt.natural) {mt.natural=true;mt.tap_at=now_g;++mine_natural_places;
+                                                            dual_wield_event("\"ev\":\"mine_throw_natural\""+sensor_json());}
+                                                        else {mt.tap_wait=false;mt.taps=2;mt.tap_at=now_g;++mine_withheld;dual_wield_event("\"ev\":\"mine_throw_withheld\""+sensor_json());}
+                                                    }
+                                                }
+                                                // v1517: an arrived stand-in waits behind the surface while its press waits (its body failed the engine's check at the landing);
+                                                // v1521: and after a valid press until the spawn (the engine checks the landing again then); shown again when withheld
+                                                d2vr::NativeGadgetDrop::visual_aside(mt.landed && !mt.near_spot && !mt.used && now_g>=mt.land_at && (mt.tap_wait || mt.valid_press)?mt.seq:0);   // v1522: a near placement is not in its way
+                                                const auto c=d2vr::NativeWeaponHands::slot1_count();
+                                                if(mt.landed && !mt.used && !mt.tap_wait && mt.tap_at && now_g>=mt.tap_at && (!left_gadget || (mt.count>=0 && c>=0 && c<mt.count))) {
+                                                    mt.used=true;const double d=static_cast<double>(now_g-mt.tap_at);
+                                                    if(d>=40 && d<=1500) mine_throw_status.delay_ms.store(std::clamp(mine_throw_status.delay_ms.load()*.6+d*.4,100.,1200.));
+                                                    ++mine_throw_status.placed;dual_wield_event("\"ev\":\"mine_throw_used\",\"delay_ms\":"+std::to_string(static_cast<int>(d))+",\"taps\":"+std::to_string(mt.taps)+",\"sensor_took\":"+(d2vr::MineSensorOverride::took(mt.seq)?"1":"0")+sensor_json());
+                                                    d2vr::MineSensorOverride::disarm(mt.seq);   // v1528: the next mine of the stack is the player's own again
+                                                    if(mt.gadget && slot1_gadget_entity.load(std::memory_order_relaxed)==mt.gadget) d2vr::NativeWeaponHands::show_gadget(mt.gadget);   // the next one of the stack
+                                                }
+                                                if(mt.landed && !mt.used && !mt.tap_wait && mt.tap_at && mt.taps<2 &&   // v1515: refused once: one more press (the ray is beside the stuck stand-in now)
+                                                   now_g>=mt.tap_at+static_cast<std::uint64_t>(std::max(700.,2.2*mine_throw_status.delay_ms.load()))) {
+                                                    dual_wield_event("\"ev\":\"mine_throw_retry\""+sensor_json());
+                                                    mt.tap_at=now_g;++mt.taps;++mine_throw_status.retries;
+                                                    if(mine_press_when_valid) mt.tap_wait=true;else gadget_grip.schedule_tap(now_g);
+                                                }
+                                                bool done=false,refused_now=false;
+                                                if(mt.used && now_g>=mt.land_at) {   // the real mine is where the stand-in arrived
+                                                    const d2vr::Vec3 press_hit=mt.valid_press?mt.press_at:mt.aim;   // v1523: where the engine set the mine down (the scan looks there)
+                                                    if(mine_restick) d2vr::NativeGadgetDrop::restick(mt.seq,{fl(mt.press_n.x),fl(mt.press_n.y),fl(mt.press_n.z)},{fl(press_hit.x),fl(press_hit.y),fl(press_hit.z)});   // v1522: moved there (it ends the stand-in)
+                                                    else d2vr::NativeGadgetDrop::end_visuals();
+                                                    done=true;}
+                                                else if(mt.predicted && !mt.landed && now_g>=mt.land_at+200) {d2vr::NativeGadgetDrop::end_visuals();done=true;++mine_throw_status.flew_off;}   // nothing to stick to: it stays in the hand
+                                                else if(mt.landed && !mt.used && !mt.tap_wait && mt.tap_at && mt.taps>=2 && now_g>=std::max(mt.tap_at+static_cast<std::uint64_t>(std::max(700.,2.2*mine_throw_status.delay_ms.load())),mt.land_at+300)) {   // refused twice: the stand-in is the mine, lying there
+                                                    d2vr::NativeGadgetDrop::convert_visual(mt.seq);done=true;refused_now=true;++mine_throw_status.refused;g_no_catch_until[mt.hand&1u]=now_g+400;
+                                                    dual_wield_event("\"ev\":\"mine_throw_refused\",\"hand\":"+std::to_string(mt.hand)+",\"count\":"+std::to_string(c)+sensor_json());
+                                                }
+                                                if(done) {mt.pending=false;d2vr::MineSensorOverride::disarm(mt.seq);d2vr::NativeGadgetAim::set_throw_override(d2vr::ThrowAimOverride{});d2vr::NativeGadgetDrop::visual_aside(0);d2vr::NativeGadgetDrop::latch_ghost(0);
+                                                    // v1517 (user, headset v1516: "the mine snaps back to my hand after I threw it"): a refused throw's mine (now the pickup where it
+                                                    // landed) is shown again in the hand only once the conversion took it out of the stack, as the next mine (none left: nothing)
+                                                    if(refused_now) mt_show_later={mt.gadget,now_g+1500,c};
+                                                    else if(mt.gadget && slot1_gadget_entity.load(std::memory_order_relaxed)==mt.gadget) d2vr::NativeWeaponHands::show_gadget(mt.gadget);}
+                                            }
+                                            {   // v1522: the latched ghost and the restick, for the sim
+                                                static std::uint64_t ghost_told{},restick_told{};
+                                                const auto gl=d2vr::NativeGadgetDrop::ghost();
+                                                if(gl.seq && gl.entity && gl.seq!=ghost_told) {ghost_told=gl.seq;dual_wield_event("\"ev\":\"mine_throw_ghost\",\"seq\":"+std::to_string(gl.seq)+",\"entity_id\":"+std::to_string(gl.id));}
+                                                const auto rr=d2vr::NativeGadgetDrop::restick_result();
+                                                if(rr.seq && rr.measured && rr.seq!=restick_told) {restick_told=rr.seq;
+                                                    const char* rs_target=rr.result==1?"npc":rr.result==2?"world":rr.result==3?"floor":rr.result==4?"already":rr.result==6?"sensor":"failed";
+                                                    char m[64];
+                                                    dual_wield_event(std::string("\"ev\":\"mine_throw_restick\",\"target\":\"")+rs_target+"\",\"result\":"+std::to_string(rr.result)+",\"npc_id\":"+std::to_string(rr.npc_id)+
+                                                        ",\"engine_off_m\":"+std::to_string(rr.engine_off_m)+",\"after_m\":"+std::to_string(rr.after_m)+",\"stuck\":"+(rr.stuck?"1":"0")+
+                                                        (std::snprintf(m,sizeof(m),",\"master\":\"0x%llx\",\"master_before\":\"0x%llx\"",(unsigned long long)rr.master,(unsigned long long)rr.master_before),std::string(m))+
+                                                        [&]{std::string n=d2vr::NativeGadgetDrop::last_found_decl();for(auto& ch:n) if(ch=='"'||ch=='\\'||static_cast<unsigned char>(ch)<32) ch='?';return ",\"decl\":\""+n+"\"";}());
+                                                }
+                                            }
+                                            if(mt_show_later.gadget) {
+                                                const auto c=d2vr::NativeWeaponHands::slot1_count();
+                                                if(slot1_gadget_entity.load(std::memory_order_relaxed)!=mt_show_later.gadget) mt_show_later={};   // gone from the hand: nothing to show
+                                                else if((c>=0 && mt_show_later.count>=0 && c<mt_show_later.count) || now_g>=mt_show_later.until) {
+                                                    if(c!=0) d2vr::NativeWeaponHands::show_gadget(mt_show_later.gadget);mt_show_later={};}
+                                                else d2vr::NativeWeaponHands::hide_gadget(mt_show_later.gadget);   // until then still the thrown one
                                             }
                                             // Sim 2026-11-24 (DOTO hook mine, v145759): the engine uses the mine at the END of its throw animation, >400 ms after
                                             // the tap (count 1 at +400 ms, 0 later), so the 400 ms check tossed a second mine. The count is watched every frame
                                             // and the toss waits 1.5 s.
                                             if(throw_fallback.pending) {
                                                 const auto c=d2vr::NativeWeaponHands::slot1_count();
-                                                if(!left_gadget || (throw_fallback.count>=0 && c>=0 && c<throw_fallback.count)) throw_fallback.pending=false;   // used: no toss
+                                                if(!left_gadget || (throw_fallback.count>=0 && c>=0 && c<throw_fallback.count)) {throw_fallback.pending=false;   // used: no toss
+                                                    d2vr::NativeGadgetAim::set_throw_override(d2vr::ThrowAimOverride{});}   // 2026-11-27: the 1.5 s aim ends with the placement
                                             }
                                             if(throw_fallback.pending && now_g>=throw_fallback.deadline) { // 1.5 s after the placement and still not used: the engine refused it
                                                 const auto count=d2vr::NativeWeaponHands::slot1_count();const auto base_count=throw_fallback.count;
                                                 const bool consumed=count<0 || (base_count>=0 && count<base_count);
-                                                throw_fallback.pending=false;
+                                                throw_fallback.pending=false;d2vr::NativeGadgetAim::set_throw_override(d2vr::ThrowAimOverride{});
                                                 if(!consumed) {toss(throw_fallback.pose,throw_fallback.vel);++mine_throw_status.fallback_drops;g_no_catch_until[throw_fallback.hand&1u]=now_g+400;
                                                     dual_wield_event("\"ev\":\"mine_throw_fallback\",\"hand\":"+std::to_string(throw_fallback.hand)+",\"count\":"+std::to_string(count));}
                                             }
+                                            if(put_back_check_at && now_g>=put_back_check_at) {put_back_check_at=0;if(left_gadget) ++put_back_stuck;else ++put_back_left;}   // v1515: did the put-back leave the hand?
                                             gadget_held=g.held;
                                             if(left_gadget) {input.left_trigger=g.native_trigger?1.f:0.f;input.left_trigger_instant=true;} // already a clean 0/1: no release debounce
                                             gadget_throw_hold.store(g.armed && g.held?1.f:0.f,std::memory_order_relaxed);
@@ -18794,6 +19959,10 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                                 mine_tap_was=mine_tap;mode_was=g.mode_hold;
                                             }
                                             {static bool tap_was{};if(g.native_trigger && !tap_was) dual_wield_event(std::string("\"ev\":\"")+(grenade?"grenade_armed":"mine_place")+"\",\"hand\":"+std::to_string(rh));tap_was=g.native_trigger;}
+                                            {   // 2026-11-27: a gripped mine armed by the trigger (throw it, or open the hand slowly to place it): one tick
+                                                static bool mine_armed_was{};const bool mine_armed=!grenade && g.armed && g.held;
+                                                if(mine_armed && !mine_armed_was) {game_xr->pulse(rh,.3f,.02f);dual_wield_event("\"ev\":\"mine_armed\",\"hand\":"+std::to_string(rh));}
+                                                mine_armed_was=mine_armed;}
                                             // 2026-11-26 body holsters (spec 7.2): let go unarmed and slowly (< 1 m/s relative to the player) at any body place (a belt
                                             // pouch, a hip, a shoulder, the Heart pocket): the grenade or mine goes back into the inventory (the engine's own instant
                                             // unequip, as the Heart's hip put-away; nothing is removed), and the pouch gives it again. Elsewhere: today's drop.
@@ -18805,11 +19974,21 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                                 if(!put_back) dual_wield_event("\"ev\":\"gadget_put_back_refused\",\"hand\":"+std::to_string(rh));
                                             }
                                             if(put_back) {
-                                                {std::lock_guard<std::mutex> l(hand_state_mutex);if(const auto key=d2vr::gadget_drop::equip_key(d2vr::gadget_drop::classify(left_equip_name))) holster_pouch_key.store(key);}
+                                                unsigned side{};{using P=d2vr::HolsterPlace;   // v1516: the pouch on the side it went to keeps it (a kind lives in one pouch)
+                                                 side=stow_place==P::hip_left || stow_place==P::pouch_left || stow_place==P::shoulder_left?0u:
+                                                      stow_place==P::hip_right || stow_place==P::pouch_right || stow_place==P::shoulder_right?1u:(rh&1u);}
+                                                const char* key=slot1_gadget_key.load();
+                                                if(!key) {std::lock_guard<std::mutex> l(hand_state_mutex);key=holster_equip_key(d2vr::gadget_drop::game_kind(d2vr::gadget_drop::classify(left_equip_name)));}   // v1519 review: DOTO's Hook Mine key
+                                                // v1523: the Hook Mine's mode goes into the pouch with it; v145838: it is part of what the pouch holds (pouch_store)
+                                                side=pouch_store(side,key,pouch_count,hook_mode_of(key));
+                                                // v1516 (D2 v1515 23.6 s, DOTO v145815 168.5 s: "pouch_draw_refused" 2.5 s after a caught gadget went back): the catch's ticket
+                                                // waited 3.5 s for an equip that a put-back ended; nothing comes to this hand now, so the ticket ends here
+                                                if(arm_set.pend[rh&1u].on && !arm_set.pend[rh&1u].wheel) arm_set.wheel_nothing(rh&1u);
                                                 holster_rig.note_action(rh&1u,d2vr::precise_s());++holster_stows_gadget;game_xr->pulse(rh,.35f,.018f);
+                                                put_back_check_at=GetTickCount64()+500;slot1_stow_at.store(GetTickCount64(),std::memory_order_relaxed);   // v1521
                                                 g_no_catch_until[rh&1u]=GetTickCount64()+400;
                                                 dual_wield_event("\"ev\":\"gadget_put_back\",\"hand\":"+std::to_string(rh)+",\"place\":\""+holster_place_name(stow_place)+"\",\"speed\":"+std::to_string(hand_speed)+
-                                                    ",\"key\":\""+std::string(holster_pouch_key.load()?holster_pouch_key.load():"")+"\"");
+                                                    ",\"key\":\""+std::string(key?key:"")+"\",\"pouch\":"+std::to_string(side));
                                             } else if(g.drop) {
                                                 if(!grenade && mine_throw_stick) {++mine_throw_status.slow_drops;mine_throw_status.last_speed.store(hand_speed);}
                                                 toss(hw,hv);
@@ -18834,7 +20013,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                             holster_rig.put_back(d2vr::HeldKind::heart,holster_in[rh&1u].place,false,0);
                                         const bool hip=heart && (g_hip_near[rh&1u] || at_place);
                                         const auto hact=heart_grip.update(heart,rh,raw_grip(rh),hip,logic==2);
-                                        if(hact==d2vr::HeartGrip::Action::put_away) {++holster_stows_heart;holster_rig.note_action(rh&1u,d2vr::precise_s());
+                                        if(hact==d2vr::HeartGrip::Action::put_away) {++holster_stows_heart;holster_rig.note_action(rh&1u,d2vr::precise_s());slot1_stow_at.store(GetTickCount64(),std::memory_order_relaxed);   // v1521
                                             if(at_place) dual_wield_event(std::string("\"ev\":\"heart_put_away\",\"hand\":")+std::to_string(rh)+",\"place\":\""+holster_place_name(holster_in[rh&1u].place)+"\"");}
                                         if(heart_grip.held()!=heart_hold_prev) {heart_hold_prev=heart_grip.held();if(heart_hold_prev) dual_wield_event("\"ev\":\"heart_hold\",\"hand\":"+std::to_string(rh));}
                                         if(hact!=d2vr::HeartGrip::Action::none) {
@@ -18892,7 +20071,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     // v780 (user, headset v779: "the elixirs are still hard to reach; put the health elixir on B"): dual wield, a B press drinks a health
                                     // elixir, the game's own quick use (its key R) on the game thread; in the open wheel B stays the wheel's own (wheel_face).
                                     {static bool b_was{};const bool b_now=dual_wield_enabled && raw.b;
-                                     if(b_now && !b_was && logic==2 && controls_focus && !input.menu_modifier && !x_wheel.wheel() && !input.lean_suspended) d2vr::NativeInteractionAim::request_quick_health();
+                                     if(b_now && !b_was && logic==2 && controls_focus && !input.menu_modifier && !x_wheel.wheel() && !input.lean_suspended && !(foresight_buttons && d2vr::foresight_spirit.load(std::memory_order_relaxed))) d2vr::NativeInteractionAim::request_quick_health();   // 2026-11-27: B is Displace in Foresight
                                      b_was=b_now;
                                      if(const int r=d2vr::NativeInteractionAim::take_quick_health_result()) {game_xr->pulse(1,r==1?.45f:.15f,r==1?.08f:.03f); // drank / refused
                                          dual_wield_event("\"ev\":\"quick_health\",\"result\":"+std::to_string(r));}}
@@ -18910,6 +20089,9 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                         const auto owners=native_interaction_aim.use_owners(GetTickCount64());
                                         for(const auto& d:d2vr::NativeGadgetDrop::published()) if(d.keep) for(const auto owner_entity:owners) if(owner_entity==d.entity) input.x=false;
                                     }
+                                    // v1514: nor the belt's stand-in (it never left the inventory either; the pouch draw gives the item)
+                                    if(input.x) for(const auto owner_entity:native_interaction_aim.use_owners(GetTickCount64()))
+                                        if(d2vr::NativeWeaponHands::is_belt_entity(owner_entity)) {input.x=false;++belt_use_blocked;}   // v1516: either pouch's
                                     // v1019: the shoulder placement's held Use (shoulder_carry.hpp). It is the game's carry press, so it also stands
                                     // aside from the v637 body guard below (which exists to keep an accidental grip's Use off a dead or unconscious body).
                                     // It presses only while the interaction query is locked to the placing hand (its body is then the game's Use target).
@@ -18981,10 +20163,38 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     // authored view: the host walked along its own heading. Possession = state 26, or the camera in mode 7 while it is not
                                     // Emily's Shadow Walk and the player owns Possession.
                                     {const auto snap=d2vr::NativePowerObserver::latest();bool host_camera=false;
-                                     if(d2vr::game_traits::state_possession!=0xffffffffu && logic==2 && (snap.present_mask>>static_cast<unsigned>(d2vr::PowerKind::possession)&1u))
-                                         if(const auto cam=native_turning.camera_snapshot()) host_camera=(cam->target_mode==7 || cam->mode==7) && !cam->shadow_walk;
+                                     // 2026-11-27 (user, headset v1504: possession still misaligned): a host camera is any of the possession modes, 7 (no Shadow
+                                     // Walk), 12 ENTER_POSSESSED_HOST, 13 CORPSE, on the mode or its target; the present-mask check stays (the player owns it)
+                                     const auto cam=native_turning.camera_snapshot();
+                                     const auto host_mode=[](int m) {return m==7 || m==12 || m==13;};
+                                     const bool owns=(snap.present_mask>>static_cast<unsigned>(d2vr::PowerKind::possession)&1u)!=0;
+                                     if(d2vr::game_traits::state_possession!=0xffffffffu && logic==2 && owns)
+                                         if(cam) host_camera=(host_mode(cam->target_mode) || host_mode(cam->mode)) && !cam->shadow_walk;
+                                     const bool state_bit=(snap.states&d2vr::power_state_bit::possession)!=0;
+                                     // 2026-11-27 (user, headset v1505 possession-journal: modes 12 -> 13 -> 1/1 MODE_CAMERA_WITHOUT_ARMS while walking as the host;
+                                     // the state bit and the 7/12/13 list both dropped once the host walked, so the stick went back unrotated): a possession is
+                                     // latched from its entry (the state or mode 12) while the camera stays in a host mode or WITHOUT_ARMS (1); it ends when the
+                                     // camera returns to anything else (0 = the player's own camera with arms), the player no longer owns the power, or a load.
+                                     {static bool latched{};
+                                      const bool entry=state_bit || (cam && (cam->mode==12 || cam->target_mode==12));
+                                      const bool hold_mode=cam && !cam->shadow_walk && (host_mode(cam->mode) || cam->mode==1) && (host_mode(cam->target_mode) || cam->target_mode==1);
+                                      const bool paused=logic!=2 && logic!=0;   // a menu or pause keeps it; a load (0) ends it
+                                      if(paused) {}
+                                      else if(d2vr::game_traits::state_possession==0xffffffffu || logic!=2 || !owns) latched=false;
+                                      else if(entry) latched=true;
+                                      else if(!hold_mode) latched=false;
+                                      if(latched && logic==2) host_camera=true;}
                                      possession_host_camera_frames.fetch_add(host_camera?1:0,std::memory_order_relaxed);
-                                     native_turning.possession(logic==2 && possession_view_move_enabled && ((snap.states&d2vr::power_state_bit::possession)!=0 || host_camera),GetTickCount64());}   // Task 15b
+                                     native_turning.possession(logic==2 && possession_view_move_enabled && (state_bit || host_camera),GetTickCount64());   // Task 15b
+                                     // the possession journal (always on, only while a possession signal is up, 10 Hz): artifacts/possession-journal.csv
+                                     if(d2vr::game_traits::state_possession!=0xffffffffu && logic==2) if(state_bit || host_camera || native_turning.possessing() || (cam &&(host_mode(cam->mode) || host_mode(cam->target_mode)) && !cam->shadow_walk)) {
+                                         static std::ofstream journal;static UINT64 last{};const auto now=GetTickCount64();
+                                         if(now-last>=100) {last=now;
+                                             if(!journal.is_open()) {const auto dir=output_directory.always();if(!dir.empty()) journal.open(dir/L"possession-journal.csv",std::ios::app);if(journal) journal<<"tick,mode,target,shadow_walk,present,state_bit,host_camera,possessing,authored,stick_x,stick_y,rot_deg,rendered_frames\n";}
+                                             if(journal) journal<<now<<','<<(cam?cam->mode:-1)<<','<<(cam?cam->target_mode:-1)<<','<<(cam && cam->shadow_walk)<<','<<((snap.present_mask>>static_cast<unsigned>(d2vr::PowerKind::possession))&1u)
+                                                 <<','<<state_bit<<','<<host_camera<<','<<native_turning.possessing()<<','<<(cam?cam->authored_view():false)<<','<<input.move_x<<','<<input.move_y
+                                                 <<','<<native_turning.possession_rot_deg()<<','<<native_turning.possession_rendered_frames()<<std::endl;}
+                                     }}
                                     native_turning.publish(input,logic==2 && !input.menu_modifier && !game_xr->guide_stick_blocked(),GetTickCount64(),game_xr->pose_epoch());
                                     native_turning.orient_movement(input,logic==2,GetTickCount64());
                                     if(native_turning.failed() && !native_turning_failure_noted) {native_turning_failure_noted=true;note_recoverable("Native VR turning repeatedly mismatched its feedback; turning disabled");}
@@ -19116,6 +20326,22 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                         trig_was[h]=down;
                                     }
                                 }
+                                {   // 2026-11-27 (user, DOTO headset: "in Foresight put place a marker and the Displace mark on A and B; up and down stay on the sticks"):
+                                    // in the spirit (theeye states 3-4) physical A = the game's Mark (native X, Interact) and physical B = the Displace marker (native RT,
+                                    // Melee), each a 150 ms pulse on the press; nothing else (a swing, a grip Use, the trigger) presses X or RT there. Up/down: the stick
+                                    // (JumpStick / CrouchFlick, native A / B). build/no-foresight-buttons = the old mapping.
+                                    static bool fa_was{},fb_was{};static UINT64 mark_until{},displace_until{};
+                                    const auto& fc=game_xr->controller_input;const auto now_fs=GetTickCount64();
+                                    const bool spirit=foresight_buttons && logic==2 && d2vr::foresight_spirit.load(std::memory_order_relaxed) && !input.menu_modifier && !x_wheel.wheel();
+                                    if(spirit) {
+                                        if(fc.a && !fa_was) {mark_until=now_fs+150;++foresight_marks;}
+                                        if(fc.b && !fb_was) {displace_until=now_fs+150;++foresight_displaces;}
+                                        input.x=now_fs<mark_until;input.right_trigger=now_fs<displace_until?1.f:0.f;
+                                    }
+                                    d2vr::GlyphSwap::foresight.store(spirit,std::memory_order_relaxed);
+                                    fa_was=fc.a;fb_was=fc.b;
+                                }
+                                if(logic==2 && GetTickCount64()<displace_despawn_until) input.x=true;   // 2026-11-27: the Displace marker despawn tap
                                 controller_bridge.publish(input,logic==2);
                                 npc_trigger_interact={};npc_trigger_consume={};npc_owns_frame={};
                                 published_logic=logic;published_move_x=input.move_x;published_move_y=input.move_y;
@@ -19374,6 +20600,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
        !d2vr::NativeManualEquipHooks::process_owner().ready_for_install() || d2vr::NativeManualEquipRuntime::process_owner().status().holster_pending) return 2;
     if(!disable_arm_upload_hook()) return 2; // Drain a completed deferred restore.
     if(gpu_bindings.poisoned() || started.exchange(true)) return 2;
+    d2vr::ObjectMotion::session_begin();   // 2026-11-28 sim diagnostics: object-motion.json session_draws counts this session only
     struct PerfLogFinalizer {~PerfLogFinalizer(){flush_render_perf(true);}} perf_log_finalizer;
     struct CensusFinalizer {
         ~CensusFinalizer() {
@@ -19885,6 +21112,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
                 std::ifstream reach(root/L"build"/L"spacewarp-palm-reach");double metres=0;
                 spacewarp_palm_reach_knob=reach && (reach>>metres) && metres>=.02 && metres<=.5?metres:0;
                 spacewarp_no_held_far_knob=fs::exists(root/L"build"/L"spacewarp-no-held-far");
+                spacewarp_raw_hands_knob=fs::exists(root/L"build"/L"spacewarp-raw-hands");   // v1534
                 spacewarp_tint_held_knob=fs::exists(root/L"build"/L"spacewarp-tint-held");
                 spacewarp_legacy_edges_knob=fs::exists(root/L"build"/L"spacewarp-legacy-edges");   // v1424
                 spacewarp_movers_knob=!fs::exists(root/L"build"/L"no-spacewarp-movers");   // v1426
@@ -20637,12 +21865,15 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
         cutscene_avatar_visible=0;cutscene_avatar_hidden=0;cutscene_avatar_tracked=0;cutscene_body_material_visible=0;
         action_camera_alignment_enabled=!fs::exists(root/L"build"/L"legacy-action-camera-alignment");action_camera_context.reset();action_camera_physical_offset={};
         aim_smoothing_enabled=!fs::exists(root/L"build"/L"no-aim-smoothing");aim_smoother.reset();   // plan H2
-        weapon_steady_enabled=!fs::exists(root/L"build"/L"no-weapon-steady");holster_hint_enabled=!fs::exists(root/L"build"/L"no-holster-hint");legacy_hip_root=fs::exists(root/L"build"/L"legacy-hip-root");
+        weapon_steady_enabled=!fs::exists(root/L"build"/L"no-weapon-steady");holster_hint_enabled=!fs::exists(root/L"build"/L"no-holster-hint");legacy_hip_root=fs::exists(root/L"build"/L"legacy-hip-root");legacy_hip_draw=fs::exists(root/L"build"/L"legacy-hip-place-draw");left_hip_only=fs::exists(root/L"build"/L"left-hip-only");copy_hip_park=!fs::exists(root/L"build"/L"no-copy-hip-park");hip_keep_on_choice=!fs::exists(root/L"build"/L"no-hip-keep");hint_root_follow=!fs::exists(root/L"build"/L"legacy-hint-root");hint_place_at_draw=!fs::exists(root/L"build"/L"legacy-hint-place");legacy_hint_live=fs::exists(root/L"build"/L"legacy-hint-live");stow_trigger_redraw=fs::exists(root/L"build"/L"stow-trigger-redraw");block_holds_equip=fs::exists(root/L"build"/L"block-holds-equip");hook_mode_keep=fs::exists(root/L"build"/L"hook-mode-keep");
+        d2vr::NativeManualEquipRuntime::slash_left_veto.store(!fs::exists(root/L"build"/L"slash-left-redraw"),std::memory_order_relaxed);
+        mine_near_feet=fs::exists(root/L"build"/L"mine-near-feet");mine_no_natural=fs::exists(root/L"build"/L"no-mine-natural");d2vr::NativeGadgetDrop::restick_scan.store(!fs::exists(root/L"build"/L"no-mine-restick-scan"),std::memory_order_relaxed);legacy_body_pelvis=fs::exists(root/L"build"/L"legacy-body-pelvis");d2vr::NativeGadgetAim::result_swap_on=!fs::exists(root/L"build"/L"no-mine-check-swap");mine_press_when_valid=!fs::exists(root/L"build"/L"no-mine-valid-press");mine_forced_press=fs::exists(root/L"build"/L"mine-forced-press");mine_legacy_normal_ray=fs::exists(root/L"build"/L"mine-normal-ray");mine_near_place=!fs::exists(root/L"build"/L"no-mine-near-place");mine_restick=!fs::exists(root/L"build"/L"no-mine-restick");d2vr::NativeGadgetDrop::npc_stick_enabled=!fs::exists(root/L"build"/L"no-mine-npc-stick");belt_offer_block=!fs::exists(root/L"build"/L"belt-offer");mine_trigger_arms_knob=fs::exists(root/L"build"/L"mine-trigger-arms");voltaic_child_target=!fs::exists(root/L"build"/L"no-voltaic-child-target");{std::lock_guard<std::mutex> l(voltaic_arms_mutex);voltaic_arms_state.keep_on_other=!fs::exists(root/L"build"/L"voltaic-arm-gives-up");}voltaic_right_identity=fs::exists(root/L"build"/L"voltaic-right-identity");voltaic_pin_by_bind=fs::exists(root/L"build"/L"voltaic-pin-by-bind");d2vr::NativeWeaponHands::voltaic_bolt_copy_default=fs::exists(root/L"build"/L"voltaic-bolt-copy-default");d2vr::NativeWeaponHands::voltaic_ammo_axes=fs::exists(root/L"build"/L"voltaic-ammo-axes");legacy_calm_gate=fs::exists(root/L"build"/L"legacy-calm-gate");voltaic_controller_aim=fs::exists(root/L"build"/L"voltaic-controller-aim");foresight_buttons=!fs::exists(root/L"build"/L"no-foresight-buttons");belt_gadget_enabled=!fs::exists(root/L"build"/L"no-belt-gadget");flight_smoothing_enabled=!fs::exists(root/L"build"/L"no-flight-smoothing");voltaic_forearm_place=!fs::exists(root/L"build"/L"no-voltaic-forearm-place");voltaic_right_unflipped=fs::exists(root/L"build"/L"voltaic-right-unflipped");voltaic_right_v145815=fs::exists(root/L"build"/L"voltaic-right-v145815");voltaic_right_v145820=fs::exists(root/L"build"/L"voltaic-right-v145820");voltaic_true_mirror=!fs::exists(root/L"build"/L"voltaic-right-rotation");{voltaic_right_shift_mm=voltaic_right_shift_default_mm;std::ifstream knob(root/L"build"/L"voltaic-right-shift");std::string text;std::getline(knob,text);for(auto& ch:text) if(ch==',') ch=' ';std::istringstream in(text);in.imbue(std::locale::classic());std::array<float,3> v{};if(in>>v[0]>>v[1]>>v[2]) for(unsigned k=0;k<3;++k) voltaic_right_shift_mm[k]=std::isfinite(v[k])?std::clamp(v[k],-80.f,80.f):0.f;}voltaic_bolt_engine_turn=fs::exists(root/L"build"/L"voltaic-bolt-engine-turn");voltaic_bolt_place_rot=fs::exists(root/L"build"/L"voltaic-bolt-place-rot");d2vr::NativeWeaponHands::voltaic_bind_place_rot=voltaic_bolt_place_rot;displace_grip_despawn=!fs::exists(root/L"build"/L"no-displace-grip-despawn");foresight_card_anchor=!fs::exists(root/L"build"/L"no-foresight-card-anchor");d2vr::NativeWeaponHands::voltaic_ammo_on=!fs::exists(root/L"build"/L"no-voltaic-ammo-show");
         {d2vr::AimSmootherParams wp{1.5,.05,1.};std::ifstream knob(root/L"build"/L"weapon-steady");if(knob) {std::ostringstream text;text<<knob.rdbuf();bool ok=false;const auto q=d2vr::AimSmootherParams::parse(text.str().substr(0,200),&ok);if(ok) wp=q;}
          for(auto& f:weapon_steady) f.set_params(wp);}
         controller_bridge.set_legacy_trigger(fs::exists(root/L"build"/L"legacy-trigger-mapping"));   // plan H3: restores the raw analog left trigger (no hysteresis, no release debounce)
         {[[maybe_unused]] const bool legacy_corpse_strength=fs::exists(root/L"build"/L"legacy-corpse-strength");}   // plan H1: applied by NativeGrab::corpse_knobs_from (KillSwitches); named here so the launcher feature list and the source check see it
-        {aim_smoother.set_params({});std::ifstream knob(root/L"build"/L"aim-smoothing");if(knob) {std::ostringstream text;text<<knob.rdbuf();bool ok=false;const auto params=d2vr::AimSmootherParams::parse(text.str().substr(0,200),&ok);if(ok) aim_smoother.set_params(params);}}
+        {aim_smoother.set_params({});std::ifstream knob(root/L"build"/L"aim-smoothing");if(knob) {std::ostringstream text;text<<knob.rdbuf();bool ok=false;const auto params=d2vr::AimSmootherParams::parse(text.str().substr(0,200),&ok);if(ok) aim_smoother.set_params(params);}
+            for(auto& s:voltaic_copy_smoother) s.set_params(aim_smoother.params());voltaic_copy_raw_aim=fs::exists(root/L"build"/L"voltaic-copy-raw-aim");}
         camera_smoothing_enabled=!fs::exists(root/L"build"/L"no-camera-smoothing");anchor_smoother.reset();anchor_smooth_frame=~0ull;
         turn_ramp_enabled=!fs::exists(root/L"build"/L"no-turn-ramp");
         discovery_throttle_enabled=!fs::exists(root/L"build"/L"no-discovery-throttle"); // plan E task 4: discovery every 8th frame once stable
@@ -20700,7 +21931,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
         vr_combat_enabled=!fs::exists(root/L"build"/L"legacy-combat");vr_combat.reset();
         wheel_step_realtime_enabled=!fs::exists(root/L"build"/L"wheel-slow-steps");
         dual_wield_enabled=fs::exists(root/L"build"/L"dual-wield");arm_set.reset();arms_plan_published={};arm_pack=d2vr::arm::pack_default;melee_hand=1;extra_kinds=0;extra_owns={};
-        npc_trigger_enabled=!fs::exists(root/L"build"/L"no-npc-trigger");npc_trigger_consume={}; // v963: NPC actions on the trigger (default on)
+        npc_trigger_enabled=!fs::exists(root/L"build"/L"no-npc-trigger");npc_trigger_consume={};
+        d2vr::NpcTriggerOwner::grace=!fs::exists(root/L"build"/L"no-npc-trigger-grace");body_prompt_part_anchor=fs::exists(root/L"build"/L"body-prompt-part-anchor"); // v963: NPC actions on the trigger (default on)
         d2vr::GlyphSwap::talk_on_trigger.store(npc_trigger_enabled,std::memory_order_relaxed); // the Talk prompt says Trig, or Y with the feature off
         d2vr::grab_carryables=dual_wield_enabled && fs::exists(root/L"build"/L"grab-bottles"); // v788 experiment, off: bottles stay the game's HoldObject (user: the pickup works)
         d2vr::NativeManualEquipRuntime::carry_keeps_left=!fs::exists(root/L"build"/L"carry-locks-hands"); // v1038: a carried body takes the right arm only
@@ -20722,14 +21954,15 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
             throw std::runtime_error("Passive native assassination receipt could not initialize safely");
         // 2026-11-26: arm collision, forearm contact, body holsters (spec docs/superpowers/specs/2026-11-26-arm-weapon-collisions-holsters-design.md)
         arm_collision_enabled=!fs::exists(root/L"build"/L"no-arm-collision");arm_collision_shadow=fs::exists(root/L"build"/L"arm-collision-shadow");
-        forearm_contact_enabled=!fs::exists(root/L"build"/L"no-forearm-contact");finger_put_out_enabled=!fs::exists(root/L"build"/L"no-finger-put-out");finger_slab_legacy=fs::exists(root/L"build"/L"legacy-finger-slab");
+        forearm_contact_enabled=!fs::exists(root/L"build"/L"no-forearm-contact");finger_other_hand_enabled=!fs::exists(root/L"build"/L"no-finger-self-collision");weapon_pair_enabled=!fs::exists(root/L"build"/L"no-weapon-pair-collision");d2vr::rig::legacy_elbow_pole=fs::exists(root/L"build"/L"legacy-elbow-pole");finger_put_out_enabled=!fs::exists(root/L"build"/L"no-finger-put-out");finger_slab_legacy=fs::exists(root/L"build"/L"legacy-finger-slab");
         finger_timing_on=!fs::exists(root/L"build"/L"legacy-finger-timing");finger_probe_order_on=!fs::exists(root/L"build"/L"legacy-finger-probe-order");finger_plane_on=!fs::exists(root/L"build"/L"legacy-finger-plane");finger_surface_rules_on=!fs::exists(root/L"build"/L"legacy-finger-surface");palm_box_on=!fs::exists(root/L"build"/L"legacy-palm-sphere");d2vr::NativeWeaponHands::hip_carry_on_.store(!fs::exists(root/L"build"/L"legacy-hip-place"));arm_collision=d2vr::ArmCollision{};arm_collision_posts={};arm_collision_folded={};arm_collision_active={};
         gadget_stow_enabled=!fs::exists(root/L"build"/L"no-gadget-stow");holster_draw_enabled=!fs::exists(root/L"build"/L"no-holster-draw");
         heart_pocket_enabled=d2vr::game_traits::has_heart && !fs::exists(root/L"build"/L"no-heart-pocket");legacy_shoulder_zone=fs::exists(root/L"build"/L"legacy-shoulder-zone");
         {   d2vr::HolsterConfig cfg{};
             {std::ifstream knob(root/L"build"/L"holster-places");if(knob) {std::stringstream text;text<<knob.rdbuf();if(const auto parsed=d2vr::parse_holster_places(text.str(),cfg)) cfg=*parsed;}}
             if(!heart_pocket_enabled) cfg.places[static_cast<std::size_t>(d2vr::HolsterPlace::heart_pocket)].radius=0;   // R3: a disabled place
-            holster_config=cfg;holster_rig=d2vr::HolsterRig{cfg};holster_pouch_key.store(nullptr);
+            holster_config=cfg;holster_rig=d2vr::HolsterRig{cfg};pouch_clear_all();
+            {const auto& po=cfg.places[static_cast<std::size_t>(d2vr::HolsterPlace::pouch_left)].offset;pouch_offset_cfg={po.x,po.y,po.z};}
         }
         weapon_collision_enabled=!fs::exists(root/L"build"/L"no-weapon-collision");contact_damage_enabled=!fs::exists(root/L"build"/L"no-contact-damage");hand_feel_enabled=!fs::exists(root/L"build"/L"no-hand-feel");hand_weapon_contact_enabled=!fs::exists(root/L"build"/L"no-hand-weapon-contact");native_grab.set_two_hand(!fs::exists(root/L"build"/L"no-two-hand"));d2vr::NativeInteractionAim::stealth_enabled_=!fs::exists(root/L"build"/L"no-stealth-contact");
         {std::ifstream knob(root/L"build"/L"stealth-speed");std::string text;if(knob) std::getline(knob,text);d2vr::NativeInteractionAim::stealth_speed_=d2vr::stealth_speed_from_knob(text);}impact_fx_enabled=!fs::exists(root/L"build"/L"no-impact-fx");hand_contact_enabled=!fs::exists(root/L"build"/L"no-hand-contact");weapon_body_enabled=!fs::exists(root/L"build"/L"no-weapon-body");weapon_body_rigid=!fs::exists(root/L"build"/L"weapon-body-ride");
@@ -20751,7 +21984,15 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
             else if(d2vr::diag::on()) note_recoverable("Left weapon render receipt could not open diagnostic output"); // v1046: off = no receipt by design, not a fault
         }
         gadget_hand_aim_enabled=!fs::exists(root/L"build"/L"no-hand-mine-aim") && d2vr::NativeGadgetAim::install(image_base); // Track T B: placement + throw-hit sensors
+        // v1528 (Fable 5.2 design): the Placeable's acquisition answers a pending throw with its landing (build/no-mine-sensor-override: the v1526 path)
+        d2vr::MineSensorOverride::enabled.store(!fs::exists(root/L"build"/L"no-mine-sensor-override"));
+        if(d2vr::MineSensorOverride::enabled.load()) d2vr::MineSensorOverride::install(image_base,d2vr::game_traits::placeable_acquire_rva);
+        // v145835: a blade copy takes the player's sword model (DOTO; build/no-sword-copy-model: the copy def's own knife)
+        d2vr::NativeWeaponHands::sword_model_match.store(!fs::exists(root/L"build"/L"no-sword-copy-model"));
+        gun_recoil_enabled=!fs::exists(root/L"build"/L"no-gun-recoil");   // 2026-11-28 gun recoil (gun_recoil.hpp)
         mine_throw_stick=!fs::exists(root/L"build"/L"no-mine-throw-stick") && gadget_hand_aim_enabled;
+        legacy_mine_throw=fs::exists(root/L"build"/L"legacy-mine-throw");
+        d2vr::NativeWeaponHands::voltaic_copy_own_ammo.store(!fs::exists(root/L"build"/L"voltaic-copy-follows-engine"));
         mine_mode_hold=d2vr::game_traits::gadget_mode_switch && !fs::exists(root/L"build"/L"no-mine-mode-hold");
         mine_point_aim=fs::exists(root/L"build"/L"mine-point-aim");
         grenade_hand_throw_enabled=!fs::exists(root/L"build"/L"no-hand-grenade-throw") && d2vr::NativeGrenadeThrow::install(image_base); // Track T A: pinned call site, grenades only

@@ -53,6 +53,13 @@ public static class ArtImport
         ("power_glyph", "ui/lib_journal_charms.iggy", 42, 136, 136, "Blue power/rune glyph"),
         ("crosshair_dot", "ui/hud.iggy", 926, 8, 8, "HUD crosshair dot (neutral state, glowing pale dot); the mod's in-eye reticle"),
         ("crosshair_halo", "ui/hud.iggy", 922, 12, 12, "HUD crosshair dark contrast halo drawn under the dot"),
+        // v1530 holster / pouch slot icons (src/slot_icon.hpp; Fable 5.2 art consult): the weapon wheel's dark disc, its ring and its icons
+        ("slot_plate", "ui/lib_wheel.iggy", 119, 132, 132, "Weapon-wheel slot dark disc: holster hint plate"),
+        ("slot_ring", "ui/lib_wheel.iggy", 33, 136, 136, "Weapon-wheel slot ring: holster hint ring (recoloured cream / gold)"),
+        ("slot_heart", "ui/lib_wheel.iggy", 55, 80, 100, "Weapon-wheel Heart icon: heart pocket hint"),
+        ("slot_gadget", "ui/lib_wheel.iggy", 49, 114, 114, "Weapon-wheel grenade icon: belt pouch hint (every mine and grenade)"),
+        ("slot_gun_blueprint", Gui + "upgrades_icons/upg_pistol_corvo_accuracy_1_l_is.bimage7", null, 256, 256,
+         "Pistol upgrade blueprint: the DLL cuts the pistol out and draws it in the wheel style (the wheel has no gun icon)"),
     };
     public static int Count => Picks.Length;
 

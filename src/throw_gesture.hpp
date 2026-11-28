@@ -45,12 +45,30 @@ public:
 // aimed at the palm by NativeGadgetAim). A grip let go unarmed drops it (NativeGadgetDrop: put down or tossed, unarmed).
 // v779 (user, headset v778: "a mine from the wheel places badly, only after I toss it to the other hand"; the journal: 25 trigger presses with
 // the grip open, none placed): a mine is placed by the trigger with or without the grip, except in the frame the grip closes (a catch).
+// 2026-11-27 (user, headset v1510: "mine throw did not work: still just press the trigger; I expect I can throw a mine"; journal: the trigger press
+// placed the mine at once, before any swing): a mine held by the grip is ARMED by the trigger (nothing reaches the game yet), like a grenade.
+// Opening the grip fast throws it (armed or not: throw_place, the engine places it where the throw comes down); opening it slowly while armed
+// places it at the palm (the old tap); unarmed and slow, it is dropped / put back as before. The trigger with the grip OPEN still places at once
+// (v779). A throw's tap starts throw_tap_delay_ms after the aim moves to the throw (the game judged the old palm ray when both started together).
+// The mode-capable mine (DOTO's Hook Mine: tap = the game's own throw, hold = lethal switch) is unchanged.
 class GadgetGrip {
-    bool held_{},armed_{},trig_down_{},present_{},mode_pending_{},mode_hold_{};std::uint64_t tap_until_{},mode_since_{};
+    bool held_{},armed_{},trig_down_{},present_{},mode_pending_{},mode_hold_{};std::uint64_t tap_until_{},mode_since_{},tap_start_{},forced_since_{};
 public:
+    // v1523 (user, DOTO headset v145822: "a shrapnel Hook Mine stored in a pouch always comes back as the other mine"): a mine drawn again starts in
+    // its start mode (non-lethal). switch_mode makes the next updates hold the game's LT past the switch point (mode_hold_ms + 120 ms) and release
+    // it: the engine's own lethal switch, the hold consumed (no throw). Only for a mode-capable mine in the hand.
+    void switch_mode(std::uint64_t now_ms) noexcept {forced_since_=now_ms?now_ms:1;}
+    bool switching() const noexcept {return forced_since_!=0;}
+    // v1517 (user, headset v1516: "it is almost impossible to attach a mine the traditional way, a trigger press at a surface"; the user's own spec,
+    // v771: "trigger while holding = arm a grenade / place a mine at a surface"): a mine's trigger while it is held places it at once (the palm
+    // ray). v1512 had made it arm the mine (placed only by a slow opening afterwards); build/mine-trigger-arms = that.
+    bool mine_trigger_arms=false;
+    static constexpr std::uint64_t throw_tap_delay_ms=60,tap_ms=150;
     // Task 7 (user: "mine throw should attach mine, like in the flat game"): a mine let go unarmed while the hand moves faster than mine_throw_min_mps
     // is not dropped (the mod's own loot-pickup flight never attaches): throw_place starts the native placement tap (the probe aims it along the throw).
     static constexpr double mine_throw_min_mps=1.5;
+    // v1514: a thrown mine's placement tap is timed by the caller (the engine sets the mine down as the flying stand-in arrives)
+    void schedule_tap(std::uint64_t start_ms) noexcept {tap_start_=start_ms;tap_until_=start_ms+tap_ms;}
     // Task 6 (DOTO Hook Mine, user: hold the use button to switch lethal / non-lethal, tap to throw). The flat game (R7, controller decl
     // m_statesMapping): ACTION_POWER_WEAPON down enters ChangeWeaponState; released before its hold time (decl+0x90 = 0.3 s) the state ends and the
     // release throws (PLACE_WEAPON_AFAR); held 0.3 s the mode flips and the button is consumed (no throw). So with mode_capable a mine's trigger is
@@ -59,15 +77,25 @@ public:
     struct Out {bool native_trigger{},drop{},held{},armed{},throw_place{},mode_hold{},mode_switched{};};
     Out update(bool gadget,bool grenade,float grip,float trigger,std::uint64_t now_ms,double hand_speed_mps=0,bool mode_capable=false,std::uint64_t mode_hold_ms=300) noexcept {
         Out o{};
-        if(!gadget) {held_=armed_=trig_down_=present_=mode_pending_=mode_hold_=false;tap_until_=0;return o;}
+        if(!gadget) {held_=armed_=trig_down_=present_=mode_pending_=mode_hold_=false;tap_until_=tap_start_=forced_since_=0;return o;}
         const bool was=held_;held_=grip>=(held_?.35f:.55f);
         const bool trig=trigger>=(trig_down_?.35f:.55f),edge=trig && !trig_down_ && present_;trig_down_=trig;present_=true; // a trigger already down when it arrives presses nothing
-        if(edge) {if(!grenade) {if(was || !held_) {if(mode_capable) {mode_pending_=true;mode_since_=now_ms;} else tap_until_=now_ms+150;}} else if(was && held_) armed_=true;} // a resting index at the grab arms nothing
+        if(edge) {
+            if(!grenade && mode_capable) {if(was || !held_) {mode_pending_=true;mode_since_=now_ms;}}
+            else if(!grenade && !held_) {tap_start_=0;tap_until_=now_ms+tap_ms;}   // an open hand: placed at once (v779)
+            else if(!grenade && was && held_ && !mine_trigger_arms) {tap_start_=0;tap_until_=now_ms+tap_ms;}   // v1517: held: placed at the surface it points at, at once
+            else if(was && held_) armed_=true;   // gripped: armed (a grenade aims; build/mine-trigger-arms: a mine waits for the throw or the slow open). A resting index at the grab arms nothing
+        }
         if(grenade) {
             o.native_trigger=armed_ && held_;   // the grip opening releases the game's trigger: the throw
             if(was && !held_) {o.drop=!armed_;armed_=false;}
         } else {
-            if(!mode_capable) mode_pending_=mode_hold_=false;
+            if(!mode_capable) {mode_pending_=mode_hold_=false;forced_since_=0;}
+            if(forced_since_ && !mode_pending_) {   // v1523: the requested mode switch (switch_mode): LT held past the switch point, then released
+                const auto age=now_ms>=forced_since_?now_ms-forced_since_:0;
+                if(age<mode_hold_ms+120) {o.native_trigger=true;o.mode_hold=age>=mode_hold_ms;o.held=held_;o.armed=armed_;return o;}
+                forced_since_=0;o.mode_switched=true;o.held=held_;o.armed=armed_;return o;
+            }
             if(mode_pending_) {   // the press, passed through (mode_pending_ = LT down for the game)
                 const auto age=now_ms-mode_since_;
                 if(was && !held_) {mode_pending_=mode_hold_=false;o.held=held_;o.armed=armed_;return o;}   // the grip opened: LT released, the game's own release
@@ -78,9 +106,12 @@ public:
                 o.native_trigger=true;o.mode_hold=mode_hold_;o.held=held_;o.armed=armed_;return o;
             }
             if(was && !held_ && now_ms>=tap_until_) {
-                if(hand_speed_mps>mine_throw_min_mps) {o.throw_place=true;tap_until_=now_ms+150;} else o.drop=true;
+                if(hand_speed_mps>mine_throw_min_mps) {o.throw_place=true;tap_start_=tap_until_=0;}   // thrown: the caller times the placement tap (schedule_tap)
+                else if(armed_ && !mode_capable) {tap_start_=0;tap_until_=now_ms+tap_ms;}   // armed, opened slowly: placed at the palm
+                else o.drop=true;
+                armed_=false;
             }
-            o.native_trigger=now_ms<tap_until_;
+            o.native_trigger=now_ms>=tap_start_ && now_ms<tap_until_;
         }
         o.held=held_;o.armed=armed_;return o;
     }

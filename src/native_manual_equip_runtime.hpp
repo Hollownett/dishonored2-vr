@@ -363,7 +363,7 @@ private:
     static bool processor_host(void* context,std::uintptr_t,std::uintptr_t state,Hooks::Params& params) {
         auto& self=*static_cast<NativeManualEquipRuntime*>(context);std::lock_guard<std::mutex> lock(self.mutex_);
         Reader reader{self.read_};const auto machine=rig::value<std::uintptr_t>(reader,state+0x10);
-        if(machine) {self.keep_held_sword_locked(*machine,state,params);self.keep_left_hand_in_carry(*machine,state,params);self.veto_right_draw_locked(*machine,state,params);self.instant_left_equip_locked(*machine,state,params);}
+        if(machine) {self.keep_held_sword_locked(*machine,state,params);self.keep_left_hand_in_carry(*machine,state,params);self.veto_right_draw_locked(*machine,state,params);self.veto_slash_left_draw_locked(*machine,state,params);self.instant_left_equip_locked(*machine,state,params);}
         if(!machine || !self.context_locked(*machine) || self.state_locked(*machine)!=std::optional<std::uintptr_t>{state})return true;
         if(!self.armed_ && !self.arm_locked(*machine))return true;
         const auto occupied=self.occupied_locked(*machine);if(!occupied)self.revoke_locked();
@@ -408,6 +408,21 @@ private:
     // ("draw the remembered item", which falls back to the default sword with an empty hand: the restore after Choke/the cure,
     // HoldObject exit 0x16, the Undraw toggle, a left Draw 8's other-hand request) and an explicit item (the wheel). Lock and
     // unlock bits stay, so the game's lock bookkeeping is unchanged (docs/native-weapon-equip-research.md 2b/2c).
+    // v1523 (user, D2 headset v1522: "a sword attack puts the mine / Heart / grenade from my pouch back into my hand"): Slash 86aa80 asks the left
+    // hand to draw its selected item (EquipChange 64, code 4, requester 39), the item a pouch or Heart stow just put away. An empty left hand stays
+    // empty: the draw bits are cleared (the request becomes a no-item no-op). build/slash-left-redraw = v1522.
+    void veto_slash_left_draw_locked(std::uintptr_t machine,std::uintptr_t state,Hooks::Params& params) {
+        if(!slash_left_veto.load(std::memory_order_relaxed)) return;
+        Reader reader{read_};const auto pool=rig::value<std::uintptr_t>(reader,machine+0x90);
+        if(!pool || rig::value<std::uintptr_t>(reader,*pool+0x10+64*8)!=state || !rig::typed(reader,base_,state,0x1c79cf8) ||
+           rig::value<int>(reader,state+8)!=64 || !native_player_state_lease(reader,base_,machine)) return;
+        const auto inv=rig::value<std::uintptr_t>(reader,machine+0x328);const auto left=inv && *inv?rig::value<std::uintptr_t>(reader,*inv+0x70):std::nullopt;
+        if(!left || *left) return;   // only an empty left hand (inv+0x70, as Block reads it)
+        std::uintptr_t item{};std::uint32_t code{},requester{};
+        std::memcpy(&item,params.bytes.data()+8,8);std::memcpy(&code,params.bytes.data()+0x18,4);std::memcpy(&requester,params.bytes.data()+0x1c,4);
+        if(item || requester!=39 || !(code&0x0cu)) return;
+        code&=~0x0cu;std::memcpy(params.bytes.data()+0x18,&code,4);++slash_left_vetoes;
+    }
     void veto_right_draw_locked(std::uintptr_t machine,std::uintptr_t state,Hooks::Params& params) {
         if(!right_draw_veto.load(std::memory_order_relaxed))return;
         Reader reader{read_};const auto pool=rig::value<std::uintptr_t>(reader,machine+0x90);
@@ -501,6 +516,7 @@ public:
     inline static std::atomic<std::uint64_t> carry_left_kept{},carry_left_unequips{};   // v1041: unequips of a held left item the carry required (it needs both hands empty)
     inline static std::atomic<bool> right_draw_veto{true};
     inline static std::array<std::atomic<std::uint64_t>,9> wheel_reject_why{}; // see wheel_before
+    inline static std::atomic<bool> slash_left_veto{true};inline static std::atomic<std::uint64_t> slash_left_vetoes{};   // v1523 (veto_slash_left_draw_locked)
     inline static std::atomic<std::uint64_t> right_draw_vetoes{},right_draws_allowed{},right_draw_ends{},right_draws_kept{},right_draws_first{};
     // The declaration the game's equip 0x7fb350 was last asked for (the wheel's choice) and a counter of its calls, written on the game thread at entry,
     // before the game decides to skip an item already in the left hand (docs/native-weapon-equip-research.md 2c). dxgi_probe.cpp compares it with the

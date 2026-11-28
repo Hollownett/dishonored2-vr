@@ -217,6 +217,9 @@ public:
     static void note_wheel_open(unsigned hand) {if(hand<2) wheel_hand_=static_cast<int>(hand);} // v1101: known from the opening on (the game's equip may run before the commit is noted)
     // Game thread: the ammo entry a hand's copy fires (0 = the weapon's own) and whether the copy is loaded (its bolt shows).
     static std::uintptr_t copy_ammo(unsigned side,unsigned kind) {return side<2 && kind<2?copy_ammo_[side][kind]:0;}
+    // v145814 (game thread): a DOTO forearm copy with no choice of its own takes `entry` (the engine gun's current ammo when it first shows) as its
+    // own, as a D2 copy starts as the weapon it copies (v1101): it no longer changes with the other hand's choice. False: it has one already.
+    static bool adopt_copy_ammo(unsigned side,std::uintptr_t entry) {if(side>1 || !entry || copy_ammo_[side][Shot::crossbow]) return false;copy_ammo_[side][Shot::crossbow]=entry;return true;}
     static std::uintptr_t native_ammo(unsigned kind) {return kind<2?seen_ammo_[kind]:0;}
     static bool loaded(unsigned side) {return side<2 && (!hands_[side].used || (hands_[side].loaded>0 && !hands_[side].reloading));} // never fired: as the weapon is
     // v1096: the hand's copy is a real weapon with this started component (game thread; 0 = none): its shots, magazine and ammo are its own.
@@ -331,7 +334,10 @@ public:
             // v145751 (user: "the left forearm does not always pick up the right bolt"): the left forearm shows the ENGINE's gun whenever it
             // carries one (or gets it from this very choice), so the left wheel chooses for the engine's gun unless the left forearm carries a copy;
             // v145750 asked whether it carried it NOW, and a left choice made while only the right had the gun went to an unused left copy slot.
-            if(side==0 && !copy_here) return 0;   // the engine's gun: the game's own choice
+            // 2026-11-27 (user, DOTO headset v145807: "the bolt type on the left hand is always the default"): a left forearm copy that shares the
+            // engine gun's component (copy kind 1, no component of its own: every DOTO copy) returned here before its choice was stored, so its shots
+            // fired the engine gun's current ammo. It now keeps its own choice (copy_ammo_[0], below) like the right one.
+            if(side==0 && !copy_here && copy_kind_[0].load()!=1) return 0;   // the engine's gun on the left forearm: the game's own choice
             (void)voltaic_native_hands_;
             Why wk{};const auto lk=locate(base,read,Shot::crossbow,wk);
             if(!lk || rig::value<std::uintptr_t>(read,lk->record)!=item) return 0;   // not the Voltaic Gun
@@ -348,9 +354,14 @@ public:
             const auto entry=ammo_entry(read,lk->comp,ammo);if(!entry) return 0;
             copy_ammo_[side][Shot::crossbow]=entry;hand_choice_[side][Shot::crossbow]=ammo;++wheel_picks_;++copy_ammo_sets_;
             note_pick(side,Shot::crossbow,0,ammo_index(read,lk->comp,entry));
-            const bool in_slot1=rig::value<std::uintptr_t>(read,lk->inventory+0x70)==lk->record;
+            // v145838 (user, DOTO headset v145837, "very important": "the bolt type renders right, but not on the left hand"; Fable 5.2): every bolt
+            // sector equips the Voltaic, so a LEFT choice lands on the engine's gun on the left forearm: it gets the choice itself (handing the game its
+            // old bolt kept the left forearm on the previous type). The right forearm (a copy) keeps its own as before.
+            if(side==0) {++left_engine_picks_;return 0;}
+            // v145815 (user, DOTO headset v145814: "the bolt type picked is not the one selected"): with the engine gun out of slot 1 the game was
+            // handed nothing, so it equipped this choice on the ENGINE gun too; it is always handed the engine gun's current ammo now
             const auto keep=rig::value<std::uintptr_t>(read,lk->ammo);
-            return in_slot1 && keep && *keep?*keep:0;
+            return keep && *keep?*keep:0;
         }
         if(!item || !ammo) return 0;
         const int w=wheel_hand_.load();if(w<0 || w>1) return 0;
@@ -537,7 +548,7 @@ public:
          <<"},\"moved_100ms\":"<<moved_.load()<<",\"stationary_100ms\":"<<stationary_.load()<<",\"ended_early\":"<<ended_early_.load()
          <<",\"alive_4s\":"<<alive_4s_.load()<<",\"entity_finds\":"<<entity_finds_.load()<<",\"unstarted_shots\":"<<unstarted_shots_.load()<<",\"ammo\":{\"pool_before\":"<<pool_before_.load()<<",\"pool_after\":"<<pool_after_.load()
          <<",\"mag_before\":"<<mag_before_.load()<<",\"mag_after\":"<<mag_after_.load()<<",\"spent\":"<<spent_.load()
-         <<",\"mismatch\":"<<ammo_mismatch_.load()<<"},\"v1094\":["<<ammo_swaps_.load()<<','<<ammo_splits_.load()<<','<<spreads_.load()<<','<<bursts_.load()<<','<<own_shots_.load()<<','<<copy_ammo_sets_.load()<<','<<wheel_picks_.load()<<','<<same_item_keeps_.load()<<','<<native_follows_.load()<<"],\"bolts\":["<<bolts_[0].load()<<','<<bolts_[1].load()<<','<<bolts_[2].load()<<"],\"fresh\":["<<fresh_picks_.load()<<','<<fresh_carries_.load()<<"],\"picks\":["
+         <<",\"mismatch\":"<<ammo_mismatch_.load()<<"},\"v1094\":["<<ammo_swaps_.load()<<','<<ammo_splits_.load()<<','<<spreads_.load()<<','<<bursts_.load()<<','<<own_shots_.load()<<','<<copy_ammo_sets_.load()<<','<<wheel_picks_.load()<<','<<same_item_keeps_.load()<<','<<native_follows_.load()<<','<<left_engine_picks_.load()<<"],\"bolts\":["<<bolts_[0].load()<<','<<bolts_[1].load()<<','<<bolts_[2].load()<<"],\"fresh\":["<<fresh_picks_.load()<<','<<fresh_carries_.load()<<"],\"picks\":["
          <<[]{std::string t;const unsigned n=pick_n_.load();for(unsigned i=0;i<8;++i) if(const auto p=picks_[(n+i)&7u].load();p&0x80000000u) {   // v1372: oldest first
              const unsigned idx=p&0xffu;t+=(t.empty()?"[":",[")+std::to_string(p>>16&1u)+','+std::to_string(p>>12&1u)+','+std::to_string(p>>8&3u)+','+(idx==0xffu?std::string("-1"):std::to_string(idx))+']';}
          return t;}()
@@ -810,7 +821,7 @@ public:
     inline static std::atomic<std::uint64_t> gated_{},gate_passed_{},dry_pulls_{};
 private:
 public:
-    inline static std::atomic<std::uint64_t> own_shots_{},copy_ammo_sets_{},wheel_picks_{};
+    inline static std::atomic<std::uint64_t> own_shots_{},copy_ammo_sets_{},wheel_picks_{},left_engine_picks_{};   // v145838: left wheel bolt choices handed to the engine gun
 private:
     inline static std::array<unsigned,2> burst_left_{};inline static std::array<std::uint64_t,2> burst_next_{},reload_len_{};static std::array<Shot,2> burst_shot_;
     inline static std::array<bool,2> reload_noted_{true,true},burst_follow_{};inline static std::array<std::uint64_t,2> shot_serial_{},reload_serial_{};
@@ -924,6 +935,10 @@ private:
             }
             if(const int sh=slot1_hand_.load();(sh==0 || sh==1) && rig::value<std::uintptr_t>(read,l->inventory+0x70)==l->record)
                 native_seen_[static_cast<unsigned>(sh)]={static_cast<int>(k),l->ammo,now};   // v1372: the native this hand draws, with its bolt now
+            // v145838 (Fable 5.2): while the engine's Voltaic is on the LEFT forearm its bolt is the left forearm's: a left copy that takes over later
+            // (the gun out of slot 1) starts from it, never from a stale earlier choice (adopt_copy_ammo only fills an empty slot)
+            if constexpr(game_traits::ranged_player_weapon_is_voltaic) if(k==Shot::crossbow && (voltaic_native_hands_.load(std::memory_order_relaxed)&1u) && l->ammo)
+                copy_ammo_[0][Shot::crossbow]=l->ammo;
             if(seen_comp_[k]!=l->comp) {
                 seen_comp_[k]=l->comp;const auto m=own_of(l->comp);
                 seen_ammo_[k]=m && entry_valid(read,l->comp,m)?m:l->ammo;set_own(l->comp,seen_ammo_[k]);continue;

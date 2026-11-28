@@ -378,28 +378,35 @@ public:
     using Target=TalkYOwner::Target;
     struct Result {bool consume_trigger{},interact{},owned{};};
     static constexpr std::uint64_t tap_ms=220,carry_hold_ms=1500,carry_gap_ms=120;
+    // v1523 (user, D2 headset v1522: "a held trigger to carry is rejected quite often; the same with pickpocket"; log: a 0.9 s hold only
+    // looted): one cycle without the offer (loot -> carry, the ray between limbs, the route between hands) cancelled the claim for the
+    // whole press. A press takes an offer seen within grace_ms of it; a claim rides out a missing offer for grace_ms; only ANOTHER NPC
+    // cancels at once. build/no-npc-trigger-grace = v1522.
+    static constexpr std::uint64_t grace_ms=250;inline static bool grace=true;
+    static constexpr std::uint64_t carry_taken_ms=500;   // a Carry Use held this long took the body: its offer going is the carry, ended at once (v1392)
 private:
-    bool down_=true,claimed_{},swallow_{};NpcAction action_{};
-    Target target_{};std::uint64_t epoch_{},from_{},until_{};
+    bool down_=true,claimed_{},swallow_{},taken_=true;NpcAction action_{};
+    Target target_{};std::uint64_t epoch_{},from_{},until_{},pressed_at_{},seen_{};
+    static bool same_npc(const Target& a,const Target& b) noexcept {return a.owner==b.owner && a.spawn==b.spawn;}
 public:
     void cancel() noexcept {claimed_=false;until_=0;}
     Result update(bool pressed,bool allowed,std::uint64_t epoch,std::uint64_t now,Target target,NpcAction action) noexcept {
         if(epoch_!=epoch || !allowed || !epoch) {claimed_=false;until_=0;}
         epoch_=epoch;
-        const bool was_down=down_;
+        const std::uint64_t g=grace?grace_ms:0;const bool offered=allowed && epoch && target && action!=NpcAction::none;
         if(!pressed) {down_=false;swallow_=false;}
-        else if(!was_down) {
-            down_=true;
-            if(allowed && epoch && target && action!=NpcAction::none) {
-                claimed_=true;target_=target;action_=action;from_=now;until_=now+(action==NpcAction::carry?carry_hold_ms:tap_ms);
-                swallow_=action==NpcAction::carry || action==NpcAction::loot;   // a body's trigger is never a shot or a throw until let go
-            }
+        else if(!down_) {down_=true;pressed_at_=now;taken_=false;}
+        if(pressed && !taken_ && offered && now-pressed_at_<=g) {   // with grace 0: the press frame only (v1522)
+            taken_=claimed_=true;target_=target;action_=action;from_=seen_=now;until_=now+(action==NpcAction::carry?carry_hold_ms:tap_ms);
+            swallow_=action==NpcAction::carry || action==NpcAction::loot;   // a body's trigger is never a shot or a throw until let go
         }
-        // the loot went and the same body now offers Carry: the still-held trigger carries it (a fresh Use edge after a gap)
-        if(claimed_ && pressed && action==NpcAction::carry && action_==NpcAction::loot && target==target_) {
-            action_=NpcAction::carry;from_=std::max(now,until_+carry_gap_ms);until_=from_+carry_hold_ms;
+        if(claimed_ && pressed && offered && same_npc(target,target_)) {
+            seen_=now;target_=target;
+            // the loot went and the same body now offers Carry: the still-held trigger carries it (a fresh Use edge after a gap)
+            if(action==NpcAction::carry && action_==NpcAction::loot) {action_=NpcAction::carry;from_=std::max(now,until_+carry_gap_ms);until_=from_+carry_hold_ms;}
         }
-        if(claimed_ && (!pressed || !(target==target_) || action==NpcAction::none || !allowed || !epoch)) {claimed_=false;until_=0;}
+        const bool carried=action_==NpcAction::carry && now>=from_+carry_taken_ms;
+        if(claimed_ && (!pressed || !allowed || !epoch || (offered && !same_npc(target,target_)) || now-seen_>(carried?0:g))) {claimed_=false;until_=0;}
         // The claim consumes the trigger until it is let go (so a late press never turns into a shot), but only the first
         // 220 ms is a native Use (a Carry: while held, bounded): the game sees one press, never an endless held X.
         return {claimed_ || swallow_,claimed_ && now>=from_ && now<until_,claimed_};

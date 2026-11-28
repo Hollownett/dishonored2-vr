@@ -1,4 +1,7 @@
 // PrevMvpTable: paired stereo draws L then R each frame; the engine caches each draw's MVP from the last rendered view.
+#define NOMINMAX   // windows.h min/max vs std::max in weapon_draw_place.hpp
+#pragma warning(disable:4456)   // MSVC /W4: the older cases reuse local names (raw)
+#pragma comment(lib,"d3dcompiler.lib")
 #include "../src/object_motion.hpp"
 #if __has_include("../linux/proxy/vs_layouts.hpp")
 #include "../linux/proxy/vs_layouts.hpp"
@@ -134,6 +137,43 @@ int main() {
     CHECK(current_only_layout_of("b2")!=0); // the v1103 regression: not zero for a current-only layout
     std::printf("current-only layout 0x%016llx previous=%d b3=%d\n",
         static_cast<unsigned long long>(current_only),int(d2vr::vs_layouts::has_previous(current_only)),int(current_only_layout_of("b3")));
+    {   // 2026-11-28: a reflected draw's other model state. The proxy records the model rows and the mirrored-model sign (unused by the vertex
+        // shader, as in the game's colour shaders: declared in the shared PerInstanceCB, read by the pixel shader)...
+        static const char model_hlsl[]=
+            "cbuffer PerInstanceCB:register(b2){float4 cb_mvpmatrixx;float4 cb_mvpmatrixy;float4 cb_mvpmatrixz;float4 cb_mvpmatrixw;"
+            "float4 cb_modelmatrixx;float4 cb_modelmatrixy;float4 cb_modelmatrixz;float cb_modeldepthhack;float cb_modelmtxinverted;};"
+            "struct O{float4 p:SV_Position;float3 w:TEXCOORD0;};"
+            "O main(float4 v:POSITION){O o;o.p=float4(dot(cb_mvpmatrixx,v),dot(cb_mvpmatrixy,v),dot(cb_mvpmatrixz,v)*cb_modeldepthhack,dot(cb_mvpmatrixw,v));"
+            "o.w=float3(dot(cb_modelmatrixx,v),dot(cb_modelmatrixy,v),dot(cb_modelmatrixz,v));return o;}";
+        ID3DBlob* code{};ID3DBlob* errors{};std::uint64_t mirror=0,model_layout=0;
+        if(SUCCEEDED(D3DCompile(model_hlsl,sizeof model_hlsl-1,nullptr,nullptr,nullptr,"main","vs_5_0",0,0,&code,&errors))) {
+            model_layout=d2vr::vs_layouts::reflect(code->GetBufferPointer(),code->GetBufferSize(),&mirror);code->Release();
+        }
+        if(errors) errors->Release();
+        CHECK(model_layout==0xffffffff03020100ull);
+        CHECK(mirror==((1ull<<63)|(116ull<<32)|0xff060504ull));
+        std::printf("mirror rows 0x%016llx\n",static_cast<unsigned long long>(mirror));
+        // ...the placement names a reflection and its model-space correction q (engine model E, placed W = E * X, X = the right Voltaic's
+        // rotation-tag-to-mirror step: z negated about 9.5 mm), and the shader rows become C * W for any world convention C (camera-relative
+        // here), the sign -1. A proper correction is no reflection.
+        namespace wd=d2vr::weapon_draw;
+        const double a=.7,ca=std::cos(a),sa=std::sin(a);
+        const wd::Mat e={ca,0,sa,12.5, 0,1,0,-3.25, -sa,0,ca,1.75, 0,0,0,1};
+        const wd::Mat x={1,0,0,0, 0,1,0,0, 0,0,-1,.019, 0,0,0,1};
+        const wd::Mat w=wd::mul(e,x);
+        wd::Result r{};wd::note_reflection(r,e,w);CHECK(r.reflect);
+        wd::Result proper{};wd::note_reflection(proper,e,wd::mul(e,wd::Mat{ca,-sa,0,.01, sa,ca,0,0, 0,0,1,0, 0,0,0,1}));CHECK(!proper.reflect);
+        const wd::Mat cam={1,0,0,-100, 0,1,0,-50, 0,0,1,-2, 0,0,0,1};
+        const wd::Mat cb_e=wd::mul(cam,e),want=wd::mul(cam,w);
+        float buffer[32]{};for(unsigned row=0;row<3;++row) for(unsigned k=0;k<4;++k) buffer[(4+row)*4+k]=static_cast<float>(cb_e[row*4+k]);
+        buffer[28]=.5f;buffer[29]=1.f;
+        d2vr::ObjectMotion::tl_reflected_=false;
+        d2vr::ObjectMotion::reflect_rows(mirror,r.q,sizeof buffer,buffer);
+        double worst=0;for(unsigned row=0;row<3;++row) for(unsigned k=0;k<4;++k) worst=std::max(worst,std::abs(buffer[(4+row)*4+k]-want[row*4+k]));
+        CHECK(worst<1e-4);CHECK(buffer[29]==-1.f);CHECK(buffer[28]==.5f);CHECK(d2vr::ObjectMotion::tl_reflected_);
+        std::printf("reflected rows: worst %.2e, sign %.1f\n",worst,buffer[29]);
+        float none[32]{};none[29]=1.f;d2vr::ObjectMotion::reflect_rows(0,r.q,sizeof none,none);CHECK(none[29]==1.f);   // no record: nothing rewritten
+    }
     // One write's rows by that layout; the missing previous z row is the eye VP's (0,0,0,near).
     const auto mul=[](const float* a,const float* b2) {M m{};for(int i=0;i<4;++i) for(int j=0;j<4;++j) for(int k=0;k<4;++k) m[i*4+j]+=a[i*4+k]*b2[k*4+j];return m;};
     const float proj[16]={1.2f,0,.1f,0, 0,1.6f,-.05f,0, 0,0,0,.05f, 0,0,-1,0},view[16]={.8f,0,-.6f,3, 0,1,0,-1.7f, .6f,0,.8f,40, 0,0,0,1};

@@ -79,8 +79,16 @@ int main(){
         assert(!r.put_back(HeldKind::gun,P::hip_left,false,0));
     }
     const Vec3 o{0,0,0};
-    { // pull_commits
+    { // v1516 instant_draw: the default draws on the squeeze itself, no pull
         HolsterRig r;
+        auto a=r.draw(0,din(1,o,.1));assert(a.armed && a.committed && !a.cancelled && a.place==P::pouch_left);
+        assert(r.cooling(0,.2) && !r.draw(0,din(1,Vec3{.2,0,0},.3)).committed);   // the commit is not repeated while held
+        HolsterRig q;auto s=din(1,o,0);s.suspended=true;assert(!q.draw(0,s).committed);   // a claim still keeps it
+        auto e=din(1,o,0);e.have_item=false;const auto x=HolsterRig().draw(0,e);assert(x.empty && !x.committed);
+    }
+    const HolsterConfig pull=[]{HolsterConfig c;c.pull_commit=.07;return c;}();   // the squeeze-and-pull mode
+    { // pull_commits
+        HolsterRig r(pull);
         assert(!r.draw(0,din(0,o,0)).armed);
         auto a=r.draw(0,din(1,o,.1));assert(a.armed && !a.committed && a.place==P::pouch_left);
         auto m=r.draw(0,din(1,Vec3{.04,0,0},.3));assert(!m.committed && !m.cancelled);
@@ -89,17 +97,17 @@ int main(){
         assert(r.cooling(0,.7));
     }
     { // pull_cancel_on_release
-        HolsterRig r;r.draw(0,din(1,o,.1));
+        HolsterRig r(pull);r.draw(0,din(1,o,.1));
         auto c=r.draw(0,din(.2f,Vec3{.01,0,0},.3));assert(c.cancelled && !c.committed);
         assert(!r.draw(0,din(.2f,Vec3{.2,0,0},.4)).committed);
-        r=HolsterRig();r.draw(0,din(1,o,.1));
+        r=HolsterRig(pull);r.draw(0,din(1,o,.1));
         assert(!r.draw(0,din(.5f,Vec3{.01,0,0},.2)).cancelled);   // hysteresis: 0.5 still held
     }
     { // pull_timeout
-        HolsterRig r;r.draw(0,din(1,o,0));
+        HolsterRig r(pull);r.draw(0,din(1,o,0));
         assert(!r.draw(0,din(1,o,1.1)).cancelled);
         assert(r.draw(0,din(1,o,1.3)).cancelled);
-        r=HolsterRig();r.draw(0,din(1,o,0));
+        r=HolsterRig(pull);r.draw(0,din(1,o,0));
         assert(r.draw(0,din(1,Vec3{.1,0,0},1.3)).cancelled);      // moved, but too late
     }
     { // edge_only
@@ -111,7 +119,7 @@ int main(){
         assert(r.draw(0,din(1,o,.4)).armed);
     }
     { // grab_candidate_suspends_draw
-        HolsterRig r;auto d=din(1,o,0);d.suspended=true;
+        HolsterRig r(pull);auto d=din(1,o,0);d.suspended=true;
         assert(!r.draw(0,d).armed);
         r.draw(0,din(0,o,.1));
         assert(r.draw(0,din(1,o,.2)).armed);
@@ -128,7 +136,7 @@ int main(){
         d.now=.3;d.grip=1;assert(r.draw(0,d).empty);
     }
     { // cooldown
-        HolsterRig r;r.draw(0,din(1,o,0));
+        HolsterRig r(pull);r.draw(0,din(1,o,0));
         assert(r.draw(0,din(1,Vec3{.1,0,0},.1)).committed);
         r.draw(0,din(0,o,.2));
         assert(!r.draw(0,din(1,o,.3)).armed);

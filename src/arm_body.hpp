@@ -58,15 +58,47 @@ inline Quaternion clavicle_swing(Vec3 clavicle,Vec3 native_upper,Vec3 posed_uppe
     const double use=std::min(angle,max_angle),s=std::sin(use*.5)/std::sin(angle*.5);
     return normalized({q.x*s,q.y*s,q.z*s,std::cos(use*.5)});
 }
-// Boneworks elbows: down and slightly out; rise for high/behind hands; palm-up
-// roll turns the elbow inward. Per-step change about the reach axis is rate
-// limited (continuity); dt<=0 disables the limit.
+// The default elbow (2026-11-28, user: "like the Cyberpunk VR mod, close to native VR games"): CyberpunkVRPort's VRArmIK swivel
+// (github.com/dariulone/cyberpunk-vr-port, rust/crates/.../vrik/arm.rs, MIT; method only). A rest arm (down, 0.15 forward, 0.10 out) bent
+// BACK and out (-0.90 fwd, +0.35 out, -0.25 up) is swung onto the reach, then turned about the reach by the zone model: -60*ny, a
+// raised hand +70*gate*ny, a low one -100*gate*|ny| (gate = 0.6 - forward reach), across the body -50*(inward+0.1), clamped [-60,25] deg.
+// The elbow never points forward; near full reach (0.88..0.98) it hangs down and a little back. Returns a direction off the reach.
+inline Vec3 vrarmik_elbow_hint(Vec3 reach,Vec3 forward,Vec3 outward,Vec3 up,double arm_length) {
+    const Vec3 dir=unit(reach);
+    const auto perp=[&](Vec3 v) {return v-dir*dot(v,dir);};
+    const bool left=dot(outward,cross(forward,up))<0;   // cross(forward,up) is the body's right in a right-handed Z-up frame
+    const Vec3 rest=unit(up*-1+forward*.15+outward*.10),bend=unit(forward*-.90+outward*.35-up*.25);
+    Vec3 y=perp(outward);
+    const Vec3 ref=perp(rotated(align_direction(rest,dir),bend));
+    if(length(ref)>.2) {
+        const Vec3 r=unit(ref),x=dir*-1;   // x: hand -> shoulder, as in the reference
+        const double ny=dot(reach,up)/arm_length,nz=dot(reach,forward)/arm_length,inward=-dot(reach,outward)/arm_length;
+        const double gate=std::max(0.,.6-nz);
+        double dev=-60*ny+(ny>0?70*gate*ny:-100*gate*-ny)-50*std::max(0.,inward+.1);
+        dev=std::clamp(dev,-60.,25.);
+        const double a=dev*kPi/180*(left?1:-1);
+        y=r*std::cos(a)+cross(x,r)*std::sin(a);
+    }
+    const auto strip_forward=[&](Vec3 v) {const double f=dot(v,forward);if(f>0) v=v-forward*f;return perp(v);};
+    y=strip_forward(y);
+    if(length(y)<.3) y=perp(outward);
+    y=unit(y);
+    const double relax=std::clamp((length(reach)/arm_length-.88)/.10,0.,1.);
+    if(relax>0) {const Vec3 down=perp(up*-1-forward*.3);if(length(down)>1e-3) {const Vec3 b=y*(1-relax)+unit(down)*relax;if(length(b)>1e-3) y=unit(b);}}
+    return y;
+}
+// ponytail: one process-wide switch, set from build/legacy-elbow-pole by dxgi_probe; a per-player setting if anyone needs both.
+inline bool legacy_elbow_pole=false;
+// The elbow pole: the reference rule above by default; the v1505 Boneworks rule (down and slightly out; rises for high/behind hands;
+// palm-up roll turns the elbow inward) with build/legacy-elbow-pole. Per-step change about the reach axis is rate limited
+// (continuity); dt<=0 disables the limit.
 inline Vec3 boneworks_elbow_pole(Vec3 reach,Vec3 forward,Vec3 outward,Vec3 up,double arm_length,double palm_up,
                                  const Vec3* previous=nullptr,double dt=0) {
     if(!finite(reach) || length(reach)<1e-6 || arm_length<1e-6) throw std::invalid_argument("Invalid anatomical elbow frame");
     const double raise=std::max(smooth01((dot(reach,up)/arm_length-.25)/.6),smooth01(-dot(reach,forward)/arm_length/.4));
     palm_up=std::clamp(palm_up,-1.,1.);
-    const auto hint=outward*(.45+.5*raise-.6*palm_up)-up*(1-1.3*raise)-forward*.15;
+    const auto hint=legacy_elbow_pole?outward*(.45+.5*raise-.6*palm_up)-up*(1-1.3*raise)-forward*.15
+                                     :vrarmik_elbow_hint(reach,forward,outward,up,arm_length);
     // Anatomical target without the hemisphere lock: carrying the previous side
     // kept a once-flipped elbow inverted indefinitely. Continuity comes from turning
     // the carried bend toward the target about the reach axis (rate limited; held

@@ -17,6 +17,7 @@ struct GadgetAimPose {
     bool placement_valid{};
     std::array<float,3> place_origin{},place_dir{};float place_length{}; // the mine placement ray when set (place_length > 0): out of the palm
     bool throw_free_z{};   // Task 7: a throw override: the ThrowHit sensor gets the direction's z too (it is otherwise horizontal)
+    bool place_eye_line{};std::array<float,3> place_at{};   // 2026-11-28: a thrown mine's ray runs on the line from the engine's eye through place_at
     bool valid() const noexcept {
         for(unsigned i=0;i<3;++i) if(!std::isfinite(origin[i]) || !std::isfinite(forward[i])) return false;
         const float n=forward[0]*forward[0]+forward[1]*forward[1]+forward[2]*forward[2];
@@ -39,17 +40,31 @@ inline void gadget_palm_ray(GadgetAimPose& pose,unsigned side,const WorldTracked
 // Task 7 (user: "mine throw should attach mine"): a mine let go with a moving hand is placed by the engine along the throw. For 250 ms the
 // placement sensor (and the ThrowHit sensor, with its z) takes the hand's position and the hand's velocity direction (pitch held to +-85 deg,
 // like blink_aim_axis_from_hand) instead of the palm ray.
-inline constexpr std::uint64_t throw_override_ms=250;
+// 2026-11-27: held up to 1.5 s (the probe clears it as soon as the mine is used): the 250 ms aim could lapse before the game set the mine down.
+inline constexpr std::uint64_t throw_override_ms=1500;
 inline constexpr double throw_place_reach_m=6.0,throw_override_max_pitch_deg=85;
 struct ThrowAimOverride {
     std::array<float,3> origin{},dir{};std::uint64_t until_ms{};
+    bool hit_set{};std::array<float,3> hit_origin{},hit_dir{};   // v1515: the ThrowHit sensor's own ray (from the throwing hand at the landing), else origin/dir
+    bool eye_line{};std::array<float,3> at{};   // 2026-11-28: the placement ray on the eye -> at line (throw_eye_line), whatever start the sensor reads
     bool active(std::uint64_t now) const noexcept {return until_ms && now<until_ms && now+throw_override_ms>=until_ms;}
 };
+// 2026-11-27: the placement ray follows the throw's ARC, not its first direction: the chord from the hand to where the arc has come down half a
+// metre (or 0.6 s), with the throw's launch speed (the grenades' gain 1.5 on the hand's speed), gravity 9.81. A level throw at 3 m/s aims about
+// 30 deg down at the floor ~1.6 m ahead, where a straight ray along the hand's motion met nothing.
+inline std::array<double,3> throw_arc_chord(const std::array<double,3>& velocity,double gain=1.5) noexcept {
+    const double vx=velocity[0]*gain,vy=velocity[1]*gain,vz=velocity[2]*gain;
+    double t=.6;
+    for(double s=.02;s<=.6;s+=.02) if(vz*s-4.905*s*s<=-.5) {t=s;break;}
+    return {vx*t,vy*t,vz*t-4.905*t*t};
+}
 inline std::optional<ThrowAimOverride> make_throw_override(const std::array<float,3>& origin,const std::array<double,3>& velocity,std::uint64_t now) noexcept {
     for(unsigned i=0;i<3;++i) if(!std::isfinite(origin[i]) || !std::isfinite(velocity[i])) return {};
-    const double n=std::sqrt(velocity[0]*velocity[0]+velocity[1]*velocity[1]+velocity[2]*velocity[2]);
-    if(n<1e-6) return {};
-    double d[3]{velocity[0]/n,velocity[1]/n,velocity[2]/n};
+    if(std::sqrt(velocity[0]*velocity[0]+velocity[1]*velocity[1]+velocity[2]*velocity[2])<1e-6) return {};
+    const auto chord=throw_arc_chord(velocity);
+    const double n=std::sqrt(chord[0]*chord[0]+chord[1]*chord[1]+chord[2]*chord[2]);
+    if(!(n>1e-6)) return {};
+    double d[3]{chord[0]/n,chord[1]/n,chord[2]/n};
     const double limit=std::sin(throw_override_max_pitch_deg*3.14159265358979323846/180.);
     if(std::fabs(d[2])>limit) {
         const double xy=std::hypot(d[0],d[1]);
@@ -63,7 +78,20 @@ inline std::optional<ThrowAimOverride> make_throw_override(const std::array<floa
 // The pose the sensors see while the override is active: a fresh placement ray along the throw, the trigger held, ThrowHit free in z.
 inline GadgetAimPose throw_override_pose(const ThrowAimOverride& o,std::uint64_t now) noexcept {
     GadgetAimPose p;p.origin=p.place_origin=o.origin;p.forward=p.place_dir=o.dir;p.place_length=static_cast<float>(throw_place_reach_m);
+    if(o.hit_set) {p.origin=o.hit_origin;p.forward=o.hit_dir;}
+    p.place_eye_line=o.eye_line;p.place_at=o.at;
     p.placement_valid=p.trigger=p.throw_free_z=true;p.tick=now;return p;
+}
+// 2026-11-28 (user, DOTO headset v145820: "my latest mine throw put the mine pretty far from its intended position"): when the Hook Mine spawned,
+// the sensor's hit lay on the landing's plane 0.4-2.2 m off it, our direction from another start (inferred: the engine's eye). On the eye ->
+// landing line, either start meets the landing. `eye`: the start field's live value (the engine's) in the hook.
+inline void throw_eye_line(GadgetAimPose& pose,const std::array<float,3>& eye) noexcept {
+    if(!pose.place_eye_line) return;
+    const float d[3]{pose.place_at[0]-eye[0],pose.place_at[1]-eye[1],pose.place_at[2]-eye[2]};
+    const float l=std::sqrt(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+    if(!std::isfinite(l) || !(l>.05f) || !(l<static_cast<float>(throw_place_reach_m))) return;   // keeps the caller's ray
+    for(unsigned i=0;i<3;++i) {pose.place_dir[i]=d[i]/l;pose.place_origin[i]=pose.place_at[i]-pose.place_dir[i]*.15f;}
+    pose.place_length=l+.3f;   // the eye's own ray reaches the landing too
 }
 // Placement follows a valid palm without the trigger; ThrowHit runs even when idle and still needs the trigger.
 inline bool gadget_aim_wanted(const GadgetAimPose& pose,bool placement) noexcept {return placement?pose.placement_valid:pose.trigger;}

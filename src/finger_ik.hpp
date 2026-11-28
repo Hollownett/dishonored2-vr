@@ -24,6 +24,21 @@ inline constexpr std::array<std::array<double,3>,5> finger_limit_degrees{{{70,50
 // (palmar and radial abduction), its MCP and IP extend; a finger never opens past straight. A thumb the bind pose leaves inside a seat or
 // under a slab opens this far and then closes around it. Row = finger, column = chain joint.
 inline constexpr std::array<std::array<double,3>,5> finger_open_degrees{{{-45,-5,-15},{0,0,0},{0,0,0},{0,0,0},{0,0,0}}};
+// The empty hand's resting pose (2026-11-28, user: "use default finger positions same as in the Cyberpunk mod, in both D2 and DOTO"):
+// CyberpunkVRPort's recorded rest grip (github.com/dariulone/cyberpunk-vr-port, MIT, mods/config/CyberpunkVR_RestGrip_{Left,Right}.ini:
+// one frame of Cyberpunk's own empty-handed animation per hand, replayed for an empty hand under its grip/trigger gestures) as each
+// joint's flexion from a straight finger (about the bone's flexion axis; its few degrees of spread and twist are left out). The middle
+// joints lead, a relaxed hand; finger_angles' path is knuckle-led. The thumb's CMC is relaxed_share's 21 degrees (the two rigs'
+// metacarpal frames do not compare). [side 0 left, 1 right][finger][joint]. no_rest_pose: the v1523 floor (relaxed_share on the path).
+// v1533 (user, headset v1532: "make the right arm's rest pose the same as the left one, like the Cyberpunk mod, a little less awkward";
+// Fable 5.2, lab renders on Corvo's and Emily's hands): ONE pose for both hands (the embedded arm skeletons are exact mirrors, so one row
+// draws the same hand on both sides): Cyberpunk's relaxed LEFT recording (its right one was a near fist), with an even index-to-pinky
+// cascade (PIP 28 -> 38 -> 45 -> 50, MCP 16 -> 20 -> 24 -> 28: the recording's 14-19 degree knuckles gave D2's long fingers a slight claw),
+// the thumb alongside the index.
+inline constexpr std::array<std::array<std::array<double,3>,5>,2> finger_rest_degrees{{
+    {{{21,10,22},{16,28,18},{20,38,24},{24,45,29},{28,50,32}}},
+    {{{21,10,22},{16,28,18},{20,38,24},{24,45,29},{28,50,32}}}}};
+inline constexpr unsigned no_rest_pose=2;
 inline constexpr double dip_per_pip=80./110; // the distal joint follows the middle one at about two thirds (it ends at its own 80 where the PIP ends at 110)
 // procedural_curl's linear table (degrees at curl 1), kept for consumers that pose a finger by a share of it (hand_contact.hpp's proxies);
 // the pose BodySolver draws is finger_angles'.
@@ -73,6 +88,7 @@ struct HandGeometry {
     std::array<FingerSegments,5> finger{}; // thumb, index, middle, ring, pinky
     Vec3 palm_in{};                        // unit, toward where a held object sits
     std::array<double,5> thickness{.011,.008,.008,.0075,.007}; // finger half-width (m): the contact clearance knob
+    unsigned rest_side{no_rest_pose};      // finger_rest_degrees' hand (0 left, 1 right), no_rest_pose: the relaxed_share floor
 };
 // Rounded box in world space: the |half| box grown by radius. Sphere: half 0. Capsule: half {h,0,0} along basis[0]. Round cone (a capsule
 // whose ends differ: the local frustum of a profiled shaft, finger_ik.hpp seat_held): a capsule with `radius_end` >= 0, the radius at
@@ -93,6 +109,7 @@ struct FingerCurls {
     std::array<bool,5> blocked{};                // buried even at the hyperextension limit: it stopped there
     std::array<bool,5> hyperextended{};          // its middle and tip joints opened past straight (a hand pressed flat stays flat)
     std::array<unsigned,5> stuck_frames{};       // calls in a row it has been blocked at the limit
+    unsigned rest_side{no_rest_pose};            // the hand's HandGeometry::rest_side (finger_contact copies it): the floor finger_want_angles draws to
 };
 // G5: how far the middle and tip joints of fingers 1-4 may open past straight when an extended finger lifts off a surface (the thumb never).
 inline constexpr double finger_hyperextension_degrees=15;
@@ -212,8 +229,9 @@ inline double shape_distance(const HeldShape& shape,Vec3 point) {
 // perpendicular to their bone and the direction to the thumb target (the fingertips, lifted toward the palm: its opposition). The axes
 // are expressed in the palm frame; hinge_axes rotates them by the grip's columns into the palette's space for BodySolver.
 inline HandGeometry hand_geometry(const std::array<Transform,69>& joints,const ArmHierarchy& parents,const FingerChains& chains,
-    HandJoints palm,unsigned wrist,const Transform& grip) {
+    HandJoints palm,unsigned wrist,const Transform& grip,unsigned rest_side=no_rest_pose) {
     if(wrist>=69 || !valid_hierarchy(parents) || !valid(grip) || !valid(joints[wrist])) throw std::invalid_argument("Invalid finger geometry source");
+    if(rest_side>no_rest_pose) throw std::invalid_argument("Invalid finger rest side");
     for(const auto& chain:chains) for(auto joint:chain) if(joint>=69 || !valid(joints[joint])) throw std::invalid_argument("Invalid finger geometry chain");
     const auto local_direction=[&](Vec3 v) {return Vec3{dot(v,column(grip,0)),dot(v,column(grip,1)),dot(v,column(grip,2))};};
     const auto at=[&](unsigned joint) {return local_direction(position(joints[joint])-position(grip));};
@@ -233,7 +251,7 @@ inline HandGeometry hand_geometry(const std::array<Transform,69>& joints,const A
         }
         return best;
     };
-    HandGeometry hand{};hand.palm_in=palm_in;
+    HandGeometry hand{};hand.palm_in=palm_in;hand.rest_side=rest_side;
     // The hand's own directions in the palm frame: the fingers' (wrist to knuckles, square to the palm normal) and the ulnar side's.
     const auto fingers_dir=unit(along-palm_in*dot(along,palm_in));
     const auto ulnar=unit(across*-1.-palm_in*dot(across*-1.,palm_in)-fingers_dir*dot(across*-1.,fingers_dir));
@@ -552,6 +570,32 @@ inline std::uint64_t geometry_key(const HandGeometry& hand) {
     return h;
 } // m: a finger resting this far into a surface is touching it, not inside it
 inline constexpr float relaxed_share=.3f;
+// The weight of the hand's rest pose: 1 in the air, 0 with the palm flat on a surface (G3's open at resting_open_share), the back of the hand
+// pressed (G16) halfway: a palm on a table still lies flat on it, as before the rest pose.
+inline double rest_air(float open,float back) noexcept {
+    const double scale=(1.-open)*(1.-back_open_share*back);
+    return std::isfinite(scale)?std::clamp((scale-(1.-resting_open_share))/resting_open_share,0.,1.):1.;
+}
+inline double rest_air(const FingerCurls& c) noexcept {return rest_air(c.open,c.back);}
+// The least a free finger is drawn (rad per joint): its hand's finger_rest_degrees, faded by `air` to the relaxed curl's path (v1523's floor,
+// all of it for no_rest_pose). finger_angles grows with the curl at every joint, so flooring the path per joint here equals v1523's
+// max(want, relaxed_share) for no_rest_pose.
+inline std::array<double,3> finger_rest_angles(unsigned rest_side,unsigned f,double air=1) {
+    if(f>=5) throw std::invalid_argument("Invalid finger");
+    auto a=finger_angles(f,relaxed_share);
+    if(rest_side>=no_rest_pose) return a;
+    constexpr double degree=3.14159265358979323846/180;
+    const double w=std::isfinite(air)?std::clamp(air,0.,1.):1.;
+    for(unsigned s=0;s<3;++s) a[s]+=(finger_rest_degrees[rest_side][f][s]*degree-a[s])*w;
+    return a;
+}
+// A free finger's drawn angles for `want` (its other floors applied): its path, floored per joint by finger_rest_angles, then capped by the
+// contact pose (the contact stays the last stage).
+inline std::array<double,3> finger_free_pose_angles(unsigned rest_side,unsigned f,double want,const std::array<float,3>& pose,double air=1) {
+    auto a=finger_angles(f,want);const auto r=finger_rest_angles(rest_side,f,air);
+    for(unsigned s=0;s<3;++s) a[s]=std::min(std::max(a[s],r[s]),static_cast<double>(pose[s]));
+    return a;
+}
 // The curl each finger asks for before any contact limits it (finger_turns): a hold wants every finger shut to held_curl, the thumb all the
 // way (its pad meets the far side; a contact stops it); a free hand, the controller's squeeze and trigger. The folded fingers the thumb lies on
 // are posed by the same want.
@@ -648,6 +692,7 @@ inline FingerCurls finger_contact(const HandGeometry& hand,const WorldTrackedPos
     if(count>max_contact_shapes || (count && !shapes)) throw std::invalid_argument("Invalid finger contact set");
     for(unsigned i=0;i<count;++i) require_shape(shapes[i]);
     auto pose_target=free_curls(reach);
+    const unsigned rs=hand.rest_side;const double air_est=rest_air(state.open,state.back);   // the drawn fingers' floor (last call's surface weights) for the thumb's checks
     std::array<bool,5> touching{};std::array<float,5> min_target{};std::array<bool,5> blocked{},past_straight{};
     float rest_target=0,rest_weight=0,back_w=0; // rest_weight: the palm skin's gap to the nearest shape as 0..1 (no speed): G3 and G4 read it
     state.solved=0;bool thumb_off=false; // G15: the thumb placed off a wall (the memo's answer on a hit, the state's while the thumb waits)
@@ -770,13 +815,13 @@ inline FingerCurls finger_contact(const HandGeometry& hand,const WorldTrackedPos
             // the march left it, it closes across the palm to the least curl that is out; none is (the palm pressed in): it closes fully, blocked.
             if(stop_extended && !f) {
                 constexpr double buried_below=-.001,clear_above=-.0005;
-                auto least=finger_angles(0,relaxed_share);for(unsigned s=0;s<3;++s) least[s]=std::min(least[s],a[s]); // the least closed it is ever drawn
+                auto least=finger_rest_angles(rs,0);for(unsigned s=0;s<3;++s) least[s]=std::min(least[s],a[s]); // the least closed it is ever drawn
                 if(skin(least,buried_below,0,2,1)<buried_below) {
                     stopped=true;
                     // v697: the nearest pose out of the shapes that is also clear of the hand (the long fingers as wanted, the palm: headset v696,
                     // closing across the palm put it there). The whole thumb path is the contact pose then (min_curl 1: no want opens it back in).
                     FingerAngles fingers{};
-                    for(unsigned k=1;k<5;++k) {const auto x=finger_pose_angles(k,std::max(wants[k],relaxed_share),pose_target.pose[k]);for(unsigned s=0;s<3;++s) fingers[k][s]=static_cast<float>(x[s]);}
+                    for(unsigned k=1;k<5;++k) {const auto x=finger_free_pose_angles(rs,k,wants[k],pose_target.pose[k],air_est);for(unsigned s=0;s<3;++s) fingers[k][s]=static_cast<float>(x[s]);}
                     // Nothing clear of both (a palm pressed within a thumb's width of a table): the hand wins, the thumb lies in the shape by at most
                     // thumb_shape_tolerance, then by any depth (finger_turns keeps it out of the palm in the end).
                     const ThumbBody body(hand,fingers);
@@ -860,8 +905,8 @@ inline FingerCurls finger_contact(const HandGeometry& hand,const WorldTrackedPos
                 if(b.fingers_only || b.half.x!=0 || b.half.y!=0 || b.half.z!=0 || !(b.radius>0) || b.radius_end>=0) continue;
                 if(b.radius<thumb_ball_min_radius) continue;   // v1035: a small grip ball is not wrapped by the thumb
                 const auto lim=finger_angles(0,1.),open=thumb_search_open();const auto& g0=hand.finger[0];const double t0=hand.thickness[0],reach_r=b.radius+t0;
-                const auto idx=finger_points(hand.finger[1],finger_turns_of(hand.finger[1],finger_pose_angles(1,std::max(wants[1],relaxed_share),pose_target.pose[1])))[3];
-                FingerAngles drawn_fingers{};for(unsigned fk=1;fk<5;++fk) {const auto x=finger_pose_angles(fk,std::max(wants[fk],relaxed_share),pose_target.pose[fk]);for(unsigned q=0;q<3;++q) drawn_fingers[fk][q]=static_cast<float>(x[q]);}
+                const auto idx=finger_points(hand.finger[1],finger_turns_of(hand.finger[1],finger_free_pose_angles(rs,1,wants[1],pose_target.pose[1],air_est)))[3];
+                FingerAngles drawn_fingers{};for(unsigned fk=1;fk<5;++fk) {const auto x=finger_free_pose_angles(rs,fk,wants[fk],pose_target.pose[fk],air_est);for(unsigned q=0;q<3;++q) drawn_fingers[fk][q]=static_cast<float>(x[q]);}
                 const ThumbBody hand_body(hand,drawn_fingers); // v1062: clear of the hand too, so finger_drawn_pose's thumb_clear_of_hand leaves it where it is (it moved it back into the thing)
                 const auto cost=[&](const std::array<double,3>& a) {
                     const auto p=finger_points(g0,finger_turns_of(g0,a));double c=0;
@@ -890,14 +935,14 @@ inline FingerCurls finger_contact(const HandGeometry& hand,const WorldTrackedPos
                 const auto& b=*within_reach[k];
                 if(b.fingers_only || b.radius!=0 || b.radius_end>=0 || (b.half.x==0 && b.half.y==0 && b.half.z==0)) continue;
                 const auto lim=finger_angles(0,1.),open=thumb_search_open();const auto& g0=hand.finger[0];const double t0=hand.thickness[0];
-                const auto idx=finger_points(hand.finger[1],finger_turns_of(hand.finger[1],finger_pose_angles(1,std::max(wants[1],relaxed_share),pose_target.pose[1])))[3];
+                const auto idx=finger_points(hand.finger[1],finger_turns_of(hand.finger[1],finger_free_pose_angles(rs,1,wants[1],pose_target.pose[1],air_est)))[3];
                 unsigned thin_axis=0;{const double hh[3]{b.half.x,b.half.y,b.half.z};for(unsigned i=1;i<3;++i) if(hh[i]<hh[thin_axis]) thin_axis=i;}
                 const double face_half=thin_axis==0?b.half.x:thin_axis==1?b.half.y:b.half.z,face_mid=b.half.x+b.half.y+b.half.z-face_half-std::max({b.half.x,b.half.y,b.half.z});
                 const bool thin=face_half<=.03 && face_half<=.75*face_mid;
                 const Vec3 face_axis=b.basis[thin_axis];
                 double face_sign=-1;{const double palm_side=dot(Vec3{0,0,0}-b.position,face_axis),fingers_side=dot(unit(hand.finger[2].pivot),face_axis);
                     face_sign=std::abs(palm_side)>face_half?(palm_side>0?1.:-1.):(fingers_side>0?-1.:1.);}
-                FingerAngles drawn_fingers{};for(unsigned fk=1;fk<5;++fk) {const auto x=finger_pose_angles(fk,std::max(wants[fk],relaxed_share),pose_target.pose[fk]);for(unsigned q=0;q<3;++q) drawn_fingers[fk][q]=static_cast<float>(x[q]);}
+                FingerAngles drawn_fingers{};for(unsigned fk=1;fk<5;++fk) {const auto x=finger_free_pose_angles(rs,fk,wants[fk],pose_target.pose[fk],air_est);for(unsigned q=0;q<3;++q) drawn_fingers[fk][q]=static_cast<float>(x[q]);}
                 const ThumbBody hand_body(hand,drawn_fingers); // v1062: clear of the hand too, so finger_drawn_pose's thumb_clear_of_hand leaves it where it is (it moved it back into the thing)
                 const auto cost=[&](const std::array<double,3>& a) {
                     const auto p=finger_points(g0,finger_turns_of(g0,a));double c=0;
@@ -933,7 +978,7 @@ inline FingerCurls finger_contact(const HandGeometry& hand,const WorldTrackedPos
                 const auto world_distance=[&](Vec3 p) {double d=1e9;for(unsigned i=0;i<reachable;++i) if(reach_index[i]<max_contact_shapes) d=std::min(d,palm_shape_distance(*within_reach[i],p));return d;};
                 const auto clear_of_shapes=[&](const std::array<double,3>& a) {return finger_clearance(hand.finger[0],hand.thickness[0],finger_turns_of(hand.finger[0],a),world,world_distance,0u,4,-contact_tolerance,0,2,1)>=-contact_tolerance;};
                 const auto clear=[&](const std::array<double,3>& a) {return a[0]>=spread_floor-1e-9 && clear_of_shapes(a);};
-                FingerAngles drawn_fingers{};for(unsigned fk=1;fk<5;++fk) {const auto x=finger_pose_angles(fk,std::max(wants[fk],relaxed_share),pose_target.pose[fk]);for(unsigned q=0;q<3;++q) drawn_fingers[fk][q]=static_cast<float>(x[q]);}
+                FingerAngles drawn_fingers{};for(unsigned fk=1;fk<5;++fk) {const auto x=finger_free_pose_angles(rs,fk,wants[fk],pose_target.pose[fk],air_est);for(unsigned q=0;q<3;++q) drawn_fingers[fk][q]=static_cast<float>(x[q]);}
                 const ThumbBody hand_body(hand,drawn_fingers);
                 // v1066: a holding thumb is drawn as solved (below), so it must also be clear of the hand here: in the hand, finger_drawn_pose's
                 // thumb_clear_of_hand moved it - into a severed head 17 mm away
@@ -960,9 +1005,9 @@ inline FingerCurls finger_contact(const HandGeometry& hand,const WorldTrackedPos
                     // hand is moved clear of it (finger_turns_of_angles' thumb_clear_of_hand). before_drawn is what commit 6c5aa33 drew: its rule took the off-wall pose (the want's floor
                     // then 1, the pose drawn as it is) when the solve was deeper than the tolerance and the pose it found was shallower, else the solve under the relaxed want.
                     state.thumb_solved=solved_pose;state.thumb_solved_min=min_target[0];
-                    const double drawn_share=std::max<double>(wanted?std::max(thumb_want(*wanted),relaxed_share):relaxed_share,min_target[0]); // (the solve's least curl floors the want: finger_want_angles' floor_share)
+                    const double drawn_share=std::max<double>(wanted?thumb_want(*wanted):0.,min_target[0]); // (the solve's least curl floors the want: finger_want_angles' floor_share; the rest floor in drawn_of)
                     const auto drawn_of=[&](const std::array<double,3>& pose,double share) {
-                        auto d=finger_angles(0,share);for(unsigned q=0;q<3;++q) d[q]=std::min(d[q],pose[q]);
+                        auto d=finger_angles(0,share);const auto r=finger_rest_angles(rs,0);for(unsigned q=0;q<3;++q) d[q]=std::min(std::max(d[q],r[q]),pose[q]);
                         if(hand_body.clearance(d)<0) {if(const auto moved=thumb_nearest_clear(hand_body,d,[](const std::array<double,3>&) {return true;})) d=*moved;}
                         return d;};
                     std::array<double,3> before_pose=solved_pose;bool old_took=false;
@@ -1000,7 +1045,7 @@ inline FingerCurls finger_contact(const HandGeometry& hand,const WorldTrackedPos
             reach_of(hand.finger[0],0);
             if(fold) for(unsigned f=1;f<=2 && reachable+2<=max_memo_shapes;++f) {
                 if(wants[f]<thumb_fold_curl) continue;
-                const auto angles=finger_pose_angles(f,std::max(wants[f],relaxed_share),pose_target.pose[f]);
+                const auto angles=finger_free_pose_angles(rs,f,wants[f],pose_target.pose[f],air_est);
                 const auto points=finger_points(hand.finger[f],finger_turns_of(hand.finger[f],angles));
                 for(unsigned k=0;k<2;++k) {
                     const Vec3 along=points[k+1]-points[k];const double len=length(along);
@@ -1038,7 +1083,7 @@ inline FingerCurls finger_contact(const HandGeometry& hand,const WorldTrackedPos
         c=static_cast<float>(std::max(static_cast<double>(t),std::min(c+(t-c)*k,t+max_open_lag_rad))); // eased opening, bounded lag
     };
     const auto ease=[&](float& c,float t) {c=state.valid?static_cast<float>(c+(t-c)*k):t;};
-    FingerCurls out{};out.touching=touching;
+    FingerCurls out{};out.touching=touching;out.rest_side=rs;
     // The scalar a consumer that knows no joints takes (the legacy arm, the hand's push shape): the least closed joint's curl.
     const auto curl_of=[&](unsigned f,const std::array<float,3>& pose) {
         double curl=1;
@@ -1162,9 +1207,9 @@ inline FingerAngles finger_drawn_pose(const HandGeometry& hand,const FingerCurls
     for(float w:wanted) if(!std::isfinite(w) || w<0 || w>1) throw std::invalid_argument("Invalid controller finger curl");
     FingerAngles angles{};
     for(unsigned f=0;f<5;++f) {
-        const float floor_share=f?std::max({relaxed_share,contact.resting,contact.min_curl[f]}):std::max(relaxed_share,contact.min_curl[0]);
+        const float floor_share=f?std::max(contact.resting,contact.min_curl[f]):contact.min_curl[0];   // the relaxed floor: finger_rest_angles
         const float want=std::max(f?wanted[f]*long_finger_scale(contact):thumb_want(wanted,contact),floor_share); // G3: contact.open scales the long fingers' wants
-        const auto pose=finger_pose_angles(f,want,contact.pose[f]);
+        const auto pose=finger_free_pose_angles(contact.rest_side,f,want,contact.pose[f],f?rest_air(contact):1.);
         for(unsigned s=0;s<3;++s) angles[f][s]=static_cast<float>(pose[s]);
     }
     const auto thumb=thumb_clear_of_hand(hand,angles,{angles[0][0],angles[0][1],angles[0][2]});
@@ -1186,9 +1231,10 @@ inline FingerAngles finger_want_angles(const FingerCurls& contact,const std::arr
     FingerAngles out{};
     for(unsigned f=0;f<5;++f) {
         if(f==0 && contact.thumb_off_wall) {for(unsigned s=0;s<3;++s) out[0][s]=contact.pose[0][s];continue;} // task 17: the off-wall pose is what is drawn (the clamp's min returns it)
-        const float floor_share=f?std::max({relaxed_share,contact.resting,contact.min_curl[f]}):std::max(relaxed_share,contact.min_curl[0]);
+        const float floor_share=f?std::max(contact.resting,contact.min_curl[f]):contact.min_curl[0];   // the relaxed floor: finger_rest_angles
         const auto a=finger_angles(f,std::max(f?wanted[f]*long_finger_scale(contact):thumb_want(wanted,contact),floor_share)); // G3
-        for(unsigned s=0;s<3;++s) out[f][s]=static_cast<float>(a[s]);
+        const auto r=finger_rest_angles(contact.rest_side,f,f?rest_air(contact):1.);
+        for(unsigned s=0;s<3;++s) out[f][s]=static_cast<float>(std::max(a[s],r[s]));
     }
     return out;
 }

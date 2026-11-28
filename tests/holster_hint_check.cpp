@@ -22,6 +22,11 @@ int main() {
         EXPECT(near && !near->inside && near->strength>.35f && near->strength<.7f);
         EXPECT(!holster_hint::pick(hip_l+Vec3{.5,0,0},centre,radius,for_kind(HeldKind::gun)));
         EXPECT(!holster_hint::pick(*centre(HolsterPlace::hip_right),centre,radius,for_kind(HeldKind::gun)));
+        const auto right=[](HolsterPlace p){return holster_hint::usable(HeldKind::gun,p,true,true,true,true,1);};   // a right-hand gun: the right hip
+        const auto r=holster_hint::pick(*centre(HolsterPlace::hip_right),centre,radius,right);
+        EXPECT(r && r->place==HolsterPlace::hip_right && r->inside);
+        EXPECT(!holster_hint::pick(hip_l,centre,radius,right));
+        EXPECT(!holster_hint::usable(HeldKind::gun,HolsterPlace::hip_left,true,true,true,true,2));   // its hip already carries a gun
     }
     {   // a mine in the hand at the pouch: the pouch (nearest), not the hip
         const auto h=holster_hint::pick(pouch_l,centre,radius,for_kind(HeldKind::gadget));
@@ -34,13 +39,11 @@ int main() {
         EXPECT(!holster_hint::pick(*centre(HolsterPlace::shoulder_left),centre,radius,for_kind(HeldKind::sword)));
         EXPECT(!holster_hint::pick(Vec3{NAN,0,0},centre,radius,for_kind(HeldKind::gun)));
     }
-    {   // the glyph: transparent corners, drawn outline, alpha scales with strength, gold when inside
-        const auto dim=holster_hint::image(.4f,false),full=holster_hint::image(1.f,true);
-        EXPECT(full[3]==0);                                               // top-left corner
-        const auto at=[](int x,int y){return static_cast<std::size_t>((y*32+x)*4);};
-        EXPECT(full[at(16,15)+3]>200);                                     // the clasp
-        EXPECT(dim[at(16,15)+3]<full[at(16,15)+3]);
-        EXPECT(full[at(16,15)+2]<dim[at(16,15)+2]);                        // less blue = gold inside
+    {   // 2026-11-28 slot icons: what goes in for a hand putting back, what the place holds for an empty hand
+        using P=HolsterPlace;using K=HeldKind;using I=HintIcon;
+        EXPECT(holster_hint::icon_for(P::hip_left,K::gun)==I::gun && holster_hint::icon_for(P::hip_right,K::empty)==I::gun);
+        EXPECT(holster_hint::icon_for(P::heart_pocket,K::empty)==I::heart && holster_hint::icon_for(P::pouch_left,K::heart)==I::heart);
+        EXPECT(holster_hint::icon_for(P::pouch_right,K::empty)==I::gadget && holster_hint::icon_for(P::hip_left,K::gadget)==I::gadget);
     }
     if(failures) return 1;
     std::printf("holster_hint_check: ok\n");return 0;

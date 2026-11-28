@@ -42,6 +42,7 @@ struct PowerSnapshot {
     std::uint32_t aiming_kind{};          // PowerKind of the first power whose aim byte (+0xa4) is set
     bool aim_active{},cast_flag{};        // any power: +0xa4, +0xa5
     bool swapper_present{},swapper_aiming{};
+    bool swapper_despawnable{};           // 2026-11-27 DOTO: DespawnSwapper can be entered now (a Displace marker is placed): the flat game's "Despawn [X]"
     std::uint8_t swapper_mode{};          // +0x259
     bool swapper_has_target{};
     float swapper_target[3]{};
@@ -90,6 +91,11 @@ template<class Read> PowerSnapshot read_powers(Read& read,std::uintptr_t base,co
     const auto player=value<std::uintptr_t>(read,*game+0x3130b0);
     if(!player || !typed(read,base,*player,0x1c5e428)) return out;
     out.found_player=true;
+    if constexpr(game_traits::available_states_owner!=0) if(const auto ctl=value<std::uintptr_t>(read,*game+game_traits::available_states_owner);ctl && *ctl && pointer(*ctl))
+        if(const auto ids=value<std::uintptr_t>(read,*ctl+0x13a8);ids && *ids && pointer(*ids)) if(const auto n=value<std::uint32_t>(read,*ctl+0x13b0);n && *n) {
+            const unsigned c=std::min(*n&0xffffffu,256u);std::vector<std::int32_t> v(c);
+            if(c && read(*ids,v.data(),c*4)) out.swapper_despawnable=std::find(v.begin(),v.end(),static_cast<std::int32_t>(game_traits::state_despawn_swapper))!=v.end();
+        }
     if(machine) for(unsigned bit=0;bit<vt.state_ids.size();++bit) {
         if(vt.state_ids[bit]==0xffffffffu) continue;
         const auto active=native_player_state(read,base,machine,vt.state_ids[bit],0);
@@ -232,7 +238,7 @@ public:
         o<<"{\"reads\":"<<reads_.load()<<",\"failures\":"<<failures_.load()<<",\"found_player\":"<<(s.found_player?"true":"false")
          <<",\"power_count\":"<<s.power_count<<",\"present\":["<<[&]{std::string o;for(std::uint32_t k=1;k<static_cast<std::uint32_t>(PowerKind::count_);++k) if(s.present_mask>>k&1u) {if(!o.empty()) o+=',';o+='"';o+=power_kind_name(k);o+='"';}return o;}()<<"]"<<",\"aiming\":\""<<power_kind_name(s.aiming_kind)<<"\",\"aim_active\":"<<(s.aim_active?"true":"false")
          <<",\"cast_flag\":"<<(s.cast_flag?"true":"false")<<",\"swapper\":{\"present\":"<<(s.swapper_present?"true":"false")
-         <<",\"aiming\":"<<(s.swapper_aiming?"true":"false")<<",\"mode\":"<<static_cast<unsigned>(s.swapper_mode)
+         <<",\"aiming\":"<<(s.swapper_aiming?"true":"false")<<",\"despawnable\":"<<(s.swapper_despawnable?"true":"false")<<",\"mode\":"<<static_cast<unsigned>(s.swapper_mode)
          <<",\"has_target\":"<<(s.swapper_has_target?"true":"false")<<",\"target\":["<<s.swapper_target[0]<<","<<s.swapper_target[1]<<","<<s.swapper_target[2]
          <<"]},\"theeye\":{\"state\":"<<s.theeye_state<<",\"body\":["<<s.theeye_body[0]<<","<<s.theeye_body[1]<<","<<s.theeye_body[2]
          <<"],\"yaw\":"<<s.theeye_body_yaw<<"},\"mimic\":{\"present\":"<<(s.mimic_present?"true":"false")<<",\"armed\":"<<(s.mimic_armed?"true":"false")<<",\"state\":"<<s.mimic_state<<",\"disguised_ms\":"<<mimic_ms_.load()

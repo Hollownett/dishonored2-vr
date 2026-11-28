@@ -188,6 +188,8 @@ public:
         head_directed_stick(input.move_x,input.move_y,head_follow_.relative_yaw(now));
     }
     bool possessing() const {return possessing_.load(std::memory_order_acquire);}
+    double possession_rot_deg() const {return possession_rot_deg_.load(std::memory_order_relaxed);}
+    UINT64 possession_rendered_frames() const {return possession_rendered_frames_.load(std::memory_order_relaxed);}
     // Render thread, each possession frame: PossessionMove::rendered_rotation of the view just drawn (NaN = unusable, falls back).
     void publish_possession_view(double rotation,UINT64 now) {
         if(!std::isfinite(rotation)) return;

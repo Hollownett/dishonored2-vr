@@ -445,6 +445,25 @@ int main() {
             d2vr::SpacewarpParams old=p;old.torso_past_on=false;const auto img0=run(device.Get(),context.Get(),pass,s,old);
             check(img0.b(26,30)<64 && img0.b(29,30)>128,"without the torso's own step (v1432's test) the same wall moves with the head");
         }
+        {   // 23. v1534 (user: "spacewarp artifacts around the hand when I take items from the pouch"): test 21's torso block, a hand at the belt.
+            // Its palm (0.6 m deep, 0.15 m right of column 28) takes the block's columns 32..35 into its inner 12 cm and 25..30 into its outer
+            // shell; the hand moves 0.05 m LEFT to the slot and the previous frame shows nothing where its step would put those texels. The
+            // shell texels carried by the body's own step are the torso's now (8.5 texels right); v1533 gave them the hand's step (left).
+            const auto torso=[](unsigned x,unsigned y) {return x>=20 && x<=35 && y>=24 && y<=39;};
+            Scene s;s.distance=[torso](unsigned x,unsigned y) {return torso(x,y)?.6f:1.7f;};s.object=torso;s.prev_distance=s.distance;
+            d2vr::SpacewarpParams p{};p.rest_on=true;p.rest.t={.10,0,0};p.body_on=true;p.body_up={0,0,1};p.body_axis={0,0,-1.7};p.body_radius=.5;p.body_top=1.4;
+            p.prev_on=true;p.prev_tan={-1,1,1,-1};p.prev_m10=0;p.prev_m11=1;p.prev_world.t={.10,0,0};p.carry_on=true;
+            p.torso_on=true;p.torso_step={.06,0,0};p.torso_pelvis_h=.7;p.torso_neck_h=1.1;p.torso_rho=0;
+            const double tx28=(28.0/N)*2-1,ty30=(30.0/N)*2-1;
+            p.hand_on={true,false};p.hand[0].t={-.05,0,0};p.rig_near=.5;p.palm[0]={tx28*.6+.15,-ty30*.6,-.6,.22};
+            p.prev_hand_on={true,false};p.prev_hand[0].t={.20,0,0};p.grip[0]={0,0,-1,1};
+            const auto img=run(device.Get(),context.Get(),pass,s,p);
+            // where source column 28 (in the shell) lands on row 30: right of 32 with the torso; v1533 never put it there
+            const auto lands_right=[](const Image& im) {for(unsigned x=32;x<52;++x) if(im.b(x,30)>128 && im.r(x,30)/4==28) return true;return false;};
+            check(lands_right(img),"hand at the belt: the torso in the palm's outer shell moves right with the body");
+            d2vr::SpacewarpParams old=p;old.hand_scenery=false;const auto img0=run(device.Get(),context.Get(),pass,s,old);
+            check(!lands_right(img0),"hand at the belt, v1533 (hand_scenery off): the shell did not move with the body");
+        }
         {   // 13. v1424: the same hand against the sky moves 4 texels right: the sky it uncovers is sky, not the hand looked up again
             const auto hand=[](unsigned x,unsigned y) {return x>=26 && x<34 && y>=26 && y<34;};
             Scene s;s.distance=[hand](unsigned x,unsigned y) {return hand(x,y)?1.f:0.f;};s.object=hand;

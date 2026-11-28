@@ -14,6 +14,7 @@
 #include "hand_reach.hpp"
 #include "note_reading.hpp"
 #include "weapon_grip_clips.hpp"
+#include "mirror_item.hpp"
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -447,6 +448,13 @@ public:
         if(side>1 || !image_valid_ || image_frame_!=frame || image_fit_!=fit_revision_ || joint>=image_out_.arm[side].size()) return {};
         return image_out_.arm[side][joint];
     }
+    // v145838 (Fable 5.2: the Voltaic barrel aim never ran: it asks from prepare_head_view, whose Present counter is already past the image's):
+    // the latest image's solved joint whatever its interval (same fit), for a direction only
+    std::optional<Xf> image_world_latest(unsigned side,unsigned joint) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(side>1 || !image_valid_ || image_fit_!=fit_revision_ || joint>=image_out_.arm[side].size()) return {};
+        return image_out_.arm[side][joint];
+    }
     // v145727: an arm skeleton joint's index by name (e.g. "left_lower_armhelper2_jnt"); -1 before calibration or without that joint.
     int arm_joint_index(unsigned side,const std::string& name) const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -468,6 +476,18 @@ public:
             return solver_.skeleton(1+static_cast<int>(to_side)).find(name);
         } catch(...) {return -1;}
     }
+    // v145817 (user, DOTO headset v145816: "the right arm's Voltaic should be at the same place as the left's, mirrored, pointing the right way: do the
+    // math"): an item fixed at `tag` in `left_joint`'s frame of the left arm (the left Voltaic: left_lower_armhelper2_jnt with the engine's own bind,
+    // o 0 q 1), mirrored across the body's sagittal plane onto the right arm, in `right_joint`'s frame. Both arm skeletons' binds are in the arm model
+    // space (body center_spine03_jnt); the plane is fitted to every left_/right_ joint pair (normal: their mean left-minus-right direction, through the
+    // pairs' mid points). The item is symmetric across its own XZ plane (the gun mesh: Y -0.058..0.057), so its mirror image is the proper frame
+    // x' = S x, y' = -S y, z' = S z (barrel and up mirrored). residual_mm: the worst pair's miss of that plane (how mirrored the skeletons are).
+    using MirroredItem=fullbody::MirroredItem;
+    std::optional<MirroredItem> mirrored_item(const std::string& left_joint,const std::string& right_joint,const Xf& tag) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        try {return mirror_item(solver_.skeleton(1),solver_.skeleton(2),left_joint,right_joint,tag);} catch(...) {return {};}
+    }
+    std::uint64_t fit_revision() const {std::lock_guard<std::mutex> lock(mutex_);return fit_revision_;}   // v1518: a refit changes derived per-skeleton data (the mirror tag)
     // v1104: the image's version of the controller grip (tracking frame, world) of one hand. A copy is placed from that grip (not from
     // joint 59: the authored socket rotates the hand attachment away from the controller), so the draw-time publisher must compare and
     // correct the copy's read in the same grip frame. Returns nothing without an image of this frame.
@@ -482,7 +502,7 @@ public:
         return image_out_.arm[side][joint].p;
     }
     Xf attachment_target(unsigned side,const Xf& grip) const {std::lock_guard<std::mutex> lock(mutex_);return hand_target(side&1u,grip);}   // the attachment joint a grip asks for (frame-order trace)
-    void clear() {std::lock_guard<std::mutex> lock(mutex_);contact_model_.reset();image_valid_=false;image_held_ok_=false;have_track_=have_out_=have_native_body_=false;have_root_last_=have_root_at_publish_=have_root_solved_=false;have_xr_latest_=false;have_heading_last_=have_heading_at_publish_=have_heading_solved_=false;
+    void clear() {std::lock_guard<std::mutex> lock(mutex_);contact_model_.reset();image_valid_=false;image_held_ok_=false;body_pelvis_model_valid_=false;have_track_=have_out_=have_native_body_=false;have_root_last_=have_root_at_publish_=have_root_solved_=false;have_xr_latest_=false;have_heading_last_=have_heading_at_publish_=have_heading_solved_=false;
         have_native_arm_[0]=have_native_arm_[1]=false;native_={};for(auto& c:gun_clip_) c.clear();legacy_gun_clip_.clear();gun_clip_have_last_=false;gun_clip_calm_=0;gun_clip_type_=0;clip_fallbacks_={};last_={};solved_track_={};diag_={};chest_heading_={1,0,0};solver_.reset();}
     void clear_calibration() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -554,6 +574,45 @@ public:
             return j;
         } catch(...) {return {};}
     }
+    // 2026-11-27 (user: the holstered gun trails the body while walking): the pelvis of the image that began at `frame`, world, with its level
+    // left axis, as diag_.pelvis / pelvis_left are built for the tick upload: the frame the drawn body has, for the hip gun's draw-time placement.
+    std::optional<std::pair<Vec3,Vec3>> image_pelvis(std::uint64_t frame) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!image_valid_ || image_frame_!=frame || image_fit_!=fit_revision_ || image_out_.body.size()!=20) return {};
+        try {
+            const auto& sk=solver_.skeleton(0);
+            const int pelvis=sk.find("center_root_jnt");if(pelvis<0 || pelvis>=20) return {};
+            const auto& j=image_out_.body[static_cast<std::size_t>(pelvis)];
+            auto left=rotated(body::mul(j.q,body::conj(sk.bind[static_cast<std::size_t>(pelvis)].q)),{0,1,0});left.z=0;
+            const double l=length(left);
+            if(!finite(j.p) || !(l>.5)) return {};
+            return std::pair<Vec3,Vec3>{j.p,left*(1/l)};
+        } catch(...) {return {};}
+    }
+    // v1521 (user, D2 headset v1520: "the pouch icons and belt items trail together behind my body, unstable"; status image_skin.writes
+    // [80110,80110,0]: the render never rewrote the body skin): the pelvis as the GPU draws the last body UPLOAD, its model-space pelvis in the
+    // model frame `live` (model+0x1860 read now), world, with its level left axis (as image_pelvis). Nothing before the first upload.
+    std::optional<std::pair<Vec3,Vec3>> upload_pelvis_in(const std::array<float,15>& live) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!body_pelvis_model_valid_) return {};
+        try {
+            const auto& sk=solver_.skeleton(0);
+            const int pelvis=sk.find("center_root_jnt");if(pelvis<0 || pelvis>=20) return {};
+            const auto w=to_world(frame_of(live),body_pelvis_model_);
+            auto left=rotated(body::mul(w.q,body::conj(sk.bind[static_cast<std::size_t>(pelvis)].q)),{0,1,0});left.z=0;
+            const double l=length(left);
+            if(!finite(w.p) || !(l>.5)) return {};
+            return std::pair<Vec3,Vec3>{w.p,left*(1/l)};
+        } catch(...) {return {};}
+    }
+    // v1523 (user, D2 headset v1522: "only the Heart icon still lags behind"): a world point placed from the last body upload's frames (the chest
+    // pocket's hint, from the controls thread's body frames) as the GPU draws that upload: through the upload's conversion into model space, then
+    // the model frame `live`. Nothing before the first upload.
+    std::optional<Vec3> upload_point_in(const std::array<float,15>& live,Vec3 p) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!body_pelvis_model_valid_) return {};
+        try {const auto w=to_world(frame_of(live),to_model(body_conv_,Xf{Quaternion{},p}));if(!finite(w.p)) return {};return w.p;} catch(...) {return {};}
+    }
     // Animation/render workers: the engine's own body upload for this frame. Returns the
     // replacement model-space joints, or nothing (keep the native upload).
     std::optional<std::array<Transform,20>> body(const std::array<Transform,20>& native,const std::array<float,15>& frame,std::uint64_t frame_key=0) {
@@ -571,6 +630,7 @@ public:
         const auto& sk=solver_.skeleton(0);
         const auto pelvis_index=sk.find("center_root_jnt");
         diag_.pelvis=to_world(conv,to_xf(out[pelvis_index]));
+        body_pelvis_model_=to_xf(out[pelvis_index]);body_pelvis_model_valid_=true;body_conv_=conv;   // v1521: as uploaded (model space), for upload_pelvis_in / upload_point_in
         const auto pelvis_heading=body::mul(diag_.pelvis.q,body::conj(sk.bind[pelvis_index].q));
         diag_.pelvis_forward=rotated(pelvis_heading,{1,0,0});
         diag_.pelvis_left=rotated(pelvis_heading,{0,1,0});
@@ -897,6 +957,7 @@ private:
         return out;
     }
     body::Output image_out_{};bool image_valid_{},image_held_ok_{};std::uint64_t image_fit_{},image_begins_{},image_frame_{};
+    Xf body_pelvis_model_{};bool body_pelvis_model_valid_{};Frame body_conv_{};   // v1521: the last body upload's pelvis in model space and its world -> model conversion
     ImageCarry image_carry_{};bool image_carry_ok_{};   // v1258
     // v1104: the baked engine idle clip per type (model space, unscaled), built once. clip_for_type_locked picks the best authored
     // clip for a type: the calm captured one (v1370: a grip of that type), then the engine's own idle clip; never another type's.

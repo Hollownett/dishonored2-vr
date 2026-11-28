@@ -721,6 +721,31 @@ static void v1367_bind_gate_lab() {
     CHECK(ok==static_cast<int>(std::size(cases)) && legacy_turned==4);
 }
 
+// v145817: a child staged with its own target is drawn there (extra_r = inverse(B) * target * inverse(E), so B * extra_r * E == target), whatever
+// the lead's motion; an untargeted child keeps the learned place (v1304 L * inverse(E))
+static void v145817_child_target_lab() {
+    const Mat l=rigid(rot(.3,.1,.2,.6),.05,.02,-.03),g=rigid(identity(),.02,0,0);
+    const Mat target=rigid(rot(.2,-.7,.4,.9),-91.3,-92.9,5.1);   // near the hand (alt_max_m), nothing like the lead's place
+    const std::uintptr_t ids[2]={0x8181,0x8282};
+    const auto f_at=[](int n) {const double t=n+.35*std::sin(.9*n);return rigid(rot(0,0,1,.5+.02*t),-91.7+.03*t,-92.4+.01*t,4.9+.02*t);};
+    Binder::clear();Place::clear();Place::child_rebase.store(true);Place::kid_motion.store(true);
+    Mat b{},e0{},e1{};
+    for(int n=0;n<14;++n) {
+        const Mat f=f_at(n);b=mul(f,g);e0=mul(n>0?f_at(n-1):f,l);e1=mul(f,l);   // child 0: targeted (any E); child 1: untargeted, lagging like a copy's part
+        const Mat extra[2]={e0,e1},targets[2]={target,Mat{}};const bool has[2]={true,false};
+        Place::stage(0,Place::kind_weapon,extra,2,false,ids,targets,has);
+        publish_frame(2200u+static_cast<std::uint32_t>(n),f,true,b,Mat{},false,Mat{},100+n);
+    }
+    const Side& w=Place::slot_of(2200u+13u)->side[0];
+    CHECK(w.extras==2 && w.extra_rok[0]);
+    const Mat back=mul(mul(b,w.extra_r[0]),e0);double err=0;for(int i=0;i<12;++i) err=std::max(err,std::abs(back[static_cast<std::size_t>(i)]-target[static_cast<std::size_t>(i)]));
+    std::printf("v145817 targeted child: B*extra_r*E vs target err %.2e; untargeted child learned %d\n",err,int(w.extra_rok[1]));
+    CHECK(err<1e-5);
+    // the untargeted child takes the old path: learned (rok) -> extra_r = L * inverse(E), never the target's
+    if(w.extra_rok[1]) {const Mat want=mul(l,inv(e1));double d=0;for(int i=0;i<12;++i) d=std::max(d,std::abs(w.extra_r[1][static_cast<std::size_t>(i)]-want[static_cast<std::size_t>(i)]));CHECK(d<1e-4);}
+    CHECK(w.extra_rok[1]);
+}
+
 int main() {
     const bool stale_default=Place::stale_view_match.load();   // v1365: the shipped default, before any lab changes it
     const Mat part=rigid(identity(),.11,0,.065);   // a fixed part offset from F; the rig must not change it
@@ -1086,6 +1111,7 @@ int main() {
     v1363_rest_lab(part);
     v1365_wrong_view_lab(part,stale_default);
     v1367_bind_gate_lab();
+    v145817_child_target_lab();
     std::printf(failures?"weapon_draw_place_check FAILED\n":"weapon_draw_place_check OK\n");
     return failures?1:0;
 }

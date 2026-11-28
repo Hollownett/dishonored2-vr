@@ -20,6 +20,30 @@ static Pose reflect_x(const Pose& p) { // the pose the other hand has when it mi
     return {r(p.position),{r(p.basis[0]),r(p.basis[1])*-1,r(p.basis[2])}};
 }
 int main() {
+    {   // v145835: a player weapon def's own model; anything else gets none
+        assert(player_weapon_model("models/weapons/dlc01/player/billie/assassinsword01/ply_billie_assassinsword01.def")==
+               "models/weapons/dlc01/player/billie/assassinsword01/ply_billie_assassinsword01.md6");
+        assert(player_weapon_model("models/weapons/dlc01/player/billie/knife01/ply_billie_knife01.def")=="models/weapons/dlc01/player/billie/knife01/ply_billie_knife01.md6");
+        assert(player_weapon_model("models/campaign/dlc01/bank/midnight_props/knife_midnight.def").empty());   // not a player weapon def
+        assert(player_weapon_model("models/weapons/sword_gs_guard/gs_guard_sword.def").empty() && player_weapon_model("").empty());
+        assert(player_weapon_model("models/weapons/ply_sword/ply_sword.decl").empty());
+    }
+    {   // v1530: a belt item rests on the body: thin axis out, longer other axis up, every bounds corner outside the body plane
+        const Pose belt=yawed({2,1,.9},.6);   // rows: out of the body, along it, up
+        const auto corners_out=[&](const Pose& p,const std::array<float,6>& b) {
+            double least=1e9;
+            for(unsigned i=0;i<8;++i) {const Vec3 m{b[(i&1)?3:0],b[(i&2)?4:1],b[(i&4)?5:2]};
+                const Vec3 w=p.position+p.basis[0]*m.x+p.basis[1]*m.y+p.basis[2]*m.z;least=std::min(least,dot(w-belt.position,belt.basis[0]));}
+            return least;};
+        const std::array<float,6> mine{-.087f,-.088f,0.f,.087f,.079f,.073f},grenade{-.058f,-.052f,-.006f,.052f,.052f,.173f};
+        const auto m=rest_on_body(belt,mine),g=rest_on_body(belt,grenade);
+        assert(valid(m) && valid(g));
+        assert(dot(m.basis[2],belt.basis[0])>.999 && dot(m.basis[0],belt.basis[2])>.999);   // the disc's normal out of the body, its long side up
+        assert(dot(g.basis[2],belt.basis[2])>.999 && dot(g.basis[1],belt.basis[0])>.999);   // the grenade upright, its thin side out
+        assert(std::abs(corners_out(m,mine)-.01)<1e-6 && std::abs(corners_out(g,grenade)-.01)<1e-6);   // touching the body, 1 cm out
+        const Vec3 face=m.position+m.basis[0]*0.+m.basis[1]*((-.088+.079)/2);   // the mine's bottom face centre (z 0) sits 1 cm out of the point
+        assert(length(face-(belt.position+belt.basis[0]*.01))<1e-6);
+    }
     const Pose hand=yawed({1.2,-0.4,1.3},.7,.3,-.4);
     const Pose weapon=to_world(hand,yawed({.03,-.05,.08},.2,-.5,.35)); // a sword: offset and a tilted grip
     assert(valid(hand) && valid(weapon));
