@@ -12,7 +12,9 @@
 #include "controller_input.hpp"
 #include "xr_quad_validation.hpp"
 #include "tracked_pose.hpp"
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <deque>
 #include <map>
 #include <memory>
@@ -39,6 +41,11 @@ struct Control {
     std::array<std::array<bool,5>,2> touch{}; // [side][trigger,thumbstick,first,second,thumbrest] capacitive sensors
     XrDuration period=11'111'111;
     XrDuration advance=11'111'111;
+    bool at_time=false;   // 2026-11-29: build/sim-pose-time: poses located for a time are extrapolated from the last two samples (pose_at)
+    // 2026-11-29 build/sim-paced: xrWaitFrame holds the game to one frame per period of wall-clock time and a late frame's display time skips
+    // the slots it missed, as a real runtime does. Unpaced, the sim game runs at its own rate (7 ms frames for 11.1 ms display periods) and
+    // its game step per frame varies with the frame's CPU time, which a spacewarp truth run then counts as warp error.
+    bool paced=false;
 };
 struct Summary {
     std::uint64_t waits{},begins{},ends{},layers{},protocol_errors{},chain_ops_in_frame{},subrect_layers{}; // chain_ops_in_frame: create/destroy swapchain between begin and end (SteamVR rejects the frame)
@@ -60,6 +67,38 @@ inline XrActionSet actionset=reinterpret_cast<XrActionSet>(&actionset_token);
 inline bool instantiated{},session_created{},running{},waited{},begun{};
 inline XrSessionState state=XR_SESSION_STATE_UNKNOWN;
 inline XrTime display_time=1'000'000'000;
+// 2026-11-29 (spacewarp truth, docs/SPACEWARP-NATIVE-QUALITY-PLAN.md 5.2): a real runtime answers a located time with the pose it predicts for
+// that time; this one returned the last script sample whatever the time, so no sim ever gave a generated frame a head or hand step. With
+// control.at_time the head, grips and aims at a located time are extrapolated from the last two samples: note_sample(time) after each script
+// sample, time = the display time the next located frame gets (those poses are its). Linear in position and in rotation angle.
+struct PoseSample {XrTime time{};XrPosef head{};std::array<XrPosef,2> grips{},aims{};};
+inline std::array<PoseSample,2> pose_samples{};inline unsigned pose_sample_count{};
+inline void note_sample(XrTime time) {
+    if(pose_sample_count && pose_samples[0].time==time) {pose_samples[0]={time,control.head,control.grips,control.aims};return;}
+    pose_samples[1]=pose_samples[0];pose_samples[0]={time,control.head,control.grips,control.aims};if(pose_sample_count<2) ++pose_sample_count;
+}
+inline XrQuaternionf quat_mul(const XrQuaternionf& a,const XrQuaternionf& b) {
+    return {a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w,a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z};
+}
+inline XrPosef extrapolated(const XrPosef& a,const XrPosef& b,double s) {   // b moved on by s of the step a -> b
+    XrPosef out=b;
+    out.position={static_cast<float>(b.position.x+(b.position.x-a.position.x)*s),static_cast<float>(b.position.y+(b.position.y-a.position.y)*s),
+                  static_cast<float>(b.position.z+(b.position.z-a.position.z)*s)};
+    XrQuaternionf d=quat_mul(b.orientation,XrQuaternionf{-a.orientation.x,-a.orientation.y,-a.orientation.z,a.orientation.w});   // b = d a
+    if(d.w<0) d={-d.x,-d.y,-d.z,-d.w};
+    const double v=std::sqrt(double(d.x)*d.x+double(d.y)*d.y+double(d.z)*d.z);if(!(v>1e-9)) return out;
+    const double angle=2*std::atan2(v,double(d.w))*s;const double k=std::sin(angle/2)/v;
+    const XrQuaternionf ds{static_cast<float>(d.x*k),static_cast<float>(d.y*k),static_cast<float>(d.z*k),static_cast<float>(std::cos(angle/2))};
+    out.orientation=quat_mul(ds,b.orientation);return out;
+}
+inline XrPosef pose_at(const XrPosef& now,int which,int side,XrTime time) {   // which: 0 head, 1 grip, 2 aim
+    const auto& p=pose_samples;
+    if(!control.at_time || pose_sample_count<2 || !(p[0].time>p[1].time) || time==p[0].time || !time) return now;
+    const double s=std::clamp(static_cast<double>(time-p[0].time)/static_cast<double>(p[0].time-p[1].time),-4.,4.);
+    const auto& a=which==0?p[1].head:which==1?p[1].grips[side&1]:p[1].aims[side&1];
+    const auto& b=which==0?p[0].head:which==1?p[0].grips[side&1]:p[0].aims[side&1];
+    return extrapolated(a,b,s);
+}
 inline std::deque<XrEventDataBuffer> events;
 inline std::map<XrSpace,std::unique_ptr<Space>> spaces;
 inline bool color_scale_enabled=true; // the simulated instance offers XR_KHR_composition_layer_color_scale_bias
@@ -148,6 +187,19 @@ inline XrResult XRAPI_CALL poll_event(XrInstance,XrEventDataBuffer* out) {
 inline XrResult XRAPI_CALL wait_frame(XrSession,const XrFrameWaitInfo*,XrFrameState* out) {
     if(!running) return XR_ERROR_SESSION_NOT_RUNNING;if(waited || begun) return invalid();
     waited=true;++summary.waits;display_time+=control.advance;
+    if(control.paced && control.period>0) {
+        static LARGE_INTEGER f{},due{};static HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/,TIMER_ALL_ACCESS);
+        if(!f.QuadPart) QueryPerformanceFrequency(&f);
+        const LONGLONG per=f.QuadPart*control.period/1'000'000'000;LARGE_INTEGER now{};QueryPerformanceCounter(&now);
+        if(!due.QuadPart || now.QuadPart-due.QuadPart>f.QuadPart) due=now;   // first frame, or a pause over a second: start over
+        if(now.QuadPart>=due.QuadPart+per) {const LONGLONG missed=(now.QuadPart-due.QuadPart)/per;display_time+=missed*control.advance;due.QuadPart+=missed*per;}
+        else if(now.QuadPart<due.QuadPart) {
+            const LONGLONG wait_100ns=(due.QuadPart-now.QuadPart)*10'000'000/f.QuadPart-5'000;   // the timer to 0.5 ms before, then spin
+            if(timer && wait_100ns>0) {LARGE_INTEGER rel{};rel.QuadPart=-wait_100ns;if(SetWaitableTimer(timer,&rel,0,nullptr,nullptr,FALSE)) WaitForSingleObject(timer,100);}
+            for(QueryPerformanceCounter(&now);now.QuadPart<due.QuadPart;QueryPerformanceCounter(&now)) YieldProcessor();
+        }
+        due.QuadPart+=per;
+    }
     if(control.scripted) {
         const double angle=std::sin(static_cast<double>(summary.waits)*.02)*.12;
         const auto yaw=Quaternion{0,std::sin(angle*.5),0,std::cos(angle*.5)};
@@ -161,14 +213,15 @@ inline XrResult XRAPI_CALL wait_frame(XrSession,const XrFrameWaitInfo*,XrFrameSt
 inline XrResult XRAPI_CALL begin_frame(XrSession,const XrFrameBeginInfo*) {
     if(!running || !waited || begun) return invalid();waited=false;begun=true;++summary.begins;return XR_SUCCESS;
 }
-inline XrResult XRAPI_CALL locate_views(XrSession,const XrViewLocateInfo*,XrViewState* out,uint32_t capacity,uint32_t* count,XrView* views) {
+inline XrResult XRAPI_CALL locate_views(XrSession,const XrViewLocateInfo* info,XrViewState* out,uint32_t capacity,uint32_t* count,XrView* views) {
     if(capacity<2) return XR_ERROR_SIZE_INSUFFICIENT;*count=2;
     out->viewStateFlags=control.poses_valid?XR_VIEW_STATE_ORIENTATION_VALID_BIT|XR_VIEW_STATE_POSITION_VALID_BIT|
         XR_VIEW_STATE_ORIENTATION_TRACKED_BIT|XR_VIEW_STATE_POSITION_TRACKED_BIT:0;
     for(unsigned side=0;side<2;++side) {
-        views[side].pose=control.head;
+        const XrPosef head=pose_at(control.head,0,0,info?info->displayTime:0);
+        views[side].pose=head;
         // Rotate IPD with the scripted head, like a real rigid stereo pair.
-        const auto& q=control.head.orientation;const float x=side?.032f:-.032f;
+        const auto& q=head.orientation;const float x=side?.032f:-.032f;
         views[side].pose.position.x+=(1-2*(q.y*q.y+q.z*q.z))*x;
         views[side].pose.position.y+=2*(q.x*q.y+q.z*q.w)*x;
         views[side].pose.position.z+=2*(q.x*q.z-q.y*q.w)*x;
@@ -302,7 +355,7 @@ inline XrResult XRAPI_CALL locate_space(XrSpace space,XrSpace,XrTime time,XrSpac
     const auto at=spaces.find(space);if(at==spaces.end()) return XR_ERROR_HANDLE_INVALID;
     const auto& s=*at->second;out->locationFlags=control.poses_valid?XR_SPACE_LOCATION_ORIENTATION_VALID_BIT|XR_SPACE_LOCATION_POSITION_VALID_BIT|
         XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT|XR_SPACE_LOCATION_POSITION_TRACKED_BIT:0;
-    out->pose=s.hand<0?control.head:s.kind?control.aims[s.hand]:control.grips[s.hand];
+    out->pose=s.hand<0?pose_at(control.head,0,0,time):s.kind?pose_at(control.aims[s.hand],2,s.hand,time):pose_at(control.grips[s.hand],1,s.hand,time);
     // Finite-difference linear velocity between located display times.
     struct Previous {XrTime time{};XrVector3f position{};};
     static std::map<XrSpace,Previous> previous;

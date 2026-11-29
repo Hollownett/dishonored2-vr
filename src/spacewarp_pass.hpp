@@ -50,6 +50,18 @@ struct SpacewarpParams {
     std::array<double,9> world_to_source{1,0,0,0,1,0,0,0,1}; // rows: the source camera's axes in the world (motion texture xyz -> camera)
     double motion_share{};                            // share of the motion texture's span to apply (0: movers stay)
     std::array<SpacewarpRigid,2> hand{};std::array<bool,2> hand_on{};
+    // 2026-11-29 (truth runs: the forearm of a reaching hand moved rigidly with the hand in generated frames, while the real one turns about
+    // the elbow): the elbow's own step and its place (source camera coordinates, w 1 = on); a hand texel past the wrist takes the hand's step
+    // blended toward the elbow's along the palm-to-elbow line (ArmDisp)
+    std::array<SpacewarpRigid,2> elbow{};std::array<std::array<double,4>,2> elbow_at{};
+    // 2026-11-29 (plan B3): the source depth's raster jitter in render texels (FSR convention: texel t sampled the unjittered position
+    // t + 0.5 - jitter); the colour image is the upscaler's, without it. 0: texel centres (as before).
+    std::array<double,2> depth_jitter{};
+    bool edge_gather{};   // 2026-11-29 (plan 3.4): silhouette pixels gather their surface by back-projection (build/spacewarp-edge-gather)
+    // 2026-11-29 (Fable 5.2 review of the truth runs): carry_fix - the carry rule (what the player carries moves with the play space) leaves
+    // the texels within a drawn palm's reach to the hand; forearm - a capsule from each drawn palm to its drawn elbow moves with that arm
+    // (ArmStep); arm_segments - v2026-11-29 ArmDisp (the hand texels blended toward the elbow's step: doubled the hand error, opt-in)
+    bool carry_fix{},forearm{},arm_segments{};
     std::array<std::array<double,4>,2> palm{};        // each drawn palm in source camera coordinates (OpenXR axes) and the reach it owns
     SpacewarpRigid rest{};bool rest_on{};             // the rest of the rig
     double rig_near{};                                // no rig mask: texels nearer than this (metres) or within a palm's reach are rig
@@ -153,6 +165,10 @@ public:
     // Draws the extrapolated image into `target` (out_width x out_height). false: a resource could not be made (nothing drawn).
     bool run(ID3D11DeviceContext* c,const SpacewarpInputs& in,const SpacewarpParams& p,ID3D11RenderTargetView* target,unsigned out_width,unsigned out_height);
     std::uint64_t passes{};
+    // 2026-11-29 truth captures (tools/spacewarp_truth_score.py layers): the last run's texel words (class, rim, edge; render size, R32_UINT)
+    // and its output cells (source texel index | SKY | FILLED, or EMPTY)
+    ID3D11Texture2D* words() const {return word_[1].t.Get();}
+    ID3D11Texture2D* cells() const {return index_[last_side_].t.Get();}
 private:
     template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
     struct Constants {
@@ -172,6 +188,9 @@ private:
                                                               // v1460: legs y 1 = legs_local, w its floor
         float torso[4],torso_lean[4];                         // v1460: xyz the torso step (w on); x rho, y pelvis height, z neck height
         float torso_past_p[4],torso_past_n[4];                // v1460: the pelvis's and the neck's past world steps (n.w on)
+        float E0[3][4],E1[3][4],elb0[4],elb1[4];              // 2026-11-29: the elbows' steps and places (w on)
+        float jitter[4];                                      // 2026-11-29: xy the source depth's raster jitter (render texels)
+        float opts[4];                                        // 2026-11-29: x edge gather, y carry fix, z forearm capsules, w arm segments
     };
     static_assert(sizeof(Constants)%16==0,"constant buffer size");
     struct Grid {Ptr<ID3D11Texture2D> t;Ptr<ID3D11UnorderedAccessView> u;Ptr<ID3D11ShaderResourceView> s;};
@@ -185,7 +204,7 @@ private:
     Grid blend_;                       // v1424: each uncovered cell's blended background (render size, RGBA16F; w 1 = valid)
     Grid disp_;                        // v1425: each texel's displacement (render size, RGBA32F), Edge's output
     Grid blend2_;                      // v1425: BlurBlend's other side (RGBA16F)
-    unsigned grid_w_{},grid_h_{};
+    unsigned grid_w_{},grid_h_{};int last_side_{};
 };
 
 inline const std::string& SpacewarpPass::shader_source() {static const std::string text=R"HLSL(
@@ -201,6 +220,9 @@ cbuffer Sw : register(b0) {
     float4 legs; float4 legP[8]; float4 legD[8]; float4 legB[8];  // v1439: the drawn legs (SpacewarpParams::legs_on); v1460 legs.y legs_local, legs.w its floor
     float4 torso; float4 torsoLean;  // v1460: the torso step (w on); rho, pelvis height, neck height (SpacewarpParams::torso_on)
     float4 torsoPastP; float4 torsoPastN;  // v1460: the pelvis's and the neck's world steps since the previous real frame (torsoPastN.w on)
+    float4 E0[3]; float4 E1[3]; float4 elb0; float4 elb1;  // 2026-11-29: the elbows' steps and places (elb.w on)
+    float4 depthJitter;  // 2026-11-29: xy the source depth's raster jitter (render texels; SpacewarpParams::depth_jitter)
+    float4 opts;         // 2026-11-29: x edge gather, y carry fix, z forearm capsules, w arm segments (SpacewarpParams)
 };
 Texture2D<float> depthTex : register(t0);
 Texture2D<float4> motionTex : register(t1);
@@ -226,6 +248,7 @@ static const uint EMPTY=0xffffffffu, SKY=0x80000000u, FILLED=0x40000000u, INDEX=
 // tint, bit 4 rim (a texel within EDGE_R of a nearer surface that moves differently: its colour is part that surface's), bit 5 a moving
 // surface's edge (its colour is part what lies behind it), bits 6-8 that edge's inward direction (k * 45 degrees, texel x right, y down)
 static const uint CLASS=7u, SKYCLASS=7u, TINT=8u, RIM=16u, FGEDGE=32u, FEATHER=512u;  // v1425: bit 9, the displacement is dispTex's
+static const uint ARMW=2048u;  // 2026-11-29: bit 11, a hand-class texel on its forearm capsule (ArmStep)
 static const uint LEGW=1024u;  // v1438: bit 10, a body texel (class 5) whose own motion is the drawn leg's (LegStep), not the motion texture's
 static const int EDGE_R=2;
 
@@ -239,7 +262,8 @@ bool ToImage(float4 t,float3 q,out float2 uv) {
     const float2 a=q.xy/-q.z; uv=float2((a.x-t.x)/(t.y-t.x),(a.y-t.z)/(t.w-t.z)); return all(abs(uv)<1e6);
 }
 float3 Rigid(float4 R[3],float3 p) {return float3(dot(R[0].xyz,p)+R[0].w,dot(R[1].xyz,p)+R[1].w,dot(R[2].xyz,p)+R[2].w);}
-float3 SourcePoint(uint2 t) {return Ray(srcTan,(float2(t)+.5)*grid.zw)*Ahead(depthTex[t]);}
+float2 TexelAt(uint2 t) {return (float2(t)+.5-depthJitter.xy)*grid.zw;}  // 2026-11-29: where depth texel t sampled the source view
+float3 SourcePoint(uint2 t) {return Ray(srcTan,TexelAt(t))*Ahead(depthTex[t]);}
 // v1418: does the previous real frame's depth show a surface at P carried by R into that frame's camera? 1 yes, 0 no, -1 outside that
 // image. Yes: P's distance there within 0.5 % + 3 mm of one of the 2 x 2 texels around it, or within their range where they lie on one
 // smooth surface (a slope between texels), never across an edge.
@@ -311,6 +335,12 @@ float3 TorsoPast(float3 P) {
     const float h=dot(P-bodyAxis.xyz,bodyUp.xyz),span=torsoLean.z-torsoLean.y;
     return lerp(torsoPastP.xyz,torsoPastN.xyz,span>.05?saturate((h-torsoLean.y)/span):1);
 }
+// 2026-11-29: P on the forearm from this palm to its elbow (a capsule of 6.5 cm; no forearm under 15 cm)
+bool ForearmHas(float4 palm,float4 elb,float3 P) {
+    const float3 a=elb.xyz-palm.xyz; const float L2=dot(a,a); if(L2<.0225) return false;
+    const float u=dot(P-palm.xyz,a)/L2; if(u<0 || u>1) return false;
+    return distance(P,palm.xyz+u*a)<=.065;
+}
 // The texel's class (the rules in this header's comment; v1424: decided once per texel, its displacement from the class)
 uint ClassOf(uint2 t,float3 P) {
     const float4 mo=(flags.w&1u)?motionTex[t]:0;
@@ -325,6 +355,12 @@ uint ClassOf(uint2 t,float3 P) {
     // 44 cm wide at the hip). In the shell a leg or torso point is the body's when the previous real frame shows it where the BODY's own last
     // step carries it from and not where the hand's does. The inner 12 cm stays the hand's. misc.w 0 (the v1437 switch): as before.
     const bool in0=d0<=palm0.w,in1=d1<=palm1.w;
+    // 2026-11-29 (Fable 5.2; truth runs: half the fast-reach error was the sleeve beyond a palm's reach, class 3 with no motion of its own while
+    // the arm moved): each forearm capsule, past the palm's inner 12 cm, moves with its arm (ArmStep)
+    if(opts.z>0) {
+        if(flags.x!=0u && elb0.w>0 && d0>.12 && d0<=d1 && ForearmHas(palm0,elb0,P)) return 1u|ARMW;
+        if(flags.y!=0u && elb1.w>0 && d1>.12 && ForearmHas(palm1,elb1,P)) return 2u|ARMW;
+    }
     const bool shellBody=misc.w>0 && prevFlags.x!=0u && !(in0 && d0<=.12) && !(in1 && d1<=.12);
     const bool handCarries=(in0 && prevFlags.y!=0u && PrevShows(PH0,P,.015*d0)==1) || (in1 && prevFlags.z!=0u && PrevShows(PH1,P,.015*d1)==1);
     // v1439: the drawn legs, anywhere around the player, above the floor; scenery beside them (still in the world, not carried by the leg's
@@ -366,7 +402,9 @@ uint ClassOf(uint2 t,float3 P) {
     // v1423: what the player carries, confirmed by the previous real frame, moves with the rest of the rig
     if(prevFlags.x!=0u && carryTerms.z>0) {
         const float r=length(P);
-        if(r>=C.w && r<carryTerms.x && PrevShows(PR,P,carryTerms.y*r)==1 && PrevShows(PW,P,0)!=1) return flags.z!=0u?3u:0u;
+        // 2026-11-29 (Fable 5.2, truth: a swinging hand 0.6 m out was class 3 while walking): not within a drawn palm's reach (opts.y)
+        const bool handReach=opts.y>0 && ((in0 && flags.x!=0u) || (in1 && flags.y!=0u));
+        if(r>=C.w && r<carryTerms.x && !handReach && PrevShows(PR,P,carryTerms.y*r)==1 && PrevShows(PW,P,0)!=1) return flags.z!=0u?3u:0u;
     }
     // without a rig mask (true stereo): what lies within a drawn palm's reach, or nearer than C.w metres, is the player's rig
     // v1438: scenery in a palm's outer shell (past the inner 12 cm) stays (StillBesideHand)
@@ -384,11 +422,25 @@ uint ClassOf(uint2 t,float3 P) {
 }
 )HLSL"
 R"HLSL(  // (split: MSVC caps one string literal at 16 KB)
+// 2026-11-29: a hand texel along the forearm, from the hand's step (the first quarter: hand and wrist) to the elbow's own at the elbow
+// 2026-11-29 (Fable 5.2): a forearm texel (ARMW): the hand's step AT the palm and the elbow's at the elbow, along the segment (no lever arm of
+// the wrist's turn down the forearm, which ArmDisp carried)
+float3 ArmStep(float4 H[3],float4 E[3],float4 palm,float4 elb,float3 P) {
+    const float3 a=elb.xyz-palm.xyz; const float u=saturate(dot(P-palm.xyz,a)/max(dot(a,a),1e-4));
+    return lerp(Rigid(H,palm.xyz)-palm.xyz,Rigid(E,elb.xyz)-elb.xyz,u);
+}
+float3 ArmDisp(float4 H[3],float4 E[3],float4 palm,float4 elb,float3 P) {
+    const float3 dh=Rigid(H,P)-P;
+    if(elb.w<=0 || opts.w<=0) return dh;   // 2026-11-29: only with arm segments on (the elbows are also the forearm capsules')
+    const float3 a=elb.xyz-palm.xyz; const float L2=dot(a,a); if(L2<1e-4) return dh;
+    const float s=saturate((dot(P-palm.xyz,a)/L2-.25)/.75);
+    return lerp(dh,Rigid(E,P)-P,s);
+}
 // The texel's displacement in source camera metres, from its class
 float3 DisplaceW(uint w,uint2 t,float3 P) {
     const uint c=w&CLASS;
-    if(c==1u) return Rigid(H0,P)-P;
-    if(c==2u) return Rigid(H1,P)-P;
+    if(c==1u) return (w&ARMW)?ArmStep(H0,E0,palm0,elb0,P):ArmDisp(H0,E0,palm0,elb0,P);
+    if(c==2u) return (w&ARMW)?ArmStep(H1,E1,palm1,elb1,P):ArmDisp(H1,E1,palm1,elb1,P);
     if(c==3u) return Rigid(RR,P)-P;
     if(c==6u) return TorsoStep(P);  // v1460
     if(c==5u) {  // v1432: the play space's step plus the texel's own motion beyond it (the walk cycle), only that part capped
@@ -477,7 +529,7 @@ float3 Disp(uint w,uint2 t,float3 P) {return (w&FEATHER)?dispTex[t].xyz:Displace
 bool Land(uint2 t,out uint2 cell,out uint bits) {
     cell=0; bits=0;
     const uint w=wordTex[t]; if(w&RIM) return false;
-    const float2 uv=(float2(t)+.5)*grid.zw; const float d=depthTex[t]; float3 q;
+    const float2 uv=TexelAt(t); const float d=depthTex[t]; float3 q;
     if(d<=1e-7) {q=MulMT(Ray(srcTan,uv)); bits=1u;}
     else {const float3 P=Ray(srcTan,uv)*Ahead(d); q=MulMT(P+Disp(w,t,P)-C.xyz); bits=asuint(1/max(-q.z,1e-6));}  // v1425: feathered where Edge said so
     float2 o; if(!ToImage(dstTan,q,o)) return false;
@@ -546,11 +598,11 @@ bool Surface(uint idx) {return idx!=EMPTY && (idx&(SKY|FILLED))==0u;}
 R"HLSL(  // (split: MSVC caps one string literal at 16 KB)
 struct Vertex {float4 position : SV_POSITION; float2 uv : TEXCOORD0;};
 Vertex FullVS(uint id : SV_VertexID) {Vertex v; v.uv=float2((id<<1)&2,id&2); v.position=float4(v.uv*float2(2,-2)+float2(-1,1),0,1); return v;}
-float2 TexelUv(uint idx) {const uint i=idx&INDEX; return (float2(i%uint(grid.x),i/uint(grid.x))+.5)*grid.zw;}
+float2 TexelUv(uint idx) {const uint i=idx&INDEX; return TexelAt(uint2(i%uint(grid.x),i/uint(grid.x)));}
 // The source image shows this source-camera point: it falls inside it and the source depth there agrees within 2 %
 bool Seen(float3 Pk,out uint2 tt) {
     float2 sk; tt=0; if(!ToImage(srcTan,Pk,sk) || any(sk<0) || any(sk>=1)) return false;
-    tt=min(uint2(sk*grid.xy),uint2(grid.xy)-1); const float d=depthTex[tt]; if(d<=1e-7) return false;
+    tt=min(uint2(max(sk*grid.xy+depthJitter.xy,0)),uint2(grid.xy)-1); const float d=depthTex[tt]; if(d<=1e-7) return false;
     const float a=Ahead(d); return abs(a+Pk.z)<=.02*a;
 }
 // v1429: Catmull-Rom from 5 bilinear taps (the corner taps dropped, weights renormalised), clamped to the 2x2 texels around the point
@@ -618,6 +670,35 @@ bool Uncovered(uint2 cell,uint seed,out float3 rgb) {
     }
     blendOut[p]=float4(sum/n,c0.w);
 }
+// 2026-11-29 (plan 3.4, backward gather; build/spacewarp-edge-gather): a pixel whose 3x3 cells hold more than one drawn surface (another
+// class, or a depth step over 5 %) is a silhouette: the cell grid alone puts its edge on whole render cells, a step the real frame's
+// anti-aliased edge does not have. Each candidate surface, nearest first (at most 3), back-projects the pixel's ray at its own depth through
+// its own displacement; the first that lands on a source texel of its own class at that depth (within 2 %, no rim) gives the pixel its
+// exact source point. None: the pixel keeps its cell's surface (the path below).
+bool Gather(float2 uv,uint2 cell,out float3 P) {
+    P=0; uint ci[3]={EMPTY,EMPTY,EMPTY}; float cz[3]={1e30,1e30,1e30}; uint cc[3]={8u,8u,8u}; uint seen=0u;   // the 3 nearest distinct surfaces
+    [unroll] for(int j=0;j<9;++j) {
+        const int2 q=int2(cell)+int2(j%3-1,j/3-1); if(any(q<0) || any(q>=int2(grid.xy))) continue;
+        const uint qi=depthIn[q]!=0u?indexIn[q]:EMPTY; if(qi==EMPTY || (qi&(SKY|FILLED))) {seen|=0x100u;continue;}   // Fable 5.2: an edge against sky or a hole
+        const float qz=Z(depthIn[q]); const uint qc=WordOf(qi)&CLASS;
+        const bool qown=(qc>=1u && qc<=3u) || qc==5u || qc==6u;   // Fable 5.2: the rig's own classes on one surface are one candidate (Edge feathers them)
+        bool known=false; [unroll] for(int k=0;k<3;++k) known=known || (ci[k]!=EMPTY && (cc[k]==qc || (qown && ((cc[k]>=1u && cc[k]<=3u) || cc[k]==5u || cc[k]==6u))) && abs(cz[k]-qz)<=.05*min(cz[k],qz));
+        if(known) continue;
+        ++seen; int far=0; [unroll] for(int k=1;k<3;++k) if(cz[k]>cz[far]) far=k;
+        [unroll] for(int k=0;k<3;++k) if(k==far && qz<cz[k]) {ci[k]=qi;cz[k]=qz;cc[k]=qc;}
+    }
+    if((seen&0xffu)+(seen>>8)<2u) return false;
+    [unroll] for(int pass_=0;pass_<3;++pass_) {   // nearest first
+        int b=0; [unroll] for(int k=1;k<3;++k) if(cz[k]<cz[b]) b=k;
+        uint bi=EMPTY; float bz=1e30; uint bc=8u; [unroll] for(int k=0;k<3;++k) if(k==b) {bi=ci[k];bz=cz[k];bc=cc[k];}
+        if(bi==EMPTY) break;
+        const uint i=bi&INDEX; const uint2 t=uint2(i%uint(grid.x),i/uint(grid.x)); const uint w=wordTex[t];
+        const float3 d=Disp(w,t,SourcePoint(t)),Pk=MulM(Ray(dstTan,uv)*bz)+C.xyz-d;
+        uint2 tt; if(Seen(Pk,tt)) {const uint wt=wordTex[tt]; if((wt&CLASS)==bc && !(wt&RIM)) {P=Pk; return true;}}
+        [unroll] for(int k=0;k<3;++k) if(k==b) {ci[k]=EMPTY;cz[k]=1e30;}
+    }
+    return false;
+}
 float4 Resolve(Vertex v) : SV_TARGET {
     const float2 uv=v.position.xy*outSize.zw;
     const uint2 cell=min(uint2(uv*grid.xy),uint2(grid.xy)-1);
@@ -636,6 +717,7 @@ float4 Resolve(Vertex v) : SV_TARGET {
             const uint w0=wordTex[min(uint2(s0*grid.xy),uint2(grid.xy)-1)];
             if((w0&CLASS)!=SKYCLASS || (w0&RIM)!=0u) P=Ray(srcTan,TexelUv(idx));
         }
+        if(opts.x>0) {float3 Pg; if(Gather(uv,cell,Pg)) P=Pg;}   // Fable 5.2: a surface's exact edge into sky or an empty cell
     } else {
         const uint i=idx&INDEX; const uint2 t=uint2(i%uint(grid.x),i/uint(grid.x)); const float3 Ps=SourcePoint(t); const uint w=wordTex[t];
         if(step.w!=0u) {tint=(w&TINT)!=0u;tintClass=w&CLASS;}
@@ -652,6 +734,7 @@ float4 Resolve(Vertex v) : SV_TARGET {
         if(!use && (idx&FILLED) && step.x!=0u) {const float4 b=blendTex[cell];if(b.w>0) {blended=true;blend=b.rgb;}}  // v1424: not one seed's streak (Blend)
         // v1424: a moving surface's edge texel shows the colour 1.5 texels further in, not the background it was drawn over
         if(!(idx&FILLED) && (w&FGEDGE)) {const float a=float((w>>6)&7u)*.78539816;inward=float2(cos(a),sin(a))*1.5;}
+        if(opts.x>0) {float3 Pg; if(Gather(uv,cell,Pg)) {P=Pg;inward=0;blended=false;}}  // 2026-11-29: exact silhouettes
     }
     float2 s; if(!ToImage(colourTan,MulCT(P),s)) s=uv;
     s+=inward*grid.zw*float2((srcTan.y-srcTan.x)/(colourTan.y-colourTan.x),(srcTan.w-srcTan.z)/(colourTan.w-colourTan.z));
@@ -732,11 +815,12 @@ inline bool SpacewarpPass::run(ID3D11DeviceContext* c,const SpacewarpInputs& in,
     for(int i=0;i<3;++i) {
         f4(k.M[i],p.m[i*3],p.m[i*3+1],p.m[i*3+2],0);f4(k.W2S[i],p.world_to_source[i*3],p.world_to_source[i*3+1],p.world_to_source[i*3+2],0);
         f4(k.H0[i],p.hand[0].r[i*3],p.hand[0].r[i*3+1],p.hand[0].r[i*3+2],p.hand[0].t[i]);f4(k.H1[i],p.hand[1].r[i*3],p.hand[1].r[i*3+1],p.hand[1].r[i*3+2],p.hand[1].t[i]);
+        f4(k.E0[i],p.elbow[0].r[i*3],p.elbow[0].r[i*3+1],p.elbow[0].r[i*3+2],p.elbow[0].t[i]);f4(k.E1[i],p.elbow[1].r[i*3],p.elbow[1].r[i*3+1],p.elbow[1].r[i*3+2],p.elbow[1].t[i]);
         f4(k.RR[i],p.rest.r[i*3],p.rest.r[i*3+1],p.rest.r[i*3+2],p.rest.t[i]);
     }
-    f4(k.C,p.c[0],p.c[1],p.c[2],in.rig?0:p.rig_near);f4(k.palm0,p.palm[0][0],p.palm[0][1],p.palm[0][2],p.palm[0][3]);f4(k.palm1,p.palm[1][0],p.palm[1][1],p.palm[1][2],p.palm[1][3]);
+    f4(k.C,p.c[0],p.c[1],p.c[2],in.rig?0:p.rig_near);f4(k.palm0,p.palm[0][0],p.palm[0][1],p.palm[0][2],p.palm[0][3]);f4(k.elb0,p.elbow_at[0][0],p.elbow_at[0][1],p.elbow_at[0][2],p.elbow_at[0][3]);f4(k.elb1,p.elbow_at[1][0],p.elbow_at[1][1],p.elbow_at[1][2],p.elbow_at[1][3]);f4(k.palm1,p.palm[1][0],p.palm[1][1],p.palm[1][2],p.palm[1][3]);
     k.flags[0]=p.hand_on[0];k.flags[1]=p.hand_on[1];k.flags[2]=p.rest_on;k.flags[3]=(in.motion?1u:0u)|(in.rig?2u:0u);
-    f4(k.out,out_width,out_height,1.0/out_width,1.0/out_height);k.step[0]=p.soft_edges?1u:0u;f4(k.misc,p.mover_cap,p.sharp_resample?1:0,p.crack_reach,p.hand_scenery?1:0);
+    f4(k.out,out_width,out_height,1.0/out_width,1.0/out_height);f4(k.jitter,p.depth_jitter[0],p.depth_jitter[1],0,0);f4(k.opts,p.edge_gather?1:0,p.carry_fix?1:0,p.forearm?1:0,p.arm_segments?1:0);k.step[0]=p.soft_edges?1u:0u;f4(k.misc,p.mover_cap,p.sharp_resample?1:0,p.crack_reach,p.hand_scenery?1:0);
     k.step[2]=p.encode_srgb?1u:0u;k.step[3]=p.debug_tint_classes?2u:p.debug_tint_held?1u:0u;
     if(p.body_on) {f4(k.body_up,p.body_up[0],p.body_up[1],p.body_up[2],1);f4(k.body,p.body_radius,p.body_floor,p.body_top,p.body_cap);  // v1432
                    f4(k.body_axis,p.body_axis[0],p.body_axis[1],p.body_axis[2],0);
@@ -801,6 +885,7 @@ inline bool SpacewarpPass::run(ID3D11DeviceContext* c,const SpacewarpInputs& in,
     };
     step(crack_.Get());step(crack_.Get());
     for(int i=0;i<fill_passes;++i) {if(!upload(fill_reach)) return false;step(fill_.Get());}  // a second pass reaches on from filled seeds
+    last_side_=side;
     if(p.soft_edges) {   // v1424: the uncovered cells' blended background, from the final grid (t4/t5), the colour (t3) and the texel words (t7)
         ID3D11UnorderedAccessView* none[2]{};c->CSSetUnorderedAccessViews(0,2,none,nullptr);bind_in(side);
         ID3D11SamplerState* samplers[]{linear_.Get()};c->CSSetSamplers(0,1,samplers);

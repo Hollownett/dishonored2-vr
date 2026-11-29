@@ -126,6 +126,18 @@ int main() {
             check(img.b(36,30)>128 && img.b(27,30)<64,"no mask: the hand within its palm's reach moved 4 texels right");
             check(near_level(img.r(10,30),10*4,2),"no mask: the wall beyond rig_near stayed (the rest motion did not move it)");
         }
+        {   // 2026-11-29 (Fable 5.2) forearm capsule: a bar from the palm (column 22) to the elbow (column 38) at 1 m; the hand steps 4 texels
+            // right, the elbow stays: each forearm texel past the palm's inner 12 cm moves by its share along the bar (column 30, half way: 2)
+            Scene s;const auto bar=[](unsigned x,unsigned y) {return x>=22 && x<=38 && y>=30 && y<34;};
+            s.distance=[bar](unsigned x,unsigned y) {return bar(x,y)?1.f:3.f;};s.object=bar;
+            const auto tx=[](double c) {return -1+(c+.5)/32;};const double ty=1-(31.5+.5)/32;
+            d2vr::SpacewarpParams p{};p.hand_on={true,false};p.hand[0].t={.125,0,0};p.palm[0]={tx(22),ty,-1,.3};p.elbow_at[0]={tx(38),ty,-1,1};
+            p.forearm=true;const auto img=run(device.Get(),context.Get(),pass,s,p);
+            check(near_level(img.r(32,31),30*4,4),"forearm capsule: the middle of the forearm (column 30) moved half the hand's step (to 32)");
+            check(near_level(img.r(38,31),38*4,4),"forearm capsule: the elbow end stayed");
+            p.forearm=false;const auto img2=run(device.Get(),context.Get(),pass,s,p);
+            check(!near_level(img2.r(32,31),30*4,4),"forearm capsule off: the middle of the forearm does not take the half step (old rules)");
+        }
         {   // 8. a canted render (the headset default, game_xr.hpp v808): depth from a camera turned 10 degrees, colour from the straight
             // camera (the submitted image), target = the straight camera, nothing moves: the output must be the straight image itself.
             // Without the colour camera the generated frame is turned and stretched by the cant (headset 2026-11-19: doubled images).

@@ -93,12 +93,14 @@ public:
     }
     struct Poses {unsigned mask{};std::array<std::array<float,7>,3> pose{};}; // head, left grip, right grip
     // Version 5 poses at `elapsed`, lerped toward the next back-to-back segment so a 20 Hz trace plays smoothly (swing speed needs it).
-    Poses poses(UINT64 elapsed) const noexcept {
+    Poses poses(UINT64 elapsed) const noexcept {return poses_at(static_cast<double>(elapsed));}
+    // 2026-11-29: at a fractional time (ms) - the sim samples the script at each frame's display time (spacewarp truth runs)
+    Poses poses_at(double elapsed) const noexcept {
         for(std::size_t i=0;i<segments_.size();++i) {
-            const auto& s=segments_[i];if(elapsed<s.start || elapsed>=s.end) continue;
+            const auto& s=segments_[i];if(elapsed<static_cast<double>(s.start) || elapsed>=static_cast<double>(s.end)) continue;
             Poses out{s.mask,s.poses};
             if(i+1<segments_.size() && segments_[i+1].start==s.end) {
-                const auto& n=segments_[i+1];const float t=static_cast<float>(elapsed-s.start)/static_cast<float>(s.end-s.start);
+                const auto& n=segments_[i+1];const float t=static_cast<float>((elapsed-static_cast<double>(s.start))/static_cast<double>(s.end-s.start));
                 for(unsigned k=0;k<3;++k) if((s.mask&n.mask)&(1u<<k)) {
                     const auto& a=s.poses[k];const auto& b=n.poses[k];auto& o=out.pose[k];
                     const float sign=a[3]*b[3]+a[4]*b[4]+a[5]*b[5]+a[6]*b[6]<0?-1.f:1.f; // shortest arc

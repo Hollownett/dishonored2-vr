@@ -2511,8 +2511,12 @@ private:
                 if(entry && rig::pointer(entry)) def=rig::value<std::uintptr_t>(read,entry+8).value_or(0);
                 voltaic_ammo_src_[side&1u].store(def?src:0,std::memory_order_relaxed);
             } else voltaic_ammo_src_[side&1u].store(0,std::memory_order_relaxed);
-            const bool moved=a.ammo && voltaic_ammo_place_ && (length(a.place.position-voltaic_ammo_place_->position)>.003 ||
-                dot(a.place.basis[0],voltaic_ammo_place_->basis[0])<.9994 || dot(a.place.basis[2],voltaic_ammo_place_->basis[2])<.9994);   // v145814: bound again at the place now shown
+            // 2026-11-29 (sim t7: spawns 13488 = one per game tick): since v145838 the bolt is bound along the gun's own axes (identity, below) while
+            // the voted place keeps one phase of the engine bolt's spin, so comparing the axes said "moved" every tick and the bolt was removed and
+            // spawned again each tick. The axes count only when they are bound (build/voltaic-bolt-place-rot).
+            const bool bind_rot=voltaic_bind_place_rot.load(std::memory_order_relaxed);
+            const bool moved=a.ammo && voltaic_ammo_place_ && (length(a.place.position-voltaic_ammo_place_->position)>.003 || (bind_rot &&
+                (dot(a.place.basis[0],voltaic_ammo_place_->basis[0])<.9994 || dot(a.place.basis[2],voltaic_ammo_place_->basis[2])<.9994)));   // v145814: bound again at the place now shown
             if(moved) ++voltaic_ammo_rebinds;
             if(a.ammo && (a.copy!=copy || a.copy_id!=copy_id || a.def!=def || moved || !alive_entity(base,read,a.ammo,a.ammo_id))) voltaic_ammo_drop(base,read,a);
             if(copy && !a.ammo && def && rig::pointer(def) && voltaic_ammo_place_) {

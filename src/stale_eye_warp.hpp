@@ -79,7 +79,8 @@ inline std::optional<std::array<double,2>> warp_point(const WarpMatrix& h,double
 // v811: and each drawn palm's centre (world; zero: not recorded, the grip stands in).
 // drawn_bits (v1534): hands drawn off their controller this frame (a weapon grip's steadying filter, the gun's recoil kick, the clamp at a wall):
 // spacewarp moves them by their drawn grip's own step, not the controller's (game_xr.hpp)
-struct WarpCamera {WorldTrackedPose pose{};double m10{},m11{};std::array<WorldTrackedPose,2> hands{};unsigned hand_bits{};std::array<Vec3,2> palms{};unsigned drawn_bits{};};
+struct WarpCamera {WorldTrackedPose pose{};double m10{},m11{};std::array<WorldTrackedPose,2> hands{};unsigned hand_bits{};std::array<Vec3,2> palms{};unsigned drawn_bits{};
+    std::array<Vec3,2> elbows{};unsigned elbow_bits{};};   // 2026-11-29: the drawn elbows (spacewarp arm segments)
 // v802: did the drawn hands hold still (in the world) from the kept frame's Setup to the target's? Then what is within reach (the hands,
 // what they hold, the body) may show from the kept image. A hand drawn in only one of the frames counts as moved.
 // v803: how far the drawn hands moved (metres) and turned (degrees) at most between the two Setups; infinite when a hand is drawn in
