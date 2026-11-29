@@ -2469,7 +2469,9 @@ public:
          <<",\"inline_after_us_max\":"<<spacewarp_inline_after_us_max<<",\"inline_after_us_mean\":"<<(spacewarp_inline_measured?spacewarp_inline_after_us_sum/spacewarp_inline_measured:0)
          <<",\"inline_fence_frames\":"<<spacewarp_fence_frames<<",\"thread_why\":\""<<spacewarp_thread_why<<"\",\"mt_was\":"<<(spacewarp_mt_was?"true":"false")<<",\"own_device\":"<<own_device_json_()
          <<",\"thread_frames\":"<<spacewarp_thread_frames<<",\"thread_lead_us\":"<<spacewarp_thread_lead_us<<",\"cut_m\":"<<spacewarp_cut_m<<",\"cut_deg\":"<<spacewarp_cut_deg
-         <<",\"safe_frames\":"<<spacewarp_safe_frames<<",\"fallback_frames\":"<<spacewarp_fallback_frames<<",\"due_us_last\":"<<spacewarp_due_us_last<<",\"due_us_max\":"<<spacewarp_due_us_max<<"}}";
+         <<",\"safe_frames\":"<<spacewarp_safe_frames<<",\"fallback_frames\":"<<spacewarp_fallback_frames<<",\"due_us_last\":"<<spacewarp_due_us_last<<",\"due_us_max\":"<<spacewarp_due_us_max<<",\"due_hist\":[["
+         <<spacewarp_due_hist[0][0]<<","<<spacewarp_due_hist[0][1]<<","<<spacewarp_due_hist[0][2]<<","<<spacewarp_due_hist[0][3]<<","<<spacewarp_due_hist[0][4]<<","<<spacewarp_due_hist[0][5]<<"],["
+         <<spacewarp_due_hist[1][0]<<","<<spacewarp_due_hist[1][1]<<","<<spacewarp_due_hist[1][2]<<","<<spacewarp_due_hist[1][3]<<","<<spacewarp_due_hist[1][4]<<","<<spacewarp_due_hist[1][5]<<"]]}}";
         return o.str();
     }
     // v1453: the session's own device (build/xr-own-device)
@@ -2555,6 +2557,7 @@ public:
     // v1422: generated frames ended at a safe point inside the game's frame vs at the start of the next present(); the time from the slot
     // opening (the thread's wait returning) to the frame's end, last and largest (us)
     std::uint64_t spacewarp_safe_frames{},spacewarp_fallback_frames{},spacewarp_due_us_last{},spacewarp_due_us_max{};
+    std::array<std::array<std::uint64_t,6>,2> spacewarp_due_hist{};   // v1548: [safe point, fallback][<3 <6 <9 <12 <16 >=16 ms]
     // v1422: called by the probe's immediate-context hooks on the game's render thread, between two of the game's own calls
     void spacewarp_safe_point() noexcept {if(!sw_in_present_) submit_due_spacewarp_(false);}  // v1444: the inline frame no longer goes out here
     // v1444: called by the probe on the game's render thread inside an XrGraphicsScope (v1445: only at the start of the Present hook;
@@ -2668,7 +2671,7 @@ public:
     bool spacewarp_legs_game_time{};   // 2026-11-29: the drawn legs step by the display-time share; build/spacewarp-legs-game-time: by game time
     bool spacewarp_temporal_fill{true};std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_prev_colour_;std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>,2> sw_prev_colour_srv_;
     std::array<bool,2> sw_prev_swap_{};   // v1547: the kept and the previous colour trade places at generate_spacewarp_'s exit (no copy)
-    double spacewarp_palm_core{.12};   // v1547: build/spacewarp-palm-core <cm>
+    double spacewarp_palm_core{.06};   // v1548: the palm core with the hand skeleton on (build/spacewarp-palm-core <cm>; 12 cm without it)
     bool spacewarp_weapon_blend{};   // v1547: the hand-step blend for weapon hands too (build/spacewarp-weapon-blend; v1546 behaviour)
     bool spacewarp_stereo_fill{true};std::uint64_t spacewarp_stereo_eyes{};   // 2026-11-29 stereo fill (spacewarp_pass.hpp); build/spacewarp-no-stereo-fill: off
     bool spacewarp_loco_clock{true};int spacewarp_loco_target{0};std::uint64_t spacewarp_loco_clock_n{};double spacewarp_loco_ahead_ms{},spacewarp_loco_span_ms{};int spacewarp_loco_ticks{-1};
@@ -3613,7 +3616,12 @@ loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
                 // 2026-11-29 (needs prev_on and carry_on, set below). v1547 (GPU): only while the play space moves; standing, the carried and the
                 // still reprojection are the same and the test (two previous-frame lookups per near texel) cannot change a texel
                 p.near_scenery=spacewarp_near_scenery && (locomotion.step()>5e-4 || locomotion.angle()>5e-4);
-                p.palm_core=spacewarp_palm_core;   // v1547
+                // v1548 (user, headset v1547: "taking something from the belt, literally everything shakes: the belt itself and everything around the
+                // hand"; Fable 5.2): every texel inside the palm core takes the hand's step, a 24 cm bubble of coat and belt items at the hip. Where
+                // the drawn skeleton owns the hand's own texels (both drawn hands), the core shrinks to spacewarp_palm_core (6 cm; v1547 sims: equal
+                // on draws and swings); without it, 12 cm as before. build/spacewarp-palm-core <cm>
+                bool skel_all=true;for(unsigned side=0;side<2;++side) if((cam.hand_bits>>side&1u) && !p.hand_joints_on[side]) skel_all=false;
+                p.palm_core=skel_all?spacewarp_palm_core:.12;
                 // v1418: the drawn grips (world; the camera convention, only their changes and forward axes are used) and this eye's previous
                 // real frame: what a hand holds past its palm's reach (a sword's blade, a gun's barrel) follows the hand when that frame shows it
                 // moved with the hand and did not stand still in the world
@@ -3844,7 +3852,7 @@ loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
                         if(spacewarp_truth_alt&128u) pa.temporal_fill=!pa.temporal_fill && in.prev_colour!=nullptr;   // 2026-11-29
                         if(spacewarp_truth_alt&256u) {clear_body(pa);fill_body(pa,spacewarp_body2,false,leg_share_other);}   // 2026-11-29: the legs by the other share
                         if(spacewarp_truth_alt&512u) pa.near_scenery=!pa.near_scenery;   // 2026-11-29
-                        if(spacewarp_truth_alt&1024u) pa.palm_core=pa.palm_core>.09?.06:.12;   // v1547: the palm core 12 <-> 6 cm
+                        if(spacewarp_truth_alt&1024u) pa.palm_core=pa.palm_core>.09?spacewarp_palm_core:.12;   // v1547: the palm core 12 <-> production's
                         if(spacewarp_truth_alt&8u) pa.depth_jitter=pa.depth_jitter[0]!=0 || pa.depth_jitter[1]!=0?std::array<double,2>{}:std::array<double,2>{stale_depth_jitter_[eye][0],stale_depth_jitter_[eye][1]};
                         if(sw_truth_alt_target_[eye]) {D3D11_TEXTURE2D_DESC h{};sw_truth_alt_target_[eye]->GetDesc(&h);if(h.Width!=td.Width || h.Height!=td.Height) sw_truth_alt_target_[eye].Reset();}
                         if(!sw_truth_alt_target_[eye]) {D3D11_TEXTURE2D_DESC k=td;k.Format=sw_typeless_(td.Format);k.Usage=D3D11_USAGE_DEFAULT;k.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
@@ -4013,6 +4021,9 @@ loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
             if(job.ended_ns>job.waited_ns) {
                 const auto us=static_cast<std::uint64_t>((job.ended_ns-job.waited_ns)/1000);
                 spacewarp_due_us_last=us;spacewarp_due_us_max=std::max(spacewarp_due_us_max,us);
+                // v1548 (Fable 5.2: fallback frames, 10 % of D2's headset v1547 frames, were never measured per frame): wait-return to xrEndFrame,
+                // safe point vs fallback (sent at the next Present), buckets <3 <6 <9 <12 <16 >=16 ms
+                const unsigned bk=us<3000?0u:us<6000?1u:us<9000?2u:us<12000?3u:us<16000?4u:5u;++spacewarp_due_hist[at_present?1u:0u][bk];
             }
             job.state=SwJob::done;
         } catch(...) {}

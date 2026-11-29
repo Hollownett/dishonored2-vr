@@ -59,6 +59,22 @@ std::optional<HolsterHint> pick(Vec3 hand,Centre centre,Radius radius,Usable usa
     }
     return best;
 }
+// v1548 (user, D2 headset v1547: "the Heart icon sometimes appears by itself"): an empty hand's draw hint at a place where hands rest and gesture
+// (the chest pocket: an empty hand is the default state, and the 2.2 x approach ring took ~29 cm around the chest) waits until the hand has
+// SETTLED in the place: inside its radius, slower than max_speed, for dwell_ms. One per hand, fed every control sample.
+struct Settle {
+    double max_speed=.6;std::uint64_t dwell_ms=150;
+    Vec3 prev{};std::uint64_t prev_ms{},since{};double speed{99};bool have{};
+    bool update(Vec3 hand,const std::optional<Vec3>& centre,double radius,std::uint64_t now_ms) noexcept {
+        if(!finite(hand)) {since=0;have=false;return false;}
+        if(have && now_ms>prev_ms+3) speed=length(hand-prev)/(static_cast<double>(now_ms-prev_ms)/1000.);
+        if(!have || now_ms>prev_ms+3) {prev=hand;prev_ms=now_ms;have=true;}
+        const bool in=centre && finite(*centre) && length(hand-*centre)<radius && speed<max_speed;
+        if(!in) {since=0;return false;}
+        if(!since) since=now_ms;
+        return now_ms-since>=dwell_ms;
+    }
+};
 // The image: slot_icon.hpp (2026-11-28; the pouch glyph that stood here for every place is gone).
 } // namespace holster_hint
 } // namespace d2vr

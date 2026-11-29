@@ -20,6 +20,13 @@ static Pose reflect_x(const Pose& p) { // the pose the other hand has when it mi
     return {r(p.position),{r(p.basis[0]),r(p.basis[1])*-1,r(p.basis[2])}};
 }
 int main() {
+    {   // v1547: a bolt measured 12 degrees off the barrel (+Y) with its long axis X is snapped onto it, frame still proper; measured backward stays backward
+        const Pose m=yawed({.01,.02,.03},1.5707963267948966+.21,.05,.4);   // long axis X turned to ~+Y, pitched and rolled
+        const Pose s=with_axis_on(m,{0,1,0});
+        assert(length(s.basis[0]-Vec3{0,1,0})<1e-9 && valid(s) && length(s.position-m.position)<1e-12);
+        const Pose b=with_axis_on(yawed({},-1.5707963267948966+.1),{0,1,0});
+        assert(length(b.basis[0]-Vec3{0,-1,0})<1e-9 && valid(b));
+    }
     {   // v145835: a player weapon def's own model; anything else gets none
         assert(player_weapon_model("models/weapons/dlc01/player/billie/assassinsword01/ply_billie_assassinsword01.def")==
                "models/weapons/dlc01/player/billie/assassinsword01/ply_billie_assassinsword01.md6");

@@ -2531,7 +2531,10 @@ private:
                         auto pl=*voltaic_ammo_place_;
                         // v145838 (Fable 5.2): along the gun's own axes, as the render write draws it (dxgi_probe, voltaic_bolt_place_rot off): the
                         // vote's axes are one phase of the engine bolt's spin, so every tick this bind won showed the bolt pointing elsewhere
-                        if(!voltaic_bind_place_rot.load(std::memory_order_relaxed)) pl.basis={Vec3{1,0,0},Vec3{0,1,0},Vec3{0,0,1}};
+                        // v1547 (user, DOTO headset v145852: the copy's incendiary bolt "points straight up"): the gun's own axes put a bolt whose long axis is
+                        // its +X along the gun's top (+X; the barrel is +Y). The measured place's rotation, its nearest axis snapped onto the barrel, frozen
+                        // while bound (moved below compares positions only); build/voltaic-bolt-place-rot = the raw measured rotation
+                        if(!voltaic_bind_place_rot.load(std::memory_order_relaxed)) pl=held_copy::with_axis_on(pl,Vec3{0,1,0});
                         alignas(16) std::array<float,3> o{float(pl.position.x),float(pl.position.y),float(pl.position.z)};alignas(16) std::array<float,9> m{};
                         for(unsigned r=0;r<3;++r) {m[r*3]=float(pl.basis[r].x);m[r*3+1]=float(pl.basis[r].y);m[r*3+2]=float(pl.basis[r].z);}
                         const auto ammo_id=rig::value<std::uint32_t>(read,ent+0xa8).value_or(0);

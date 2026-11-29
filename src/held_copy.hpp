@@ -59,6 +59,20 @@ inline Pose to_local(const Pose& frame,const Pose& world) noexcept {
     const auto local=[&](Vec3 v) {return Vec3{dot(v,frame.basis[0]),dot(v,frame.basis[1]),dot(v,frame.basis[2])};};
     return {local(world.position-frame.position),{local(world.basis[0]),local(world.basis[1]),local(world.basis[2])}};
 }
+// v1547 / DOTO v145852 (user, DOTO headset v145852: "the incendiary charge points straight up ... a normal placement of the bolt, as on the original
+// hand"): the frame's axis lying nearest `dir` (frame-local, unit) turned exactly onto it, signed as measured, the rest of the frame turned with it
+// (one rotation, Rodrigues). The copy's bolt: its measured place on the engine gun (one phase of the engine bolt's spin) with its long axis on the
+// barrel (+Y of the Voltaic model, v1547 sim axis_dot).
+inline Pose with_axis_on(const Pose& p,const Vec3& dir) noexcept {
+    unsigned k=0;double best=-1;
+    for(unsigned i=0;i<3;++i) {const double c=std::abs(dot(p.basis[i],dir));if(c>best) {best=c;k=i;}}
+    const Vec3 a=p.basis[k]*(dot(p.basis[k],dir)<0?-1.:1.);
+    const Vec3 v=cross(a,dir);const double s=length(v),c=dot(a,dir);
+    if(!(s>1e-9)) return p;
+    const Vec3 n=v*(1/s);
+    Pose out=p;for(auto& b:out.basis) b=b*c+cross(n,b)*s+n*(dot(n,b)*(1-c));
+    return out;
+}
 inline Pose to_world(const Pose& frame,const Pose& local) noexcept {
     const auto world=[&](Vec3 v) {return frame.basis[0]*v.x+frame.basis[1]*v.y+frame.basis[2]*v.z;};
     return {frame.position+world(local.position),{world(local.basis[0]),world(local.basis[1]),world(local.basis[2])}};

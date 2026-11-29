@@ -8,6 +8,19 @@ static int failures=0;
 #define EXPECT(c) do{if(!(c)){std::printf("FAIL %s:%d %s\n",__FILE__,__LINE__,#c);++failures;}}while(0)
 
 int main() {
+    {   // v1548: the empty hand's pocket hint waits until the hand settles in the pocket (user: "the Heart icon sometimes appears by itself")
+        using holster_hint::Settle;const std::optional<Vec3> c=Vec3{0,0,1.4};
+        Settle pass;bool any=false;   // swinging through the pocket at 1.5 m/s: never
+        for(int k=0;k<40;++k) any=pass.update(Vec3{-.3+.015*k,0,1.4},c,.13,1000+10*k) || any;
+        EXPECT(!any);
+        Settle rest;bool early=false,late=false;   // resting 8 cm from the centre: after the dwell, not before
+        for(int k=0;k<30;++k) {const bool on=rest.update(Vec3{.08,0,1.4},c,.13,2000+10*k);if(k*10<150) early=early || on;else late=on;}
+        EXPECT(!early);EXPECT(late);
+        Settle hover;bool far=false;   // resting 20 cm away (inside the old 29 cm approach ring): never
+        for(int k=0;k<40;++k) far=hover.update(Vec3{.2,0,1.4},c,.13,3000+10*k) || far;
+        EXPECT(!far);
+        EXPECT(!rest.update(Vec3{.5,0,1.4},c,.13,2300) && !rest.update(Vec3{.08,0,1.4},c,.13,2310));   // leaving resets the dwell
+    }
     BodyFrames f{};f.pelvis={0,0,1};f.pelvis_forward={1,0,0};f.pelvis_left={0,1,0};f.pelvis_valid=true;
     f.chest={0,0,1.4};f.chest_forward={1,0,0};f.chest_left={0,1,0};f.chest_valid=true;
     HolsterRig rig;const HolsterConfig cfg;

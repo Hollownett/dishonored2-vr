@@ -678,3 +678,37 @@ standing, both of its tests agree and it cannot change a texel. The edge gather 
 
 **Body pickup (D2, both games).** A free hand's held trigger at a body now takes that hand's interaction query, as a grip press does. The
 query serves one hand at a time, so a press on the other hand got no offer within the trigger's 250 ms grace and went to the weapon. Hand-test.
+
+### 9.8 Headset v1547 / v145852: still trembling, the belt, the bolt gun (v1548 / DOTO v145853)
+
+The user (both games): "the image still trembles, a light trembling that sometimes causes nausea"; "taking something from the belt literally
+everything shakes: the belt itself and everything around the hand"; DOTO "the crosshair works terribly, make it as in Dishonored 2"; "the
+incendiary charge points straight up"; D2 "the Heart icon sometimes appears by itself". Fable 5.2 (second consult) on the headset logs:
+
+- Real frames were paced exactly: 3058 of 3087 D2 gameplay presents sat two periods apart, |dt - 22.22 ms| p90 0.01 ms. The pacing is not the
+  tremble.
+- `held-burst-*` images are real frames (paired mode) and cannot show spacewarp.
+- `weapon_eyes` was 0 in both games. The sword was out for about 44 frames, and DOTO's `GaussGun` name is not in the feed's gun test (the
+  Voltaic is covered by the forearm capsules).
+- The prime suspect for the tremble is the v1539/v1543 hole fills. Every moving head opens 1-2 px holes at every depth edge, and the fills paint
+  them from the other eye or the previous real frame: a fringe the real frames do not have (v805: "never fill from the other eye: shading
+  bands"). The truth scorer's 24-level threshold never saw it. `tools/spacewarp_edge_fringe.py` (edge band, 6 levels) cannot separate fills on
+  and off in the sim scenes either, because the scripted head barely translates. The headset judges.
+
+v1548:
+
+- **Stereo fill, temporal fill and near scenery are opt-in** (`build/spacewarp-stereo-fill`, `-temporal-fill`, `-near-scenery`), back to v1536's
+  blend in holes. That also saves GPU: about 0.16 ms an eye on the bench.
+- **The palm core is 6 cm where the drawn skeleton owns both hands** (12 cm without it): the 24 cm bubble at the belt took the coat and belt
+  items with the hand. v1547 sims: core 6 cm equal on draws and swings. The belt scene (`gen_belt_truth.py`) has not run: the user started
+  another game.
+- **DOTO forearm guns aim along the hand's aim ray**, as D2's held guns do, with the same filters. `voltaic_barrel` read a solver helper joint
+  that stood 27-35 degrees off the hand's aim in the headset. `build/voltaic-barrel-aim` gives back the barrel.
+- **The copy's bolt** takes its measured place on the engine gun with its nearest axis snapped onto the barrel (`held_copy::with_axis_on`,
+  +Y), frozen while bound. The gun's own axes had laid it along the gun's top (+X).
+- **Heart pocket hint** for an empty hand only once the hand has settled in the pocket: inside 13 cm, under 0.6 m/s, for 150 ms
+  (`holster_hint::Settle`). The old approach ring (29 cm) lit up for every empty hand resting or swinging near the chest.
+- **Diagnostics:**
+  - The diagnostics switch now records `sw-trace.csv`.
+  - New status fields: `due_hist`, the generated frame's wait-to-end time at the safe point and at the fallback (sent at the next Present);
+    and `sw_weapon_why`, why a hand got no weapon body.
