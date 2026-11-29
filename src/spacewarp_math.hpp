@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <openxr/openxr.h>
+#include <utility>
 
 namespace d2vr {
 struct SwRigid {  // P' = r * P + t (r row-major)
@@ -127,6 +128,18 @@ inline std::array<double,3> spacewarp_leg_own(const std::array<double,3>& p,cons
     const auto there=L.inverse().apply({p[0]+share*world_step[0],p[1]+share*world_step[1],p[2]+share*world_step[2]});
     for(int i=0;i<3;++i) {local[i]=share*(p[i]-carried[i]);world[i]=there[i]-p[i];}
     return {world[0]+(local[0]-world[0])*w,world[1]+(local[1]-world[1])*w,world[2]+(local[2]-world[2])*w};
+}
+// 2026-11-29 (GameXr::learn_hand_steps_): the hand-step blend's least-squares terms. A: the drawn hand's step repeated, B: the controller's
+// step, T: what the next real frame drew, all three the grip's pose in the play space; summed over the grip, 8 cm along each of its axes and
+// an optional point in the grip's own frame (a held weapon's far end). The blend A (A^-1 B)^w with the least squared error at those points
+// has w = ab / bb (ab = (T-A).(B-A), bb = |B-A|^2; exact for translations, close for small turns).
+inline std::pair<double,double> spacewarp_blend_terms(const SwRigid& A,const SwRigid& B,const SwRigid& T,const std::array<double,3>* tip) noexcept {
+    static constexpr std::array<std::array<double,3>,4> pts{{{0,0,0},{.08,0,0},{0,.08,0},{0,0,.08}}};double ab=0,bb=0;
+    const auto add=[&](const std::array<double,3>& q) {const auto a=A.apply(q),b=B.apply(q),t=T.apply(q);
+        for(int i=0;i<3;++i) {ab+=(t[i]-a[i])*(b[i]-a[i]);bb+=(b[i]-a[i])*(b[i]-a[i]);}};
+    for(const auto& q:pts) add(q);
+    if(tip) add(*tip);
+    return {ab,bb};
 }
 // v1419: a hand's weapon body for spacewarp (dxgi_probe: the weapon collision model's visible blade line or gun barrel), in the drawn grip's
 // frame (forward, left, up; metres): the segment a-b and its radius. valid false: that hand holds no weapon.

@@ -447,3 +447,139 @@ frame of each capture is compared with the production pass and with a second pas
 Open (next): while walking, the drawn hand's and elbow's own steps are worse than the play space's step for the hand's texels (the carry
 fix and the capsules lose there): the drawn rig's step between real frames is not consistent with the cameras' while the play space
 moves. Fixing that is the condition for the capsules (the largest remaining share of fast-reach error). Then holes (other-eye fill).
+
+## 9. The game clock, the elbows and real pixels in holes (2026-11-29 day, v1537-v1539 / DOTO v145842-v145844)
+
+### 9.1 The world moves in whole game ticks
+
+The engine's time manager (`idGameTimeManager` at game+0x2e7428, DOTO +0x2f7c48; `AdvanceFrame` D2 0x59990 = DOTO 0x5a790, identical
+code) advances the GAME clock once a frame by n = floor((GLOBAL - GAME) * 120 + 0.5) whole ticks of 1/120 s (n at +0x198, at most 12);
+the frame's world, the camera included, is the state at GAME. Clocks k = REAL, GLOBAL, GAME, WORLD, UNBENT start at 0x08 + 0x50 k
+(previous time, scale pair, current time at +0x10, scales at +0x18 / +0x1c, dt at +0x20).
+
+Measured with the new per-frame trace (`build/spacewarp-trace` -> `sw-trace.csv`, one row a real frame; scored by the session's
+`trace_loco.py`): walking straight at 3.6 m/s the play space stepped exactly 30.0 / 60.0 / 120.0 mm a frame with game-time differences of
+exactly 1.000 / 2.000 / 4.001 ticks (DOTO pc1). At 90 Hz the tick counts run 1, 2, 1 and at 45 Hz 3, 2, 3, so the real frames themselves
+stand up to half a tick off a smooth path, and "repeat the last step" (v1536) mispredicts the world by a whole tick on most frames.
+
+Generated frames now step the locomotion in game time (`src/game_clock.hpp`, `game_xr.hpp` "game clock"): speed = the newest step that
+holds game time, scaled to the target game time. Target in production: the display-time line (the slot's display time less the running
+mean of display time minus GLOBAL; the sim shows +-2.4 ms of sampling jitter even on regular frames, clamped to +-4 ms), so the generated
+frame sits on the line through all real frames. Target in truth mode: the next real frame's whole ticks (that frame is the truth); in D2
+the game's main thread has already run the next `AdvanceFrame` at the Present that generates (6625 of 6625 frames, trace d2-pc2), so
+truth mode takes that exact game time; in DOTO it never had (8951 of 8951). NPC motion vectors use game-time shares
+too (the drawn legs did until v1545, section 9.5); the tracked head and hands keep display time.
+
+Locomotion error of the predicted play-space step against the next real frame, walking (DOTO, all frames / regular frames):
+
+| Predictor | mean | median |
+|---|---|---|
+| v1536 steps (newest / 3-frame average) | 18.3 / 15.1 mm | 20.0 / 13.9 mm |
+| game clock, whole ticks (truth target) | 8.7 / 4.1 mm | 0.6 / 0.4 mm |
+
+The remaining misses are frames whose tick accumulator sits on the rounding boundary (the next frame's real interval decides; about a
+third of frames at exactly 90 Hz). D2 walking: mean 2.5 mm, median 0.6 mm.
+
+### 9.2 The elbows were one frame old
+
+Setup recorded `full_body.image_world_latest` elbows, which at Setup are the PREVIOUS frame's solved image (`begin_image(frames)` runs at
+the render, after Setup). Walking, the elbows' "own step" then held the difference of two play-space steps, uneven by a whole tick: the
+reason the forearm capsules lost while walking (section 8.3). The Present now takes the elbows of the image it shows (keyed frames - 1);
+trace: the elbow's local step follows the hand's proportionally with no tick noise. `build/spacewarp-elbow-latest`: the old way.
+
+### 9.3 Real pixels in holes: the other eye
+
+`StereoFill` (spacewarp_pass.hpp; plan 3.5 source 1): an uncovered pixel this eye's image cannot show is looked up in the other eye's
+image of the same real frame. The pixel's ray is marched in even disparity steps from just behind what this eye shows on that ray (the
+occluder) to max(3 zSeed, zSeed + 2 m) through the other eye's depth; the first surface it enters that the other eye shows (within 2 % +
+1 cm of its depth), inside its colour image, not beside a nearer edge there (colour filter bleed) and not within a drawn palm's reach or a
+weapon body gives the colour. Fable 5.2 reviewed the first version: it met the hole's own occluder when that lay past half the seed's
+depth (D2 sim: a finger's skin painted into its own hole; turning it off was better on 10 of 16 sweep captures), ended the march at the
+first refused crossing, had no bounds or silhouette test. All fixed; lab cases 14b (exact wall, 0 levels off vs 35 blended), the blocked
+other eye (blend unchanged) and 14c (occluder past half the depth: the wall, no hand colour).
+
+Where neither eye saw the background (the trailing side of a hand moving away from the other eye, vertical motion) the blend stays.
+Fable's suggestion for those, a mirror fill of the adjacent background, is not built: the defect metric rewards blur there, so it needs a
+headset judgement.
+
+### 9.4 Hands: ownership by their own skeleton, and the hand step learned online
+
+Fable 5.2's second consult ranked: (1) the hand step, (2) hand ownership without proxies' ambiguity, (3) an exact first-person mask in
+paired stereo (two depth snapshots around the first-person draws, or the `RigMask` replay per eye), (4) per-pixel rig motion from the
+replay's previous palette, (5) a per-eye world plate for holes neither eye saw, (6) motion blur off. Its "floor-changing" proposal:
+re-rasterise only the rig's geometry at the slot pose and colour it from the real frame (exact silhouettes, real pixels).
+
+Built (v1540 / DOTO v145845):
+
+- **Hand ownership by the drawn skeleton.** The D2 class map of a sweeping hand was a patchwork of hand and "rest of rig" texels. Root
+  cause: where the hand overlaps its own previous place, both the still-world and the hand-step tests explain a texel, and v1438's hover
+  rule (`StillBesideHand`, loose test) then called the fingers deeper than the palm scenery: they stood still while the hand moved. Now
+  the Present reads each hand's 16 skeleton joints from the image it shows (wrist; thumb 01/02/end; index, medium, ring, pinky
+  01/03/end) and `HandBone` makes every texel within the palm (2.8 cm of the wrist-to-knuckle bones) or a finger bone (1.5 cm) that
+  hand's, before any history test. Lab 19b reproduces the patchwork and its fix. Knob `spacewarp-no-hand-skeleton`; A/B `alt skel`.
+- **Carry fix narrowed and on by default:** the carry rule leaves a palm's inner 12 cm to the hand always and its shell only where the
+  hand's own last step explains the texel (a carried body beside a hand keeps the carry rule). Forearm capsules on by default. Knobs
+  `spacewarp-no-carry-fix`, `spacewarp-no-forearm`.
+- **Hand step learned online.** Per-frame traces: the drawn hand's next step is predicted better by the controller's located step in
+  DOTO (3.8 vs 5.1 mm) and by its own last step in D2 (2.5 vs 3.0 mm), where the reach clamp and contacts move the drawn hand off its
+  controller (no time lag: +-0.1 ms). Each hand now blends the two by the inverse variance of their errors against what the next real
+  frame drew (EMA 0.15, once a real frame; v1545: the least-squares weight, v1546: faded out for a reach-clamped hand, section 9.5). Offline on the traces: D2 2.3 mm, DOTO 4.1 mm. Knob `spacewarp-no-hand-blend`; A/B `alt drawn`.
+- **Motion blur:** nothing to do. Camera motion blur is already off in VR (`r_skipCameraMotionBlur 1`), the engine has no object motion
+  blur; the trails on fast hands in the real frames are the upscaler's history.
+
+### 9.5 The player's own body, the test saves and the hand blend (v1541-v1546 / DOTO v145846-v145851)
+
+**The test saves start sneaking.** Every sim log of the day shows `states ... ['Sneaking']` from the first frame in both games. The body
+solver crouches the avatar under the tracked head (`body_ik`: pelvis lowered by 0.62 x the drop, pushed back by 0.35 x), so in tracking
+space the hip holster point (pelvis + left 0.21 + down 0.05, zone 17 cm) sat about 28 cm above the standing hip the scripts used, and
+the hip release dropped the pistol (`gun_drop`). The shoulders sat so far back that the reach clamp held both D2 hands 9-12 cm short of
+their controllers on about 6500 of 6600 frames (`hand_clamp.reach_clamped`). A head pitched -65 degrees about a fixed eye added to it:
+the solver's neck carries half the head's pitch, so it went 15 cm back. A clamped hand rides the shoulder: at a walk's stop the drawn
+right hand jumped 22-52 mm a frame while its controller stood still, which no hand predictor can know. These were poses the scripts
+could not reach, not avatar bugs. The body scripts (`tools/spacewarp_body_script.py`) now stand up first (one right-stick flick toggles
+the native crouch), move the eye as a neck moves it when looking down (head offset 0, -0.15, -0.07 m at -65 degrees), and walk standing
+at stick 0.6. At full stick the player ran into an obstacle at the D2 test spot: steps turned 37 degrees sideways and three walk
+captures were 10-18 % wrong. Standing, the hip release holsters (`gun_holster`).
+
+**The drawn legs step by display time.** Paired v1544 (D2, sneaking): the game-time share lost, walk 10/0, turn 4/0; body layer on a
+walk slot 4.0 % -> 0.6 %. DOTO and D2 standing: no difference. The legs hang under a pelvis that follows the tracked head every display
+frame. NPC motion vectors keep the game-time share. `build/spacewarp-legs-game-time` and `alt legshare` take the game-time share.
+
+**The hand-step blend weight is the least-squares one, and a reach-clamped hand takes its own drawn step.** The inverse-variance weight
+e_rep / (e_rep + e_ctl) holds for two predictions with independent errors; these two share most of theirs. v1545 learns the weight that
+minimises the blend's own squared error, w = E[(T-A).(B-A)] / E[|B-A|^2] at the grip, 8 cm along its axes and a held weapon's tip
+(`spacewarp_blend_terms`, lab `spacewarp_math_check`). The drawn step alone still won in the sneaking D2 runs (sweeps 19/3, reaches
+12/0, walk sweeps 14/0), and the blend won standing (D2 hip sweeps 0/3): the clamp decides which prediction is right. v1546: the
+controller's share fades out from 1 to 3 cm of reach clamp (`WarpCamera::reach_over`, trace columns `ro0`/`ro1`), and the learner
+skips frames it made with a clamped hand.
+
+Paired results v1546 / DOTO v145851 (`alt drawn` = the drawn step alone, `alt legshare` = game-time legs; better/worse counts are the
+alternative's):
+
+| Run | sweep | reach | walk | walk sweep / hip sweep | turn |
+|---|---|---|---|---|---|
+| DOTO sneaking, `alt drawn` | 0/4 | 0/8 | 0/2 | 0/2 | - |
+| D2 sneaking (hands clamped on 98 % of frames), `alt drawn` | 0/0 | 0/2 | 0/0 | 0/0 | - |
+| D2 standing, `alt drawn` | - | - | 0/4 | hip 0/2 | 0/0 |
+| D2 standing, `alt legshare` | - | - | 0/2 | hip 0/0 | 0/2 |
+| DOTO standing, `alt drawn` / `alt legshare` | - | - | 0/0 / 0/1 | hip 0/0 | 0/0 |
+
+The drawn step alone never wins now: the clamp-aware blend is at least equal everywhere and better in DOTO and standing D2 (DOTO reach
+hands layer 1.06 % against 1.68 %).
+
+**How stable the avatar is in generated frames** (production, standing, looking 65 degrees down at the legs and the holstered pistol;
+defect % of all pixels / of the body layer): D2 still 0.07-0.13 / 0.13-0.14, hip sweep 0.19-0.23 / 0.25-0.33, stick turn 0.07-1.5;
+DOTO still 0.08 / 0.001-0.06, hip sweep 0.20-0.23 / 0.002-0.03, walk 0.10-0.19 / 0.003-0.009, turn 0.09-0.18 / 0.08-0.38. The D2
+standing walk stays at 2.5-3.2 % (hands layer 4.5-6.7 %, its right hand unclamped on 94 % of those frames; locomotion p90 9.7 mm):
+not explained yet.
+
+**GPU cost** (`tests/spacewarp_pass_bench.cpp`, one eye 1672 x 1800 -> 2496 x 2688, RTX 5070, after a warm-up: the earlier bench ran
+its first cases at a low boost clock): edge gather off 1.37 ms, on 1.78 ms; carry fix + forearm 1.79; hand skeleton 1.79; stereo fill
+1.81; temporal fill + near scenery 1.95 ms. Today's additions cost 0.16 ms an eye on the synthetic scene; their marches run only on
+empty or refused texels, so scenes with larger holes cost more.
+
+**Open.** (1) Looking down standing in the D2 sim (head 15 cm lower, under the physical crouch's 35 cm) crouched the player for about a
+second. Over two frames 0.6 s apart the play space jumped 0.5 m up and back down (CrouchLift's 600 ms ramp end?), and the arms were drawn
+0.5 m off for one real frame each time (d2-body3a trace frames 7171 and 7226). Not investigated. (2) Holes neither eye saw stay blended.
+(3) Fable's larger items (exact rig mask in paired stereo, per-pixel rig motion, rig re-rasterised at the slot pose, per-eye world plate)
+are not built.

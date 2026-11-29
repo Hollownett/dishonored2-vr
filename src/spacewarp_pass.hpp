@@ -41,6 +41,9 @@ struct SpacewarpInputs {
     ID3D11ShaderResourceView* rig{};     // optional: R8_UINT rig mask (rig_mask.hpp), same rectangle
     unsigned width{},height{};           // the render rectangle
     ID3D11ShaderResourceView* prev_depth{};unsigned prev_width{},prev_height{};  // v1418, optional: the previous real frame's depth (R32_FLOAT) and its rectangle
+    // 2026-11-29 (stereo fill), optional: the other eye's colour image (an _SRGB view, as `colour`) and depth (its render rectangle) of the same real frame
+    ID3D11ShaderResourceView* other_colour{};ID3D11ShaderResourceView* other_depth{};unsigned other_width{},other_height{};
+    ID3D11ShaderResourceView* prev_colour{};   // 2026-11-29 (temporal fill), optional: this eye's previous real frame's colour (an _SRGB view)
 };
 struct SpacewarpParams {
     std::array<double,4> source_tan{},target_tan{};  // tan(left), tan(right), tan(up), tan(down)
@@ -54,6 +57,12 @@ struct SpacewarpParams {
     // the elbow): the elbow's own step and its place (source camera coordinates, w 1 = on); a hand texel past the wrist takes the hand's step
     // blended toward the elbow's along the palm-to-elbow line (ArmDisp)
     std::array<SpacewarpRigid,2> elbow{};std::array<std::array<double,4>,2> elbow_at{};
+    // 2026-11-29 (sim class map, D2 sweep: a moving hand that overlaps its own previous place is a patchwork of hand and "rest of rig"
+    // texels, because the still-world and the hand-step tests both explain an overlapping texel and the hover-bubble rule then calls the
+    // fingers deeper than the palm scenery): the drawn hand's own skeleton, source camera coordinates: [0] the wrist, then thumb 01, 02,
+    // end, and index, medium, ring, pinky 01, 03, end. A texel within the palm (wrist to each finger's 01, 2.8 cm) or a finger bone
+    // (1.5 cm) is that hand's, whatever its past: the hand itself is never split. hand_joints_on per hand.
+    std::array<std::array<std::array<double,3>,16>,2> hand_joint{};std::array<bool,2> hand_joints_on{};
     // 2026-11-29 (plan B3): the source depth's raster jitter in render texels (FSR convention: texel t sampled the unjittered position
     // t + 0.5 - jitter); the colour image is the upscaler's, without it. 0: texel centres (as before).
     std::array<double,2> depth_jitter{};
@@ -152,6 +161,26 @@ struct SpacewarpParams {
     // v1438: scenery inside a hand's volume (the palm's outer shell, a weapon body) confirmed still by the previous real frame stays (shader
     // StillBesideHand). Off: v1437 (the volume takes everything in it).
     bool hand_scenery{true};
+    // 2026-11-29 (stereo fill, plan 3.5 source 1; truth runs: ~12 % of the fast-reach error was the area a moving hand uncovers, filled with
+    // invented colour): an uncovered pixel this eye's image cannot show is looked up in the OTHER eye's image of the same real frame, which
+    // sees behind a near thing from the interocular distance aside. The pixel's ray is marched through the other eye's depth over the depths
+    // around the hole's background seed; the first surface it enters there (and that the other eye shows as a surface, not an edge) gives a
+    // real pixel. Where the other eye does not see it either (the far side of a hand, vertical motion), today's blend stays.
+    // other_from_source: this eye's source camera -> the other eye's; other_tan, other_m10/m11: its render FOV and depth terms;
+    // other_colour_m/_tan: its colour image's camera (axes in its source camera coordinates, columns, row-major) and FOV.
+    bool stereo_fill{};SpacewarpRigid other_from_source{};std::array<double,4> other_tan{};double other_m10{},other_m11{};
+    std::array<double,9> other_colour_m{1,0,0,0,1,0,0,0,1};std::array<double,4> other_colour_tan{};
+    // 2026-11-29 (temporal fill; truth runs, D2: walking forward, 66 % of the generated frames' error was a band at the bottom edge, floor
+    // the source frame never saw and Fill stretched): an uncovered pixel that neither this eye's image nor the other eye's shows is looked up
+    // in this eye's PREVIOUS real frame (the camera was elsewhere: walking forward it saw the near floor), marched through its depth as
+    // StereoFill marches the other eye's (needs prev_on: prevDepth, PW, prevTan, prevTerms). Not the moving hands, their weapons or the
+    // player's own body (they moved since). prev_colour_m/_tan: that frame's colour camera.
+    bool temporal_fill{};std::array<double,9> prev_colour_m{1,0,0,0,1,0,0,0,1};std::array<double,4> prev_colour_tan{};
+    // 2026-11-29 (D2 body truth runs, looking down while walking past a door: the door frame within rig_near slid with the player, the
+    // plan's A6): a point nearer than rig_near that the previous real frame shows standing still in the world and NOT where the play space's
+    // step carries it is scenery, not the rig (the upper arms move with the play space and keep the rule; standing still both tests pass
+    // and nothing changes). Needs prev_on and carry_on.
+    bool near_scenery{};
 };
 
 class SpacewarpPass {
@@ -191,6 +220,9 @@ private:
         float E0[3][4],E1[3][4],elb0[4],elb1[4];              // 2026-11-29: the elbows' steps and places (w on)
         float jitter[4];                                      // 2026-11-29: xy the source depth's raster jitter (render texels)
         float opts[4];                                        // 2026-11-29: x edge gather, y carry fix, z forearm capsules, w arm segments
+        float OS[3][4],other_tan[4],other_terms[4],OCM[3][4],other_colour_tan[4];   // 2026-11-29 stereo fill; other_terms: m10, m11, rectangle w, h (0: off)
+        float hand_joint[32][4];float hand_skel[4];           // 2026-11-29: each hand's skeleton (16 joints, source camera); x/y on
+        float PCM[3][4],prev_colour_tan[4],temporal[4];       // 2026-11-29 temporal fill: the previous frame's colour camera, FOV; x on
     };
     static_assert(sizeof(Constants)%16==0,"constant buffer size");
     struct Grid {Ptr<ID3D11Texture2D> t;Ptr<ID3D11UnorderedAccessView> u;Ptr<ID3D11ShaderResourceView> s;};
@@ -223,6 +255,9 @@ cbuffer Sw : register(b0) {
     float4 E0[3]; float4 E1[3]; float4 elb0; float4 elb1;  // 2026-11-29: the elbows' steps and places (elb.w on)
     float4 depthJitter;  // 2026-11-29: xy the source depth's raster jitter (render texels; SpacewarpParams::depth_jitter)
     float4 opts;         // 2026-11-29: x edge gather, y carry fix, z forearm capsules, w arm segments (SpacewarpParams)
+    float4 OS[3]; float4 otherTan; float4 otherTerms; float4 OCM[3]; float4 otherColourTan;   // 2026-11-29 stereo fill (otherTerms.z 0: off)
+    float4 handJoint[32]; float4 handSkel;   // 2026-11-29: the hands' skeletons (SpacewarpParams::hand_joint); handSkel.x/.y on
+    float4 PCM[3]; float4 prevColourTan; float4 temporal;   // 2026-11-29 temporal fill (temporal.x on)
 };
 Texture2D<float> depthTex : register(t0);
 Texture2D<float4> motionTex : register(t1);
@@ -233,6 +268,9 @@ Texture2D<uint> indexIn : register(t5);
 Texture2D<float> prevDepth : register(t6);
 Texture2D<uint> wordTex : register(t7);    // v1424: each source texel's word (Edge's output): class, tint, rim, edge and its inward direction
 Texture2D<uint> classTex : register(t8);   // v1424: Classify's output (class, tint), Edge's input
+Texture2D<float4> otherColourTex : register(t12);   // 2026-11-29 stereo fill: the other eye's colour (linear light) and depth
+Texture2D<float> otherDepthTex : register(t13);
+Texture2D<float4> prevColourTex : register(t14);   // 2026-11-29 temporal fill: this eye's previous real frame (linear light)
 SamplerState linearClamp : register(s0);
 RWTexture2D<uint> depthOut : register(u0);
 RWTexture2D<uint> indexOut : register(u1);
@@ -264,6 +302,8 @@ bool ToImage(float4 t,float3 q,out float2 uv) {
 float3 Rigid(float4 R[3],float3 p) {return float3(dot(R[0].xyz,p)+R[0].w,dot(R[1].xyz,p)+R[1].w,dot(R[2].xyz,p)+R[2].w);}
 float2 TexelAt(uint2 t) {return (float2(t)+.5-depthJitter.xy)*grid.zw;}  // 2026-11-29: where depth texel t sampled the source view
 float3 SourcePoint(uint2 t) {return Ray(srcTan,TexelAt(t))*Ahead(depthTex[t]);}
+)HLSL"
+R"HLSL(  // (split: MSVC caps one string literal at 16 KB)
 // v1418: does the previous real frame's depth show a surface at P carried by R into that frame's camera? 1 yes, 0 no, -1 outside that
 // image. Yes: P's distance there within 0.5 % + 3 mm of one of the 2 x 2 texels around it, or within their range where they lie on one
 // smooth surface (a slope between texels), never across an edge.
@@ -335,6 +375,23 @@ float3 TorsoPast(float3 P) {
     const float h=dot(P-bodyAxis.xyz,bodyUp.xyz),span=torsoLean.z-torsoLean.y;
     return lerp(torsoPastP.xyz,torsoPastN.xyz,span>.05?saturate((h-torsoLean.y)/span):1);
 }
+// 2026-11-29: P within one of this hand's bones: the palm (the wrist to each finger's first joint, 2.8 cm; to the thumb's, 2 cm) or a
+// finger (1.5 cm). Joints: [0] wrist, then 3 per digit (thumb, index, medium, ring, pinky); a joint at the origin is missing.
+bool HandBone(int side,float3 P) {
+    const int b=side*16; const float3 w=handJoint[b].xyz;
+    if(dot(P-w,P-w)>.09) return false;   // nothing of the hand is 30 cm from its wrist
+    [loop] for(int f=0;f<5;++f) {
+        float3 a=w;
+        [loop] for(int k=0;k<3;++k) {
+            const float3 c=handJoint[b+1+3*f+k].xyz; if(dot(c,c)<1e-8) break;
+            const float r=k==0?(f==0?.02:.028):.015;
+            const float3 ab=c-a; const float u=saturate(dot(P-a,ab)/max(dot(ab,ab),1e-8));
+            if(distance(P,a+u*ab)<=r) return true;
+            a=c;
+        }
+    }
+    return false;
+}
 // 2026-11-29: P on the forearm from this palm to its elbow (a capsule of 6.5 cm; no forearm under 15 cm)
 bool ForearmHas(float4 palm,float4 elb,float3 P) {
     const float3 a=elb.xyz-palm.xyz; const float L2=dot(a,a); if(L2<.0225) return false;
@@ -350,6 +407,9 @@ uint ClassOf(uint2 t,float3 P) {
     if(heldBy<0) heldBy=FarHand(P,d0,d1);
     if(heldBy==0) return 1u|TINT;
     if(heldBy==1) return 2u|TINT;
+    // 2026-11-29: the drawn hand's own skeleton (SpacewarpParams::hand_joint): its palm and finger bones are the hand, whatever their past
+    if(flags.x!=0u && handSkel.x>0 && HandBone(0,P)) return 1u;
+    if(flags.y!=0u && handSkel.y>0 && HandBone(1,P)) return 2u;
     // v1534 (user: "spacewarp makes a lot of artifacts around the hand when I take items from the pouch"; Fable 5.2): a palm's outer shell (past
     // its inner 12 cm) no longer hides the player's body: the coat and the thigh under a hand at the belt took the hand's step (a bubble up to
     // 44 cm wide at the hip). In the shell a leg or torso point is the body's when the previous real frame shows it where the BODY's own last
@@ -403,13 +463,18 @@ uint ClassOf(uint2 t,float3 P) {
     if(prevFlags.x!=0u && carryTerms.z>0) {
         const float r=length(P);
         // 2026-11-29 (Fable 5.2, truth: a swinging hand 0.6 m out was class 3 while walking): not within a drawn palm's reach (opts.y)
-        const bool handReach=opts.y>0 && ((in0 && flags.x!=0u) || (in1 && flags.y!=0u));
+        // 2026-11-29 (Fable 5.2; D2 class map: a sweeping hand's interior overlapped its own previous place, passed the carried test and
+        // stood still as class 3): the hand's core (inner 12 cm) always stays the hand's; its shell only where the hand's own last step
+        // explains the texel (handCarries), so a carried body beside a hand keeps the carry rule
+        const bool handReach=opts.y>0 && ((in0 && flags.x!=0u && (d0<=.12 || handCarries)) || (in1 && flags.y!=0u && (d1<=.12 || handCarries)));
         if(r>=C.w && r<carryTerms.x && !handReach && PrevShows(PR,P,carryTerms.y*r)==1 && PrevShows(PW,P,0)!=1) return flags.z!=0u?3u:0u;
     }
     // without a rig mask (true stereo): what lies within a drawn palm's reach, or nearer than C.w metres, is the player's rig
     // v1438: scenery in a palm's outer shell (past the inner 12 cm) stays (StillBesideHand)
     const bool beside0=d0<=palm0.w && d0>.12 && StillBesideHand(0,P,d0,true),beside1=d1<=palm1.w && d1>.12 && StillBesideHand(1,P,d1,true);
-    const bool nearRig=C.w>0 && (length(P)<C.w || (d0<=palm0.w && !beside0) || (d1<=palm1.w && !beside1));
+    // 2026-11-29: near scenery (SpacewarpParams::near_scenery): still in the world and not carried by the play space's step
+    const bool nearScenery=temporal.y>0 && prevFlags.x!=0u && carryTerms.z>0 && length(P)<C.w && PrevShows(PW,P,0)==1 && PrevShows(PR,P,carryTerms.y*length(P))!=1;
+    const bool nearRig=C.w>0 && ((length(P)<C.w && !nearScenery) || (d0<=palm0.w && !beside0) || (d1<=palm1.w && !beside1));
     const uint rig=(flags.w&2u)?rigTex[t]:(nearRig?1u:0u);
     if(rig!=0u) {
         if(flags.x!=0u && d0<=palm0.w && d0<=d1 && !beside0) return 1u;
@@ -607,20 +672,106 @@ bool Seen(float3 Pk,out uint2 tt) {
 }
 // v1429: Catmull-Rom from 5 bilinear taps (the corner taps dropped, weights renormalised), clamped to the 2x2 texels around the point
 // (no ringing or halo at an edge). uv in 0..1 of the colour image.
-float3 SharpSample(float2 uv) {
-    uint w,h;colourTex.GetDimensions(w,h);const float2 size=float2(w,h);
+float3 SharpSampleTex(Texture2D<float4> tex,float2 uv) {
+    uint w,h;tex.GetDimensions(w,h);const float2 size=float2(w,h);
     const float2 pos=uv*size,t1=floor(pos-.5)+.5,f=pos-t1;
     const float2 w0=f*(-.5+f*(1-.5*f)),w1=1+f*f*(-2.5+1.5*f),w2=f*(.5+f*(2-1.5*f)),w3=f*f*(-.5+.5*f);
     const float2 w12=w1+w2,t12=(t1+w2/w12)/size,t0=(t1-1)/size,t3=(t1+2)/size;
-    float3 c=colourTex.SampleLevel(linearClamp,float2(t0.x,t12.y),0).rgb*(w0.x*w12.y)
-            +colourTex.SampleLevel(linearClamp,float2(t12.x,t0.y),0).rgb*(w12.x*w0.y)
-            +colourTex.SampleLevel(linearClamp,t12,0).rgb*(w12.x*w12.y)
-            +colourTex.SampleLevel(linearClamp,float2(t3.x,t12.y),0).rgb*(w3.x*w12.y)
-            +colourTex.SampleLevel(linearClamp,float2(t12.x,t3.y),0).rgb*(w12.x*w3.y);
+    float3 c=tex.SampleLevel(linearClamp,float2(t0.x,t12.y),0).rgb*(w0.x*w12.y)
+            +tex.SampleLevel(linearClamp,float2(t12.x,t0.y),0).rgb*(w12.x*w0.y)
+            +tex.SampleLevel(linearClamp,t12,0).rgb*(w12.x*w12.y)
+            +tex.SampleLevel(linearClamp,float2(t3.x,t12.y),0).rgb*(w3.x*w12.y)
+            +tex.SampleLevel(linearClamp,float2(t12.x,t3.y),0).rgb*(w12.x*w3.y);
     c/=(w0.x*w12.y+w12.x*w0.y+w12.x*w12.y+w3.x*w12.y+w12.x*w3.y);
     const int2 b=clamp(int2(floor(pos-.5)),int2(0,0),int2(size)-2);
-    const float3 a00=colourTex.Load(int3(b,0)).rgb,a10=colourTex.Load(int3(b+int2(1,0),0)).rgb,a01=colourTex.Load(int3(b+int2(0,1),0)).rgb,a11=colourTex.Load(int3(b+int2(1,1),0)).rgb;
+    const float3 a00=tex.Load(int3(b,0)).rgb,a10=tex.Load(int3(b+int2(1,0),0)).rgb,a01=tex.Load(int3(b+int2(0,1),0)).rgb,a11=tex.Load(int3(b+int2(1,1),0)).rgb;
     return clamp(c,min(min(a00,a10),min(a01,a11)),max(max(a00,a10),max(a01,a11)));
+}
+float3 SharpSample(float2 uv) {return SharpSampleTex(colourTex,uv);}
+// 2026-11-29 (stereo fill, SpacewarpParams::stereo_fill): the other eye's distance along its own view to the surface it shows at its image
+// point s (1e30: none, sky)
+float3 MulOCT(float3 v) {return OCM[0].xyz*v.x+OCM[1].xyz*v.y+OCM[2].xyz*v.z;}
+float OtherAhead(float2 s) {
+    const float d=otherDepthTex[min(uint2(max(s,0)*otherTerms.zw),uint2(otherTerms.zw)-1)]; return d<=1e-7?1e30:otherTerms.y/(d+otherTerms.x);
+}
+// The pixel's ray (source camera coordinates: C + dir z - dSeed, z ahead of the target camera; dSeed: the hole's background seed's own
+// displacement, 0 for still scenery) marched in even disparity steps from just behind what this eye's image shows on that ray (zOcc, the
+// occluder that hid the hole; else half the seed's depth) to max(3 zSeed, zSeed + 2 m), through the other eye's depth: each step from free
+// space (in front of the other eye's surface) into it is bisected; the surface met there must be one the other eye shows (within 2 % + 1 cm
+// of its depth), lie inside its colour image, not beside a nearer edge there (its colour filter would bleed that edge in) and not within a
+// drawn palm's reach or a weapon body (the moving hand itself, seen from the side). A refused crossing does not end the march (Fable 5.2:
+// the ray can pass behind a finger in the other eye and meet a wall it does show). The colour is the other eye's, through its colour camera.
+float OtherAheadT(int2 t) {
+    const float d=otherDepthTex[clamp(t,int2(0,0),int2(otherTerms.zw)-1)]; return d<=1e-7?1e30:otherTerms.y/(d+otherTerms.x);
+}
+bool StereoAccept(float3 Xs,float3 X,out float3 rgb) {
+    rgb=0; float2 sh; if(!ToImage(otherTan,X,sh) || any(sh<0) || any(sh>=1)) return false;
+    const int2 ti=int2(sh*otherTerms.zw); const float a=OtherAheadT(ti); if(!(abs(a+X.z)<=.02*a+.01)) return false;
+    const int2 nb[4]={int2(1,0),int2(-1,0),int2(0,1),int2(0,-1)};   // the colour filter reaches ~1.5 display px: one depth texel
+    [unroll] for(int j=0;j<4;++j) if(OtherAheadT(ti+nb[j])<.95*a-.005) return false;
+    if((flags.x!=0u && palm0.w>0 && distance(Xs,palm0.xyz)<palm0.w) || (flags.y!=0u && palm1.w>0 && distance(Xs,palm1.xyz)<palm1.w) || WeaponHand(Xs)>=0) return false;
+    float2 c; if(!ToImage(otherColourTan,MulOCT(X),c) || any(c<0) || any(c>=1)) return false;
+    rgb=SharpSampleTex(otherColourTex,c); return true;
+}
+bool StereoFill(float2 uv,float zSeed,float zOcc,float3 dSeed,out float3 rgb) {
+    rgb=0; if(otherTerms.z<=0 || !(zSeed>0) || zSeed>1e4) return false;
+    const float3 dir=MulM(Ray(dstTan,uv)),o=C.xyz-dSeed;
+    const float z0=zOcc>0 && zOcc<.9*zSeed?1.03*zOcc+.02:max(.1,.5*zSeed),z1=max(3*zSeed,zSeed+2);
+    if(!(z1>z0)) return false;
+    float prevS=0,prevZ=z0; bool have=false;
+    [loop] for(int k=0;k<=24;++k) {
+        const float z=1/lerp(1/z0,1/z1,float(k)/24); const float3 Xo=Rigid(OS,o+dir*z); float2 so;
+        if(!ToImage(otherTan,Xo,so) || any(so<0) || any(so>=1)) {have=false;continue;}
+        const float s=OtherAhead(so)+Xo.z;   // > 0: the point lies in front of the other eye's surface (free space)
+        if(have && prevS>0 && s<=0) {
+            float lo=prevZ,hi=z;
+            [loop] for(int b=0;b<6;++b) {
+                const float m=.5*(lo+hi); const float3 Xm=Rigid(OS,o+dir*m); float2 sm;
+                if(ToImage(otherTan,Xm,sm) && OtherAhead(saturate(sm))+Xm.z>0) lo=m; else hi=m;
+            }
+            if(StereoAccept(o+dir*hi,Rigid(OS,o+dir*hi),rgb)) return true;
+        }
+        prevS=s; prevZ=z; have=true;
+    }
+    return false;
+}
+// 2026-11-29 (temporal fill, SpacewarpParams::temporal_fill): StereoFill's march through this eye's previous real frame (PW: source camera
+// -> that frame's camera). Refused: the hands and what they hold, and the player's own body (all moved since that frame).
+float PrevAheadT(int2 t) {
+    const float d=prevDepth[clamp(t,int2(0,0),int2(prevGrid.xy)-1)]; return d<=1e-7?1e30:prevTerms.y/(d+prevTerms.x);
+}
+bool TemporalAccept(float3 Xs,float3 X,out float3 rgb) {
+    rgb=0; float2 sh; if(!ToImage(prevTan,X,sh) || any(sh<0) || any(sh>=1)) return false;
+    const int2 ti=int2(sh*prevGrid.xy); const float a=PrevAheadT(ti); if(!(abs(a+X.z)<=.02*a+.01)) return false;
+    const int2 nb[4]={int2(1,0),int2(-1,0),int2(0,1),int2(0,-1)};
+    [unroll] for(int j=0;j<4;++j) if(PrevAheadT(ti+nb[j])<.95*a-.005) return false;
+    if((flags.x!=0u && palm0.w>0 && distance(Xs,palm0.xyz)<palm0.w) || (flags.y!=0u && palm1.w>0 && distance(Xs,palm1.xyz)<palm1.w) || WeaponHand(Xs)>=0) return false;
+    if(bodyUp.w>0) {const float3 q=Xs-bodyAxis.xyz; const float hh=dot(q,bodyUp.xyz); const float3 hor=q-hh*bodyUp.xyz; if(hh>body.y && hh<body.z && dot(hor,hor)<body.x*body.x) return false;}
+    {float3 lm,lb; if(legs.x>0 && LegStep(Xs,lm,lb)) return false;}
+    float2 c; if(!ToImage(prevColourTan,PCM[0].xyz*X.x+PCM[1].xyz*X.y+PCM[2].xyz*X.z,c) || any(c<0) || any(c>=1)) return false;
+    rgb=SharpSampleTex(prevColourTex,c); return true;
+}
+bool TemporalFill(float2 uv,float zSeed,float zOcc,float3 dSeed,out float3 rgb) {
+    rgb=0; if(temporal.x<=0 || prevFlags.x==0u || !(zSeed>0) || zSeed>1e4) return false;
+    const float3 dir=MulM(Ray(dstTan,uv)),o=C.xyz-dSeed;
+    const float z0=zOcc>0 && zOcc<.9*zSeed?1.03*zOcc+.02:max(.1,.5*zSeed),z1=max(3*zSeed,zSeed+2);
+    if(!(z1>z0)) return false;
+    float prevS=0,prevZ=z0; bool have=false;
+    [loop] for(int k=0;k<=24;++k) {
+        const float z=1/lerp(1/z0,1/z1,float(k)/24); const float3 Xp=Rigid(PW,o+dir*z); float2 sp;
+        if(!ToImage(prevTan,Xp,sp) || any(sp<0) || any(sp>=1)) {have=false;continue;}
+        const float s=PrevAheadT(int2(sp*prevGrid.xy))+Xp.z;
+        if(have && prevS>0 && s<=0) {
+            float lo=prevZ,hi=z;
+            [loop] for(int b=0;b<6;++b) {
+                const float m=.5*(lo+hi); const float3 Xm=Rigid(PW,o+dir*m); float2 sm;
+                if(ToImage(prevTan,Xm,sm) && PrevAheadT(int2(saturate(sm)*prevGrid.xy))+Xm.z>0) lo=m; else hi=m;
+            }
+            if(TemporalAccept(o+dir*hi,Rigid(PW,o+dir*hi),rgb)) return true;
+        }
+        prevS=s; prevZ=z; have=true;
+    }
+    return false;
 }
 // v1424: a grid cell's texel colour (linear light) through the colour camera: a surface texel at its point, a sky texel in its direction
 float3 TexelColour(uint idx) {
@@ -670,6 +821,8 @@ bool Uncovered(uint2 cell,uint seed,out float3 rgb) {
     }
     blendOut[p]=float4(sum/n,c0.w);
 }
+)HLSL"
+R"HLSL(  // (split: MSVC caps one string literal at 16 KB)
 // 2026-11-29 (plan 3.4, backward gather; build/spacewarp-edge-gather): a pixel whose 3x3 cells hold more than one drawn surface (another
 // class, or a depth step over 5 %) is a silhouette: the cell grid alone puts its edge on whole render cells, a step the real frame's
 // anti-aliased edge does not have. Each candidate surface, nearest first (at most 3), back-projects the pixel's ray at its own depth through
@@ -708,6 +861,7 @@ float4 Resolve(Vertex v) : SV_TARGET {
     // agrees within 2 %: also in a filled cell on a magnified surface, if its seed did not move); else the texel's own point (a hole behind something that moved
     // shows its background seed, never the foreground in front of it). Then looked up in the colour image through its own camera.
     float3 P;bool tint=false,blended=false;float2 inward=0;float3 blend=0;uint tintClass=0u;
+    bool stereo=false;float3 stereoRgb=0;   // 2026-11-29: a real pixel from the other eye (StereoFill)
     if(idx==EMPTY || (idx&SKY)) {
         P=MulM(Ray(dstTan,uv));
         // v1424: a sky cell whose direction the source shows covered by something that moved (or by a rim) shows its own sky texel instead:
@@ -717,7 +871,12 @@ float4 Resolve(Vertex v) : SV_TARGET {
             const uint w0=wordTex[min(uint2(s0*grid.xy),uint2(grid.xy)-1)];
             if((w0&CLASS)!=SKYCLASS || (w0&RIM)!=0u) P=Ray(srcTan,TexelUv(idx));
         }
-        if(opts.x>0) {float3 Pg; if(Gather(uv,cell,Pg)) P=Pg;}   // Fable 5.2: a surface's exact edge into sky or an empty cell
+        bool gathered=false;
+        if(opts.x>0) {float3 Pg; if(Gather(uv,cell,Pg)) {P=Pg;gathered=true;}}   // Fable 5.2: a surface's exact edge into sky or an empty cell
+        if(!gathered && idx==EMPTY) {   // 2026-11-29: nothing reached the cell (a very wide hole, the image's edge): the other eye, then this eye's previous frame
+            stereo=StereoFill(uv,2,0,0,stereoRgb);
+            if(!stereo) stereo=TemporalFill(uv,2,0,0,stereoRgb);
+        }
     } else {
         const uint i=idx&INDEX; const uint2 t=uint2(i%uint(grid.x),i/uint(grid.x)); const float3 Ps=SourcePoint(t); const uint w=wordTex[t];
         if(step.w!=0u) {tint=(w&TINT)!=0u;tintClass=w&CLASS;}
@@ -731,15 +890,21 @@ float4 Resolve(Vertex v) : SV_TARGET {
             else if(idx&FILLED) use=all(d==0) && all(Disp(wt,tt,SourcePoint(tt))==0);
         }
         P=use?Pk:Ps;
-        if(!use && (idx&FILLED) && step.x!=0u) {const float4 b=blendTex[cell];if(b.w>0) {blended=true;blend=b.rgb;}}  // v1424: not one seed's streak (Blend)
+        if(!use && (idx&FILLED)) {   // 2026-11-29: the other eye shows what this one cannot; zOcc: what this eye shows on that ray (the occluder)
+            float zOcc=0; float2 so; if(ToImage(srcTan,Pk,so) && all(so>=0) && all(so<1)) {const float dd=depthTex[min(uint2(max(so*grid.xy+depthJitter.xy,0)),uint2(grid.xy)-1)]; if(dd>1e-7) zOcc=Ahead(dd);}
+            stereo=StereoFill(uv,Z(depthIn[cell]),zOcc,d,stereoRgb);
+            if(!stereo) stereo=TemporalFill(uv,Z(depthIn[cell]),zOcc,d,stereoRgb);   // 2026-11-29: then this eye's previous real frame
+        }
+        if(!stereo && !use && (idx&FILLED) && step.x!=0u) {const float4 b=blendTex[cell];if(b.w>0) {blended=true;blend=b.rgb;}}  // v1424: not one seed's streak (Blend)
         // v1424: a moving surface's edge texel shows the colour 1.5 texels further in, not the background it was drawn over
         if(!(idx&FILLED) && (w&FGEDGE)) {const float a=float((w>>6)&7u)*.78539816;inward=float2(cos(a),sin(a))*1.5;}
-        if(opts.x>0) {float3 Pg; if(Gather(uv,cell,Pg)) {P=Pg;inward=0;blended=false;}}  // 2026-11-29: exact silhouettes
+        if(opts.x>0) {float3 Pg; if(Gather(uv,cell,Pg)) {P=Pg;inward=0;blended=false;stereo=false;}}  // 2026-11-29: exact silhouettes
     }
     float2 s; if(!ToImage(colourTan,MulCT(P),s)) s=uv;
     s+=inward*grid.zw*float2((srcTan.y-srcTan.x)/(colourTan.y-colourTan.x),(srcTan.w-srcTan.z)/(colourTan.w-colourTan.z));
     float3 rgb;  // v1429 (an if, not a ternary: HLSL evaluates both sides of ?:)
-    if(blended) rgb=blend;
+    if(stereo) rgb=stereoRgb;
+    else if(blended) rgb=blend;
     else if(misc.y>0) rgb=SharpSample(saturate(s));
     else rgb=colourTex.SampleLevel(linearClamp,saturate(s),0).rgb;
     if(step.w==2u) {  // v1432 diagnostics: the class of the texel each pixel came from
@@ -820,7 +985,23 @@ inline bool SpacewarpPass::run(ID3D11DeviceContext* c,const SpacewarpInputs& in,
     }
     f4(k.C,p.c[0],p.c[1],p.c[2],in.rig?0:p.rig_near);f4(k.palm0,p.palm[0][0],p.palm[0][1],p.palm[0][2],p.palm[0][3]);f4(k.elb0,p.elbow_at[0][0],p.elbow_at[0][1],p.elbow_at[0][2],p.elbow_at[0][3]);f4(k.elb1,p.elbow_at[1][0],p.elbow_at[1][1],p.elbow_at[1][2],p.elbow_at[1][3]);f4(k.palm1,p.palm[1][0],p.palm[1][1],p.palm[1][2],p.palm[1][3]);
     k.flags[0]=p.hand_on[0];k.flags[1]=p.hand_on[1];k.flags[2]=p.rest_on;k.flags[3]=(in.motion?1u:0u)|(in.rig?2u:0u);
-    f4(k.out,out_width,out_height,1.0/out_width,1.0/out_height);f4(k.jitter,p.depth_jitter[0],p.depth_jitter[1],0,0);f4(k.opts,p.edge_gather?1:0,p.carry_fix?1:0,p.forearm?1:0,p.arm_segments?1:0);k.step[0]=p.soft_edges?1u:0u;f4(k.misc,p.mover_cap,p.sharp_resample?1:0,p.crack_reach,p.hand_scenery?1:0);
+    f4(k.out,out_width,out_height,1.0/out_width,1.0/out_height);f4(k.jitter,p.depth_jitter[0],p.depth_jitter[1],0,0);f4(k.opts,p.edge_gather?1:0,p.carry_fix?1:0,p.forearm?1:0,p.arm_segments?1:0);
+    k.temporal[1]=p.near_scenery && p.prev_on && p.carry_on?1.f:0.f;   // 2026-11-29 near scenery
+    if(p.temporal_fill && in.prev_colour && p.prev_on && in.prev_depth && in.prev_width && in.prev_height) {   // 2026-11-29 temporal fill (needs the previous frame's depth: prev_on)
+        k.temporal[0]=1;
+        for(int i=0;i<3;++i) f4(k.PCM[i],p.prev_colour_m[i*3],p.prev_colour_m[i*3+1],p.prev_colour_m[i*3+2],0);
+        f4(k.prev_colour_tan,p.prev_colour_tan[0],p.prev_colour_tan[1],p.prev_colour_tan[2],p.prev_colour_tan[3]);
+    }
+    for(unsigned side=0;side<2;++side) if(p.hand_joints_on[side]) {   // 2026-11-29: the hands' skeletons
+        k.hand_skel[side]=1;
+        for(unsigned j=0;j<16;++j) f4(k.hand_joint[side*16+j],p.hand_joint[side][j][0],p.hand_joint[side][j][1],p.hand_joint[side][j][2],0);
+    }
+    if(p.stereo_fill && in.other_colour && in.other_depth && in.other_width && in.other_height) {   // 2026-11-29 stereo fill
+        for(int i=0;i<3;++i) {f4(k.OS[i],p.other_from_source.r[i*3],p.other_from_source.r[i*3+1],p.other_from_source.r[i*3+2],p.other_from_source.t[i]);
+                              f4(k.OCM[i],p.other_colour_m[i*3],p.other_colour_m[i*3+1],p.other_colour_m[i*3+2],0);}
+        f4(k.other_tan,p.other_tan[0],p.other_tan[1],p.other_tan[2],p.other_tan[3]);f4(k.other_terms,p.other_m10,p.other_m11,in.other_width,in.other_height);
+        f4(k.other_colour_tan,p.other_colour_tan[0],p.other_colour_tan[1],p.other_colour_tan[2],p.other_colour_tan[3]);
+    }k.step[0]=p.soft_edges?1u:0u;f4(k.misc,p.mover_cap,p.sharp_resample?1:0,p.crack_reach,p.hand_scenery?1:0);
     k.step[2]=p.encode_srgb?1u:0u;k.step[3]=p.debug_tint_classes?2u:p.debug_tint_held?1u:0u;
     if(p.body_on) {f4(k.body_up,p.body_up[0],p.body_up[1],p.body_up[2],1);f4(k.body,p.body_radius,p.body_floor,p.body_top,p.body_cap);  // v1432
                    f4(k.body_axis,p.body_axis[0],p.body_axis[1],p.body_axis[2],0);
@@ -912,9 +1093,10 @@ inline bool SpacewarpPass::run(ID3D11DeviceContext* c,const SpacewarpInputs& in,
     c->VSSetShader(vs_.Get(),nullptr,0);c->PSSetShader(resolve_.Get(),nullptr,0);
     ID3D11ShaderResourceView* ps[11]{in.depth,in.motion,in.rig,in.colour,depth_[side].s.Get(),index_[side].s.Get(),previous[0],word_[1].s.Get(),nullptr,blend_.s.Get(),disp_.s.Get()};
     c->PSSetShaderResources(0,11,ps);
+    {ID3D11ShaderResourceView* other[3]{k.other_terms[2]>0?in.other_colour:nullptr,k.other_terms[2]>0?in.other_depth:nullptr,k.temporal[0]>0?in.prev_colour:nullptr};c->PSSetShaderResources(12,3,other);}   // 2026-11-29
     ID3D11SamplerState* samplers[]{linear_.Get()};c->PSSetSamplers(0,1,samplers);
     c->Draw(3,0);
-    ID3D11ShaderResourceView* nones[11]{};c->PSSetShaderResources(0,11,nones);
+    ID3D11ShaderResourceView* nones[15]{};c->PSSetShaderResources(0,15,nones);
     ++passes;return true;
 }
 } // namespace d2vr

@@ -47,8 +47,23 @@ int main() {
         std::sort(ms.begin(),ms.end());
         std::printf("%-28s median %.3f ms  p90 %.3f ms (one eye, %u runs)\n",name,ms[ms.size()/2],ms[ms.size()*9/10],static_cast<unsigned>(ms.size()));
     };
-    d2vr::SpacewarpParams base{};time_case("edge gather off",base);
+    d2vr::SpacewarpParams base{};
+    for(int warm=0;warm<4;++warm) time_case("(warm-up: GPU clocks)",base);   // 2026-11-29: the first cases ran at a low boost clock
+    time_case("edge gather off",base);
     d2vr::SpacewarpParams gather{};gather.edge_gather=true;time_case("edge gather on",gather);
     d2vr::SpacewarpParams all{};all.edge_gather=true;all.carry_fix=true;all.forearm=true;time_case("gather + carry fix + forearm",all);
+    // 2026-11-29 (v1545 defaults): the hand skeleton, then the hole fills - the other eye's image (6.4 cm to the right, the same pictures)
+    // and this eye's previous real frame (the same pictures): their marches run only where a texel is empty or refused
+    d2vr::SpacewarpParams skel=all;skel.hand_joints_on={true,false};
+    for(unsigned j=0;j<16;++j) skel.hand_joint[0][j]={-.15+.01*(j%4),-.4+.01*(j/4),-.5};
+    time_case("+ hand skeleton",skel);
+    in.other_colour=cs.Get();in.other_depth=ds.Get();in.other_width=W;in.other_height=H;
+    d2vr::SpacewarpParams stereo=skel;stereo.stereo_fill=true;stereo.other_from_source.t={-.064,0,0};
+    stereo.other_tan=stereo.other_colour_tan={-1,1,1,-1};stereo.other_m10=0;stereo.other_m11=1;
+    time_case("+ stereo fill",stereo);
+    in.prev_depth=ds.Get();in.prev_width=W;in.prev_height=H;in.prev_colour=cs.Get();
+    d2vr::SpacewarpParams temporal=stereo;temporal.prev_on=true;temporal.prev_tan=temporal.prev_colour_tan={-1,1,1,-1};temporal.prev_m10=0;temporal.prev_m11=1;
+    temporal.carry_on=true;temporal.temporal_fill=true;temporal.near_scenery=true;
+    time_case("+ temporal fill + near scenery",temporal);
     return 0;
 }

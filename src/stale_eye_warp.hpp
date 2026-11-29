@@ -14,6 +14,7 @@
 #define NOMINMAX
 #endif
 #include "shader_cache.hpp"
+#include "game_clock.hpp"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -80,7 +81,14 @@ inline std::optional<std::array<double,2>> warp_point(const WarpMatrix& h,double
 // drawn_bits (v1534): hands drawn off their controller this frame (a weapon grip's steadying filter, the gun's recoil kick, the clamp at a wall):
 // spacewarp moves them by their drawn grip's own step, not the controller's (game_xr.hpp)
 struct WarpCamera {WorldTrackedPose pose{};double m10{},m11{};std::array<WorldTrackedPose,2> hands{};unsigned hand_bits{};std::array<Vec3,2> palms{};unsigned drawn_bits{};
-    std::array<Vec3,2> elbows{};unsigned elbow_bits{};};   // 2026-11-29: the drawn elbows (spacewarp arm segments)
+    std::array<Vec3,2> elbows{};unsigned elbow_bits{};   // 2026-11-29: the drawn elbows (spacewarp arm segments)
+    GameClock clock{};   // 2026-11-29: the game time of the frame's world (game_clock.hpp; spacewarp locomotion)
+    // 2026-11-29: how far the reach clamp held each drawn hand short of its controller this frame (metres, 0: within reach). Such a hand
+    // rides the shoulder: its next step is its own drawn step, not the controller's (GameXr hand-step blend)
+    std::array<float,2> reach_over{};
+    // 2026-11-29: each drawn hand's skeleton as its image draws it (world): wrist, then thumb 01/02/end and index, medium, ring, pinky
+    // 01/03/end (spacewarp hand ownership, SpacewarpParams::hand_joint); bit per side
+    std::array<std::array<Vec3,16>,2> hand_joints{};unsigned hand_joint_bits{};};
 // v802: did the drawn hands hold still (in the world) from the kept frame's Setup to the target's? Then what is within reach (the hands,
 // what they hold, the body) may show from the kept image. A hand drawn in only one of the frames counts as moved.
 // v803: how far the drawn hands moved (metres) and turned (degrees) at most between the two Setups; infinite when a hand is drawn in

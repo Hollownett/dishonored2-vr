@@ -49,5 +49,16 @@ int main() {
         const auto right=c.apply({1,0,0}),back=c.apply({0,0,1});  // camera x (right) and z (back) in the world, offset by the position
         check(std::abs(right[0]-2)<1e-12 && std::abs(back[1]-1)<1e-12,"world camera: right = -left, back = -forward");
     }
+    {   // 2026-11-29: the hand-step blend's least-squares weight (spacewarp_blend_terms): the truth at the drawn repeat -> 0, at the
+        // controller's step -> 1, halfway along a translation -> 0.5; half a turn on the controller, weighed at a blade tip too -> about 0.5
+        const SwRigid A=make(0,0,{.1,1.2,-.4}),B=make(0,0,{.13,1.21,-.38}),H=make(0,0,{.115,1.205,-.39}),Bt=make(9,0,{.1,1.2,-.4});
+        const std::array<double,3> tip{0,0,-.6};
+        const auto w=[](std::pair<double,double> s) {return s.first/s.second;};
+        check(std::abs(w(spacewarp_blend_terms(A,B,A,nullptr)))<1e-12,"blend: truth at the drawn repeat -> w 0");
+        check(std::abs(w(spacewarp_blend_terms(A,B,B,nullptr))-1)<1e-12,"blend: truth at the controller -> w 1");
+        check(std::abs(w(spacewarp_blend_terms(A,B,H,nullptr))-.5)<1e-12,"blend: truth halfway -> w 0.5");
+        const auto tw=w(spacewarp_blend_terms(A,Bt,A*(A.inverse()*Bt).power(.5),&tip));
+        check(std::abs(tw-.5)<.01,"blend: half a 9 degree turn with a blade tip -> w 0.5 ("+std::to_string(tw)+")");
+    }
     std::printf("%s\n",failures?"FAILED":"all passed");return failures?1:0;
 }

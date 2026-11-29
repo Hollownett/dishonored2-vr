@@ -27,7 +27,7 @@ struct Scene {
 };
 struct Image {std::vector<unsigned char> rgba;unsigned char r(unsigned x,unsigned y) const {return rgba[(y*N+x)*4];} unsigned char b(unsigned x,unsigned y) const {return rgba[(y*N+x)*4+2];}};
 
-static Image run(ID3D11Device* device,ID3D11DeviceContext* context,d2vr::SpacewarpPass& pass,const Scene& scene,d2vr::SpacewarpParams p) {
+static Image run(ID3D11Device* device,ID3D11DeviceContext* context,d2vr::SpacewarpPass& pass,const Scene& scene,d2vr::SpacewarpParams p,const Scene* other=nullptr,const Scene* prevs=nullptr) {
     const auto texture=[&](DXGI_FORMAT format,const void* data,unsigned bpp,UINT bind) {
         D3D11_TEXTURE2D_DESC d{};d.Width=d.Height=N;d.MipLevels=d.ArraySize=1;d.Format=format;d.SampleDesc.Count=1;d.BindFlags=bind;
         D3D11_SUBRESOURCE_DATA s{data,N*bpp,0};ComPtr<ID3D11Texture2D> t;require(SUCCEEDED(device->CreateTexture2D(&d,data?&s:nullptr,&t)),"texture");return t;
@@ -57,7 +57,31 @@ static Image run(ID3D11Device* device,ID3D11DeviceContext* context,d2vr::Spacewa
         const auto pt=texture(DXGI_FORMAT_R32_FLOAT,previous.data(),4,D3D11_BIND_SHADER_RESOURCE);ps=srv(pt.Get());
         in.prev_depth=ps.Get();in.prev_width=in.prev_height=N;
     }
+    ComPtr<ID3D11ShaderResourceView> ocs,ods;   // 2026-11-29 stereo fill: the other eye's colour and depth (its own scene)
+    if(other) {
+        std::vector<unsigned char> oc(N*N*4);std::vector<float> od(N*N);
+        for(unsigned y=0;y<N;++y) for(unsigned x=0;x<N;++x) {
+            const unsigned i=y*N+x;const float d=other->distance(x,y);od[i]=d>0?1/d:0;
+            oc[i*4]=static_cast<unsigned char>(other->motion?static_cast<unsigned>(other->motion(x,y)[0]):x*4);oc[i*4+1]=static_cast<unsigned char>(y*4);
+            oc[i*4+2]=other->blue?other->blue(x,y):other->object(x,y)?255:0;oc[i*4+3]=255;
+        }
+        const auto oct=texture(DXGI_FORMAT_R8G8B8A8_UNORM,oc.data(),4,D3D11_BIND_SHADER_RESOURCE),odt=texture(DXGI_FORMAT_R32_FLOAT,od.data(),4,D3D11_BIND_SHADER_RESOURCE);
+        ocs=srv(oct.Get());ods=srv(odt.Get());in.other_colour=ocs.Get();in.other_depth=ods.Get();in.other_width=in.other_height=N;
+    }
+    ComPtr<ID3D11ShaderResourceView> pcs,pds;   // 2026-11-29 temporal fill: the previous real frame's colour and depth (its own scene)
+    if(prevs) {
+        std::vector<unsigned char> pc(N*N*4);std::vector<float> pd(N*N);
+        for(unsigned y=0;y<N;++y) for(unsigned x=0;x<N;++x) {
+            const unsigned i=y*N+x;const float d=prevs->distance(x,y);pd[i]=d>0?1/d:0;
+            pc[i*4]=static_cast<unsigned char>(prevs->motion?static_cast<unsigned>(prevs->motion(x,y)[0]):x*4);pc[i*4+1]=static_cast<unsigned char>(y*4);
+            pc[i*4+2]=prevs->blue?prevs->blue(x,y):prevs->object(x,y)?255:0;pc[i*4+3]=255;
+        }
+        const auto pct=texture(DXGI_FORMAT_R8G8B8A8_UNORM,pc.data(),4,D3D11_BIND_SHADER_RESOURCE),pdt=texture(DXGI_FORMAT_R32_FLOAT,pd.data(),4,D3D11_BIND_SHADER_RESOURCE);
+        pcs=srv(pct.Get());pds=srv(pdt.Get());in.prev_colour=pcs.Get();in.prev_depth=pds.Get();in.prev_width=in.prev_height=N;
+    }
     p.source_tan=p.target_tan={-1,1,1,-1};p.m10=0;p.m11=1;
+    if(p.stereo_fill) {p.other_tan={-1,1,1,-1};p.other_m10=0;p.other_m11=1;p.other_colour_tan={-1,1,1,-1};}
+    if(p.temporal_fill) {p.prev_colour_tan={-1,1,1,-1};}
     require(pass.run(context,in,p,rtv.Get(),N,N),"pass.run");
     D3D11_TEXTURE2D_DESC d{};out->GetDesc(&d);d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
     ComPtr<ID3D11Texture2D> rb;require(SUCCEEDED(device->CreateTexture2D(&d,nullptr,&rb)),"readback");context->CopyResource(rb.Get(),out.Get());
@@ -222,6 +246,16 @@ int main() {
             check(img.b(16,31)>128 && img.b(21,31)<64,"carried: the shelf beside it, still in the world, stayed");
             d2vr::SpacewarpParams off=p;off.carry_on=false;const auto img0=run(device.Get(),context.Get(),pass,s,off);
             check(img0.b(41,31)>128 && img0.b(45,31)<64,"without the carried rule the box stays (v1422)");
+            // 11b. 2026-11-29 near scenery (D2 body runs: a door frame within rig_near slid with the player). The same scene at 0.4 m, inside
+            // rig_near: the world's 0.125 m step is 10 texels there. The shelf the previous frame shows still in the world stays; the carried
+            // box still moves with the rest motion.
+            Scene n=s;n.distance=[box](unsigned x,unsigned y) {return box(x,y,40,43,28,35) || box(x,y,14,19,28,35)?.4f:3.f;};
+            n.prev_distance=[box](unsigned x,unsigned y) {return box(x,y,40,43,28,35) || box(x,y,24,29,28,35)?.4f:3.f;};
+            d2vr::SpacewarpParams q=p;q.near_scenery=true;const auto near_on=run(device.Get(),context.Get(),pass,n,q);
+            check(near_on.b(16,31)>128 && near_on.b(26,31)<64,"near scenery: the shelf 0.4 m away, still in the world, stays (not the rig)");
+            check(near_on.b(51,31)>128 && near_on.b(41,31)<64,"near scenery: the carried box 0.4 m away still moves with the player (10 texels)");
+            q.near_scenery=false;const auto near_off=run(device.Get(),context.Get(),pass,n,q);
+            check(near_off.b(26,31)>128 && near_off.b(16,31)<64,"near scenery off: everything within rig_near slides with the player (the shelf too)");
         }
         {   // 12. v1424 (user, headset v1423: "around the hands, weapons, carried bodies and the player's own body a silhouette frame, a lot of
             // ghosting"): soft edges. The colour image's edges are soft (anti-aliasing, the upscaler, the depth's own jitter) while the depth's are
@@ -267,6 +301,90 @@ int main() {
             now_err/=24;old_err/=24;
             check(hand_left==0 && now_err<old_err*.95 && now_err<38,"uncovered strip (v1425: blended, then softened): the hidden striped wall, not the hand nor one seed's streak (off the truth by "+
                 std::to_string(static_cast<int>(now_err))+" levels; one seed's streak, soft edges off: "+std::to_string(static_cast<int>(old_err))+")");
+            // 14b. 2026-11-29 stereo fill: the other eye 0.375 m to the left (this lab's scale; a real eye pair is 6 cm apart at 0.4 m) sees the
+            // wall behind the hand's left edge: the hand there 12 texels right of this eye's, the wall 4. The uncovered strip shows the wall's
+            // real stripes from that eye. Its R marker is the world column's (this eye's x*4), so a wrong look-up shows as a wrong R too.
+            const auto other_scene=[&](double b) {
+                Scene o;const int hs=static_cast<int>(std::lround(32*b)),ws=static_cast<int>(std::lround(32*b/3));
+                const auto ohand=[hand,hs](unsigned x,unsigned y) {const int sx=static_cast<int>(x)-hs;return sx>=0 && hand(static_cast<unsigned>(sx),y);};
+                o.distance=[ohand](unsigned x,unsigned y) {return ohand(x,y)?1.f:3.f;};o.object=ohand;
+                o.blue=[ohand,ws](unsigned x,unsigned y)->unsigned char {const int sx=static_cast<int>(x)-ws;return ohand(x,y)?255:sx<0?0:((sx/2)%2?80:0);};
+                o.motion=[ohand,hs,ws](unsigned x,unsigned)->std::array<float,4> {return {static_cast<float>((static_cast<int>(x)-(ohand(x,0)?hs:ws))*4),0,0,0};};
+                return o;
+            };
+            d2vr::SpacewarpParams st=p;st.stereo_fill=true;st.other_from_source.t={.375,0,0};
+            const auto left_eye=other_scene(.375);const auto stereo=run(device.Get(),context.Get(),pass,s,st,&left_eye);
+            double st_err=0;int st_hand=0,st_marker=0;
+            for(unsigned y=27;y<33;++y) for(unsigned x=26;x<30;++x) {
+                st_err+=std::abs(stereo.b(x,y)-((x/2)%2?80:0));st_hand+=stereo.b(x,y)>128;st_marker=std::max(st_marker,std::abs(stereo.r(x,y)-static_cast<int>(x*4)));
+            }
+            st_err/=24;
+            check(st_hand==0 && st_err<6 && st_err<now_err*.5 && st_marker<=8,"stereo fill: the uncovered strip shows the other eye's real wall (off the truth by "+
+                std::to_string(static_cast<int>(st_err))+" levels, R marker "+std::to_string(st_marker)+"; blended "+std::to_string(static_cast<int>(now_err))+")");
+            // the other eye 0.1875 m to the right (the hand there 6 texels LEFT, the wall 2): its hand still covers the strip (wall columns 24..27
+            // behind hand columns 20..27): no fill from it (the hand's colour must not come back), the blend stays
+            d2vr::SpacewarpParams sr=p;sr.stereo_fill=true;sr.other_from_source.t={-.1875,0,0};
+            Scene right_eye;{const auto hs=-6,ws=-2;
+                const auto ohand=[hand,hs](unsigned x,unsigned y) {const int sx=static_cast<int>(x)-hs;return sx<static_cast<int>(N) && hand(static_cast<unsigned>(sx),y);};
+                right_eye.distance=[ohand](unsigned x,unsigned y) {return ohand(x,y)?1.f:3.f;};right_eye.object=ohand;
+                right_eye.blue=[ohand,ws](unsigned x,unsigned y)->unsigned char {const int sx=static_cast<int>(x)-ws;return ohand(x,y)?255:((sx/2)%2?80:0);};}
+            const auto blocked=run(device.Get(),context.Get(),pass,s,sr,&right_eye);
+            int bl_hand=0;double bl_err=0;
+            for(unsigned y=27;y<33;++y) for(unsigned x=26;x<30;++x) {bl_hand+=blocked.b(x,y)>128;bl_err+=std::abs(blocked.b(x,y)-((x/2)%2?80:0));}
+            bl_err/=24;
+            check(bl_hand==0 && std::abs(bl_err-now_err)<=2,"stereo fill: an other eye that does not see behind the hand gives nothing (no hand colour; the blend as before: "+
+                std::to_string(static_cast<int>(bl_err))+" vs "+std::to_string(static_cast<int>(now_err))+")");
+            // 14c. Fable 5.2: the occluder farther than half the hole's depth. The hand at 2 m in front of the wall at 3 m steps 4 texels right;
+            // the other eye 0.75 m to the left sees the wall behind the hand's left edge (hand +12 texels there, wall +8). A march starting at
+            // half the seed's depth (1.5 m) met the hand's own surface in the other eye and painted it into the hole; it now starts just
+            // behind what this eye shows on the ray (the hand, 2 m).
+            {
+                const auto hand2=[](unsigned x,unsigned y) {return x>=26 && x<34 && y>=26 && y<34;};
+                Scene s2;s2.distance=[hand2](unsigned x,unsigned y) {return hand2(x,y)?2.f:3.f;};s2.object=hand2;
+                s2.blue=[hand2](unsigned x,unsigned y)->unsigned char {return hand2(x,y)?255:(x/2)%2?80:0;};
+                d2vr::SpacewarpParams p2{};p2.hand_on={true,false};p2.hand[0].t={.25,0,0};p2.rig_near=.5;
+                p2.palm[0]={centre*2,-centre*2,-2,.45};p2.stereo_fill=true;p2.other_from_source.t={.75,0,0};
+                Scene o2;{const int hs=12,ws=8;
+                    const auto ohand=[hand2,hs](unsigned x,unsigned y) {const int sx=static_cast<int>(x)-hs;return sx>=0 && hand2(static_cast<unsigned>(sx),y);};
+                    o2.distance=[ohand](unsigned x,unsigned y) {return ohand(x,y)?2.f:3.f;};o2.object=ohand;
+                    o2.blue=[ohand,ws](unsigned x,unsigned y)->unsigned char {const int sx=static_cast<int>(x)-ws;return ohand(x,y)?255:sx<0?0:((sx/2)%2?80:0);};}
+                const auto img2=run(device.Get(),context.Get(),pass,s2,p2,&o2);
+                d2vr::SpacewarpParams p2off=p2;p2off.stereo_fill=false;const auto off2=run(device.Get(),context.Get(),pass,s2,p2off,&o2);
+                int h2off=0;for(unsigned y=27;y<33;++y) for(unsigned x=26;x<30;++x) h2off+=off2.b(x,y)>128;
+                std::printf("  14c row 30: stereo B");for(unsigned x=22;x<40;++x) std::printf(" %d",img2.b(x,30));std::puts("");
+                std::printf("  14c row 30: off    B");for(unsigned x=22;x<40;++x) std::printf(" %d",off2.b(x,30));std::printf("  (hand texels off: %d)",h2off);std::puts("");
+                int h2=0;double e2=0;
+                for(unsigned y=27;y<33;++y) for(unsigned x=26;x<30;++x) {h2+=img2.b(x,y)>128;e2+=std::abs(img2.b(x,y)-((x/2)%2?80:0));}
+                e2/=24;
+                double e2off=0;for(unsigned y=27;y<33;++y) for(unsigned x=26;x<30;++x) e2off+=std::abs(off2.b(x,y)-((x/2)%2?80:0));e2off/=24;
+                check(h2==0 && e2<.6*e2off,"stereo fill, occluder past half the hole's depth: the wall, not the hand seen again (hand texels "+std::to_string(h2)+", off by "+
+                    std::to_string(static_cast<int>(e2))+" levels; blend "+std::to_string(static_cast<int>(e2off))+"; the texel beside the other eye's silhouette stays blended)");
+            }
+        }
+        {   // 14d. 2026-11-29 temporal fill (truth runs, D2: walking forward, most of the generated frames' error was a band at the bottom edge the
+            // source never saw). A wall 2 m ahead, striped by height (B 0 / 80 every 1/16 m; R marks the height). The target camera is 0.25 m
+            // lower than the source: its bottom 4 rows see wall below the source's bottom edge. The previous real frame was taken 0.5 m lower
+            // still and saw that strip: the strip comes back with its real stripes from that frame.
+            const auto wall=[](double Y,bool marker)->unsigned char {const int k=static_cast<int>(std::floor((Y+4)*16));return marker?static_cast<unsigned char>(std::clamp(static_cast<int>((Y+4)*30),0,255)):(k%2?80:0);};
+            const auto rowY=[](unsigned y,double cam) {return (1-(y+.5)/32)*2+cam;};   // the wall height a row shows from a camera at height cam
+            Scene src;src.distance=[](unsigned,unsigned) {return 2.f;};src.blue=[wall,rowY](unsigned,unsigned y) {return wall(rowY(y,0),false);};
+            src.motion=[wall,rowY](unsigned,unsigned y)->std::array<float,4> {return {static_cast<float>(wall(rowY(y,0),true)),0,0,0};};
+            src.prev_distance=[](unsigned,unsigned) {return 2.f;};
+            Scene prv=src;prv.blue=[wall,rowY](unsigned,unsigned y) {return wall(rowY(y,-.5),false);};
+            prv.motion=[wall,rowY](unsigned,unsigned y)->std::array<float,4> {return {static_cast<float>(wall(rowY(y,-.5),true)),0,0,0};};
+            d2vr::SpacewarpParams p{};p.c={0,-.25,0};p.prev_on=true;p.prev_tan={-1,1,1,-1};p.prev_m10=0;p.prev_m11=1;p.prev_world.t={0,.5,0};
+            Scene src_nomotion=src;src_nomotion.motion=nullptr;   // the lab's R marker lives in the colour only (motion stays empty for the pass)
+            const auto colour_src=[&](const Scene& s) {Scene c=s;c.motion=nullptr;return c;};(void)colour_src;
+            // R carries the height marker: run() takes R from motion()[0] for the other/previous scenes only, so the source keeps x*4 there
+            p.temporal_fill=true;const auto on=run(device.Get(),context.Get(),pass,src_nomotion,p,nullptr,&prv);
+            d2vr::SpacewarpParams off=p;off.temporal_fill=false;const auto was=run(device.Get(),context.Get(),pass,src_nomotion,off,nullptr,&prv);
+            double e_on=0,e_off=0;
+            for(unsigned y=60;y<64;++y) for(unsigned x=8;x<56;++x) {const int truth=wall(rowY(y,-.25),false);e_on+=std::abs(on.b(x,y)-truth);e_off+=std::abs(was.b(x,y)-truth);}
+            e_on/=4*48;e_off/=4*48;
+            check(e_on<8 && e_on<.5*e_off,"temporal fill: the band below the source's bottom edge shows the previous frame's real stripes (off the truth by "+
+                std::to_string(static_cast<int>(e_on))+" levels; stretched: "+std::to_string(static_cast<int>(e_off))+")");
+            int inner=0;for(unsigned y=20;y<50;++y) for(unsigned x=8;x<56;++x) inner+=std::abs(on.b(x,y)-was.b(x,y))>2;
+            check(inner==0,"temporal fill: what the source itself shows is untouched ("+std::to_string(inner)+" texels changed)");
         }
         {   // 15. v1425: cracks on a close, steep surface that comes nearer. A hand-held surface (columns 16..47, rows 16..47) slopes from 0.30 m
             // (left) to 0.45 m (right) in front of a wall at 3 m and moves 4 cm toward the camera: it magnifies by 9-15 %, so whole columns
@@ -379,6 +497,28 @@ int main() {
             check(img.b(35,30)>128 && img.b(27,30)<64,"hand bubble: the hand itself still moved 4 texels right");
             d2vr::SpacewarpParams old=p;old.hand_scenery=false;const auto img0=run(device.Get(),context.Get(),pass,s,old);
             check(img0.b(33,35)>128,"hand bubble off (v1437): the table edge moved with the hand");
+            // 19b. 2026-11-29 (sim class map, D2: a slowly sweeping hand was a patchwork of hand and rest-of-rig texels). At 0.5 m: the hand
+            // (columns 26..33, rows 26..33) moved 1 texel right since the previous frame and moves on 4 to the target; a finger of it (rows 20..21,
+            // columns 28..31, 0.56 m: 0.17 m from the palm, 6 cm deeper than it, 4 rows clear of the hand's rim) overlaps its own previous place,
+            // so the still-world and the hand-step tests both explain it and the bubble's loose rule called it scenery: it stayed while the hand
+            // moved. The drawn hand's skeleton (a palm bone along the finger) keeps it the hand's.
+            {
+                const auto finger=[](unsigned x,unsigned y,int shift) {const int sx=static_cast<int>(x)+shift;return sx>=28 && sx<=31 && (y==20 || y==21);};
+                const auto handb=[box](unsigned x,unsigned y,int shift) {const int sx=static_cast<int>(x)+shift;return sx>=0 && box(static_cast<unsigned>(sx),y,26,33,26,33);};
+                Scene f;f.distance=[finger,handb](unsigned x,unsigned y) {return handb(x,y,0)?.5f:finger(x,y,0)?.56f:3.f;};
+                f.object=[finger,handb](unsigned x,unsigned y) {return handb(x,y,0) || finger(x,y,0);};
+                f.prev_distance=[finger,handb](unsigned x,unsigned y) {return handb(x,y,1)?.5f:finger(x,y,1)?.56f:3.f;};
+                d2vr::SpacewarpParams q{};q.hand_on={true,false};q.hand[0].t={.0625,0,0};q.rig_near=.3;
+                q.palm[0]={centre*.5,-centre*.5,-.5,.22};
+                q.prev_on=true;q.prev_tan={-1,1,1,-1};q.prev_m10=0;q.prev_m11=1;q.prev_hand_on={true,false};q.prev_hand[0].t={-.5/32,0,0};q.grip[0]={0,0,-1,1};
+                const auto texel=[](double col,double row,double z) {return std::array<double,3>{((col+.5)/32-1)*z,(1-(row+.5)/32)*z,-z};};
+                const auto noskel=run(device.Get(),context.Get(),pass,f,q);
+                check(noskel.b(28,20)>128 && noskel.b(33,20)<64,"without the hand's skeleton the overlapping finger stays behind (the bubble rule calls it scenery)");
+                q.hand_joints_on={true,false};q.hand_joint[0][0]=texel(27.5,20.5,.56);q.hand_joint[0][4]=texel(31.5,20.5,.56);   // wrist .. index 01 along it
+                const auto skel=run(device.Get(),context.Get(),pass,f,q);
+                check(skel.b(33,20)>128 && skel.b(28,20)<64,"hand skeleton: the overlapping finger moves 4 texels right with its hand");
+                check(skel.b(35,30)>128 && skel.b(27,30)<64,"hand skeleton: the hand block still moves 4 texels right");
+            }
         }
         {   // 20. v1460 (user: "fix the player's body and legs warp in spacewarp mode, do the same as for the hands"): legs_local. Looking straight
             // down as in test 18, the play space's step to the slot is 0.10 m; the previous real frame shows each thing where the play space's

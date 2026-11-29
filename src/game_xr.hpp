@@ -78,6 +78,7 @@
 #include <condition_variable>
 #include <thread>
 #include <sstream>
+#include <iomanip>
 #include <fstream>
 
 namespace d2vr {
@@ -373,12 +374,13 @@ private:
     std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_colour_;std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>,2> sw_colour_srv_;
     std::array<bool,2> sw_kept_{};bool sw_keep_{};
     std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_truth_target_;std::array<int,2> sw_truth_pending_{-1,-1};std::uint64_t sw_truth_frame_{};XrTime sw_truth_slot_{};bool sw_truth_missed_{};std::array<std::int64_t,2> sw_waits_{};std::int64_t sw_truth_gap_{};   // truth mode
-    struct SwPlay {bool valid{};SwRigid O;XrTime time{};std::uint64_t frame{};};
+    struct SwPlay {bool valid{};SwRigid O;XrTime time{};std::uint64_t frame{};GameClock clock{};};   // 2026-11-29: + the frame's game clock
     std::array<std::array<SwPlay,4>,2> sw_play_{};  // per eye the last 4 real frames' play spaces, newest first
     // v1418: each eye's previous real frame for the held-far-part rule (SpacewarpParams::prev_on): its depth (a copy: FsrTaa's is rewritten
     // every frame), the game camera, the drawn grips and which hands were drawn, that render's depth terms, FOV and rectangle, its frame
     struct SwPrev {bool valid{};std::uint64_t frame{};SwRigid S;std::array<SwRigid,2> grips{};unsigned hand_bits{};double m10{},m11{};std::array<double,4> tan{};UINT width{},height{};
-                  SwRigid O;std::array<Vec3,2> elbows{};unsigned elbow_bits{};};  // v1423: and the play space (the carried-with-the-player test); 2026-11-29 the elbows
+                  SwRigid O;std::array<Vec3,2> elbows{};unsigned elbow_bits{};   // v1423: and the play space (the carried-with-the-player test); 2026-11-29 the elbows
+                  std::array<double,9> colour_m{1,0,0,0,1,0,0,0,1};std::array<double,4> colour_tan{};bool colour_ok{};};   // 2026-11-29: its colour camera (temporal fill)
     // v1420 (docs/SPACEWARP-PLAN-2026-11-19.md section 14; user, headset v1419: "move the frame generation to its own thread so it does
     // not fall behind"): the generated frame's own thread. v1422 (section 16; headset v1421 hung: the thread inside VDXR's xrEndFrame ->
     // d3d11 waiting on the device's multithread lock, the render thread inside the Steam overlay's Present -> d3d11 -> the NVIDIA driver,
@@ -2442,6 +2444,12 @@ public:
          <<",\"generated\":"<<spacewarp_generated<<",\"submitted\":"<<spacewarp_submitted<<",\"late\":"<<spacewarp_late
          <<",\"truth\":{\"on\":"<<(spacewarp_truth?"true":"false")<<",\"frames\":"<<spacewarp_truth_frames<<",\"saved\":"<<spacewarp_truth_saved<<",\"missed\":"<<spacewarp_truth_missed<<",\"irregular\":"<<spacewarp_truth_irregular<<"}"
          <<",\"loco_newest\":"<<spacewarp_loco_newest_n<<",\"elbow_eyes\":["<<spacewarp_elbow_eyes[0]<<","<<spacewarp_elbow_eyes[1]<<"]"
+         <<",\"clock\":{\"on\":"<<(spacewarp_loco_clock?"true":"false")<<",\"target\":"<<spacewarp_loco_target<<",\"steps\":"<<spacewarp_loco_clock_n
+         <<",\"ahead_ms\":"<<spacewarp_loco_ahead_ms<<",\"span_ms\":"<<spacewarp_loco_span_ms<<",\"ticks\":"<<spacewarp_loco_ticks<<",\"trace_rows\":"<<sw_trace_rows_
+         <<",\"image_elbows\":"<<spacewarp_image_elbows<<",\"image_elbow_misses\":"<<spacewarp_image_elbow_misses<<",\"truth_next_known\":"<<spacewarp_clock_ahead_n<<"}"
+         <<",\"stereo_fill\":{\"on\":"<<(spacewarp_stereo_fill?"true":"false")<<",\"eyes\":"<<spacewarp_stereo_eyes<<"}"
+         <<",\"hand_blend\":{\"on\":"<<(spacewarp_hand_blend?"true":"false")<<",\"controller_weight\":["<<sw_hand_learn_[0].w<<","<<sw_hand_learn_[1].w<<"]}"
+         <<",\"temporal_fill\":"<<(spacewarp_temporal_fill?"true":"false")
          <<",\"unusable\":"<<spacewarp_unusable<<",\"failures\":"<<spacewarp_failures<<",\"cuts\":"<<spacewarp_cuts
          <<",\"play_mismatch_mm\":"<<spacewarp_play_mismatch_mm<<",\"skip\":\""<<spacewarp_skip<<"\",\"not_kept\":"<<spacewarp_not_kept
          <<",\"not_kept_why\":\""<<spacewarp_not_kept_why<<"\",\"captures\":"<<spacewarp_captures_saved
@@ -2640,6 +2648,31 @@ public:
     // step): every tracked hand takes its drawn grip's own step since the previous real frame (build/spacewarp-drawn-all; A/B in the truth runs)
     bool spacewarp_arm_segments{};std::array<std::uint64_t,2> spacewarp_elbow_eyes{};   // 2026-11-29 (arm segments): opt-in, build/spacewarp-arm-segments (truth t4: no gain)
     bool spacewarp_loco_newest{true};std::uint64_t spacewarp_loco_newest_n{};   // 2026-11-29 (locomotion); build/spacewarp-loco-average = off
+    // 2026-11-29 (game clock, game_clock.hpp): locomotion, movers and legs step in GAME time; target 0 auto (truth mode: the next real frame's
+    // whole ticks, else the smooth timeline), 1 smooth, 2 whole ticks. spacewarp_trace: sw-trace.csv, one row a real frame (eye 0).
+    // 2026-11-29 (Fable 5.2; per-frame traces: the drawn hand's next step is predicted better by the controller's located step in DOTO
+    // (3.8 vs 5.1 mm) and by its own last step in D2 (2.5 vs 3.0 mm), where the reach clamp and contacts pull it off the controller):
+    // each hand blends the two by the inverse variance of their errors against what the next real frame drew (learned on eye 0, once a
+    // real frame; offline on both traces this was the best or near-best predictor). build/spacewarp-no-hand-blend: the drawn step alone.
+    // 2026-11-29 (D2 paired pc5a: the position-only learner rated the controller well while the reach clamp also turned the drawn hand: the
+    // fingers landed wrong, 12/0 worse than the drawn step on reaches): each prediction is the whole rigid pose, scored at the grip's
+    // origin and 8 cm along each of its axes, so a wrong turn counts where the fingers are
+    // 2026-11-29: s_ab/s_bb running means of (truth - drawn).(controller - drawn) and |controller - drawn|^2 over the scored points: the blend
+    // weight that minimises the blend's own error (e_rep/e_ctl: the two predictions' mean squared errors, status and trace only)
+    // clamped: the reach clamp held the hand when the predictions were made (not scored: the blend leaves such a hand to its drawn step)
+    struct SwHandLearn {bool have{},preds{},clamped{};std::uint64_t frame{};XrTime display{};SwRigid pose,pred_rep,pred_ctl;double e_rep{1e-6},e_ctl{1e-6},s_ab{},s_bb{},w{.5};};
+    std::array<SwHandLearn,2> sw_hand_learn_{};bool spacewarp_hand_blend{true};
+    bool spacewarp_hand_skeleton{true};   // 2026-11-29: hand ownership by the drawn hand's skeleton (build/spacewarp-no-hand-skeleton: off)
+    // 2026-11-29 temporal fill: each eye's previous real frame's colour (copied after its pass), build/spacewarp-no-temporal-fill: off
+    bool spacewarp_near_scenery{true};   // 2026-11-29: near scenery is not the rig (build/spacewarp-no-near-scenery: off)
+    bool spacewarp_legs_game_time{};   // 2026-11-29: the drawn legs step by the display-time share; build/spacewarp-legs-game-time: by game time
+    bool spacewarp_temporal_fill{true};std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_prev_colour_;std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>,2> sw_prev_colour_srv_;
+    bool spacewarp_stereo_fill{true};std::uint64_t spacewarp_stereo_eyes{};   // 2026-11-29 stereo fill (spacewarp_pass.hpp); build/spacewarp-no-stereo-fill: off
+    bool spacewarp_loco_clock{true};int spacewarp_loco_target{0};std::uint64_t spacewarp_loco_clock_n{};double spacewarp_loco_ahead_ms{},spacewarp_loco_span_ms{};int spacewarp_loco_ticks{-1};
+    // 2026-11-29: the display-time line (game_clock_ahead latency_off): a running mean of each real frame's display time minus its GLOBAL
+    // time; and the game clock + player root read at the Present that generates (is the game a frame ahead? trace columns)
+    double sw_lat_mean_{},sw_lat_off_{};bool sw_lat_ok_{};GameClock spacewarp_clock_now{};std::optional<Vec3> spacewarp_root_now;std::uint64_t spacewarp_clock_ahead_n{};
+    bool spacewarp_trace{};std::ostringstream sw_trace_;std::uint64_t sw_trace_rows_{};std::uint64_t spacewarp_image_elbows{},spacewarp_image_elbow_misses{};
     bool spacewarp_drawn_all{true};   // default since the truth runs (t1 -> t2: reach defect 1.20% -> 0.78%, 10 of 12 slots better); build/spacewarp-controller-hands = off
     bool spacewarp_soft_edges{true};  // v1424: build/spacewarp-legacy-edges turns the rim / moving-edge handling off
     std::atomic<int> spacewarp_capture_alt{0};  // v1426: `spacewarp capture`'s generated-alt: 0 the other edge rule, 1 without movers, 2 the other resample, 3 v1432 the other body rule
@@ -3225,7 +3258,8 @@ public:
     // After the real frame's xrEndFrame: the frame for the next display slot, from this one (both eyes, into their swapchains, released),
     // and its layers. Any missing input skips it (the runtime then shows the real frame again, as without spacewarp).
     // v1418: this real frame's depth, game camera and drawn grips become the eye's previous frame for the next generated one
-    void keep_spacewarp_prev_(UINT eye,const SwRigid& S,const SwRigid& O,const std::array<SwRigid,2>& grips,const WarpCamera& cam,const XrFovf& fov) noexcept {
+    void keep_spacewarp_prev_(UINT eye,const SwRigid& S,const SwRigid& O,const std::array<SwRigid,2>& grips,const WarpCamera& cam,const XrFovf& fov,
+                              const std::array<double,9>& colour_m,const std::array<double,4>& colour_tan) noexcept {
         auto& prev=sw_prev_[eye];prev.valid=false;
         try {
             ID3D11Texture2D* const source=stale_depth_[eye].Get();if(!source) return;
@@ -3244,6 +3278,17 @@ public:
             prev.S=S;prev.O=O;prev.grips=grips;prev.hand_bits=cam.hand_bits;prev.m10=cam.m10;prev.m11=cam.m11;prev.elbows=cam.elbows;prev.elbow_bits=cam.elbow_bits;
             prev.tan={std::tan(fov.angleLeft),std::tan(fov.angleRight),std::tan(fov.angleUp),std::tan(fov.angleDown)};
             prev.width=stale_depth_width_[eye];prev.height=stale_depth_height_[eye];prev.frame=alternate_frame;prev.valid=true;
+            prev.colour_ok=false;   // 2026-11-29 (temporal fill): this frame's colour too, with its colour camera
+            if(spacewarp_temporal_fill && sw_colour_[eye] && sw_colour_srv_[eye]) {
+                D3D11_TEXTURE2D_DESC cd{};sw_colour_[eye]->GetDesc(&cd);
+                if(sw_prev_colour_[eye]) {D3D11_TEXTURE2D_DESC h{};sw_prev_colour_[eye]->GetDesc(&h);if(h.Width!=cd.Width || h.Height!=cd.Height || h.Format!=cd.Format) {sw_prev_colour_[eye].Reset();sw_prev_colour_srv_[eye].Reset();}}
+                if(!sw_prev_colour_[eye]) {
+                    Microsoft::WRL::ComPtr<ID3D11Device> device;context_->GetDevice(&device);D3D11_SHADER_RESOURCE_VIEW_DESC sv{};sw_colour_srv_[eye]->GetDesc(&sv);
+                    if(FAILED(device->CreateTexture2D(&cd,nullptr,&sw_prev_colour_[eye])) || FAILED(device->CreateShaderResourceView(sw_prev_colour_[eye].Get(),&sv,&sw_prev_colour_srv_[eye])))
+                        {sw_prev_colour_[eye].Reset();sw_prev_colour_srv_[eye].Reset();}
+                }
+                if(sw_prev_colour_[eye]) {context_->CopyResource(sw_prev_colour_[eye].Get(),sw_colour_[eye].Get());prev.colour_m=colour_m;prev.colour_tan=colour_tan;prev.colour_ok=true;}
+            }
         } catch(...) {prev.valid=false;}
     }
     void release_spacewarp_images_() noexcept {
@@ -3251,6 +3296,47 @@ public:
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             if(XR_FAILED(xrReleaseSwapchainImage(chains_[eye],&release))) ++spacewarp_failures;
             sw_acquired_[eye]=false;
+        }
+    }
+    // 2026-11-29: once a real frame (eye 0), for each tracked hand: score the two predictions made one real frame ago against the drawn grip
+    // this frame shows (local play space), update their error EMAs and the controller's weight, and predict the next real frame both ways
+    // (the drawn grip's last step again; the controller's located one-period step times the real interval in periods).
+    void learn_hand_steps_(const WarpCamera& cam,const SwRigid& O,const std::array<SwRigid,2>& grip_step,XrTime display,XrTime period) noexcept {
+        const SwRigid Oi=O.inverse();
+        // mean squared distance at the grip, 8 cm along each of its axes and, with a weapon in the hand, at the weapon's far end (in the grip's
+        // own frame): a 60 cm blade turns a small wrong turn into a large miss at its tip (DOTO body runs: the hip-sweep error was the blade)
+        const auto err=[](const SwRigid& a,const SwRigid& b,const std::array<double,3>* tip) {
+            static constexpr std::array<std::array<double,3>,4> pts{{{0,0,0},{.08,0,0},{0,.08,0},{0,0,.08}}};double s=0;
+            for(const auto& q:pts) {const auto x=a.apply(q),y=b.apply(q);for(int i=0;i<3;++i) s+=(x[i]-y[i])*(x[i]-y[i]);}
+            if(tip) {const auto x=a.apply(*tip),y=b.apply(*tip);for(int i=0;i<3;++i) s+=(x[i]-y[i])*(x[i]-y[i]);return s/5;}
+            return s/4;};
+        for(unsigned side=0;side<2;++side) {
+            auto& h=sw_hand_learn_[side];
+            if(!(cam.hand_bits>>side&1u) || !(period>0)) {h.have=false;h.preds=false;continue;}
+            const auto& g=cam.hands[side];
+            const SwRigid G=sw_from_world_camera({g.position.x,g.position.y,g.position.z},
+                {{{g.basis[0].x,g.basis[0].y,g.basis[0].z},{g.basis[1].x,g.basis[1].y,g.basis[1].z},{g.basis[2].x,g.basis[2].y,g.basis[2].z}}});
+            const SwRigid pose=Oi*G;
+            std::array<double,3> tip{};const std::array<double,3>* tip_p=nullptr;   // the held weapon's far end in the grip's own frame
+            if(const auto& w=spacewarp_weapon[side];w.valid) {
+                const Vec3 x=g.position+g.basis[0]*w.b[0]+g.basis[1]*w.b[1]+g.basis[2]*w.b[2];tip=G.inverse().apply({x.x,x.y,x.z});tip_p=&tip;}
+            const bool next=h.have && h.frame+1==alternate_frame && display>h.display;
+            if(next && h.preds && !h.clamped) {
+                const double sr=err(h.pred_rep,pose,tip_p),sc=err(h.pred_ctl,pose,tip_p);
+                // 2026-11-29 (paired truth A/B, v1544: the inverse-variance weight e_rep/(e_rep+e_ctl) lost to the drawn step alone in D2 - sweeps 8/1,
+                // reaches 12/0 - and won in DOTO - reaches 9/0): that rule holds for two predictions with independent errors, and these share most of
+                // theirs (both miss what the body does to a drawn hand: the reach clamp, the shoulder). The weight that minimises the blend's own
+                // squared error, w = E[(T-A).(B-A)] / E[|B-A|^2] (A the drawn repeat, B the controller, T the next real frame), learns either game.
+                if(sr<.04 && sc<.04) {   // a jump over 20 cm (a teleport) teaches nothing
+                    h.e_rep+=(sr-h.e_rep)*.15;h.e_ctl+=(sc-h.e_ctl)*.15;
+                    const auto [ab,bb]=spacewarp_blend_terms(h.pred_rep,h.pred_ctl,pose,tip_p);   // spacewarp_math.hpp
+                    h.s_ab+=(ab-h.s_ab)*.15;h.s_bb+=(bb-h.s_bb)*.15;
+                    if(h.s_bb>1e-8) h.w=std::clamp(h.s_ab/h.s_bb,0.,1.);   // both predictions within 0.1 mm of each other: nothing to choose, keep w
+                }
+            }
+            const double k=next?std::clamp(static_cast<double>(display-h.display)/static_cast<double>(period),.5,4.):1.;
+            if(next) {h.pred_rep=(pose*h.pose.inverse())*pose;h.pred_ctl=grip_step[side].power(k)*pose;}
+            h.preds=next;h.clamped=cam.reach_over[side]>.01f;h.pose=pose;h.display=display;h.frame=alternate_frame;h.have=true;
         }
     }
     void generate_spacewarp_(const XrFrameEndInfo& real) noexcept {
@@ -3289,6 +3375,7 @@ public:
                     return skip("views not located");
             }
             std::array<SwRigid,2> grip_step{};SwRigid sw_head_step0{};  // v1432: eye 0's head step (head-anchored layers)
+            std::array<std::array<XrPosef,2>,2> grip_at{};unsigned grip_at_bits=0;   // 2026-11-29: the trace's tracked grips (source, target time)
             for(unsigned side=0;side<2;++side) {
                 std::array<XrSpaceLocation,2> g{};bool ok=hand_spaces_[0][side]!=XR_NULL_HANDLE;
                 for(int k=0;k<2 && ok;++k) {
@@ -3296,7 +3383,7 @@ public:
                     ok=XR_SUCCEEDED(xrLocateSpace(hand_spaces_[0][side],local_,k?target_time:source_time,&g[k])) &&
                        (g[k].locationFlags&(XR_SPACE_LOCATION_ORIENTATION_VALID_BIT|XR_SPACE_LOCATION_POSITION_VALID_BIT))==(XR_SPACE_LOCATION_ORIENTATION_VALID_BIT|XR_SPACE_LOCATION_POSITION_VALID_BIT);
                 }
-                if(ok) grip_step[side]=sw_from_pose(g[1].pose)*sw_from_pose(g[0].pose).inverse();  // an untracked grip holds still
+                if(ok) {grip_step[side]=sw_from_pose(g[1].pose)*sw_from_pose(g[0].pose).inverse();grip_at[side]={g[0].pose,g[1].pose};grip_at_bits|=1u<<side;}  // an untracked grip holds still
             }
             // v1460: the torso's step from the image's time to the slot's (local space), the way each hand gets its grip's: the full-body
             // solver's torso anchor for the tracked centre eye at both times (spacewarp_math.hpp spacewarp_torso_anchor; the two eyes' midpoint,
@@ -3352,11 +3439,43 @@ public:
                     if(std::abs(v0-va)>.3*std::max(va,1e-9) || std::abs(w0-wa)>.3*std::max(wa,1e-9)) {
                         locomotion=s0.power(std::clamp(static_cast<double>(slot_time-display)/dt0,0.,1.));++spacewarp_loco_newest_n;}
                 }
+                // 2026-11-29 (game clock, game_clock.hpp; truth runs, DOTO: walking straight at a steady speed the play space stepped 3.6 / 6 / 9 cm
+                // a frame, and every step-based guess put the world up to 14 px off): the world advances by whole game ticks, so its speed per GAME
+                // second is steady where its step per frame is not. Speed = the newest step that holds game time (a frame without a tick shows
+                // the same world); the target = the game time the slot's display stands for (the smooth timeline), or in truth mode the whole
+                // ticks the next real frame takes (that frame is the truth). build/spacewarp-loco-steps: the steps above.
+                const SwRigid loco_steps=locomotion;SwRigid loco_clock;bool clock_ok=false;double game_ahead=0,game_span=0;
+                const bool whole_ticks=spacewarp_loco_target==2 || (spacewarp_loco_target==0 && spacewarp_truth);
+                if(cam.clock.valid && !cut)
+                    for(unsigned k=0;k<3 && hist[k].valid && hist[k].frame+1+k==alternate_frame && hist[k].clock.valid;++k) {
+                        const double dg=cam.clock.game-hist[k].clock.game;
+                        if(dg<-1e-6) break;   // the clock went back (a load)
+                        if(dg>.5/120) {if(dg<.2) {game_span=dg;loco_clock=O*hist[k].O.inverse();clock_ok=true;}break;}
+                    }
+                if(eye==0) {   // the display-time line, once a real frame (both eyes share the frame's display and game times)
+                    if(cam.clock.valid && !cut) {
+                        const double y=static_cast<double>(display)*1e-9-cam.clock.global;
+                        if(!sw_lat_ok_ || std::abs(y-sw_lat_mean_)>.02) sw_lat_mean_=y; else sw_lat_mean_+=(y-sw_lat_mean_)/8;
+                        sw_lat_ok_=true;sw_lat_off_=std::clamp(y-sw_lat_mean_,-.004,.004);
+                    } else {sw_lat_ok_=false;sw_lat_off_=0;}
+                }
+                if(clock_ok) {game_ahead=game_clock_ahead(cam.clock,static_cast<double>(slot_time-display)*1e-9,whole_ticks,spacewarp_loco_target==3?0.:sw_lat_off_);
+                    // 2026-11-29 (trace d2-pc2: at the Present that generates, D2's clock already held the NEXT frame's game time in 6625 of 6625
+                    // frames; DOTO's never did): in truth mode that next frame is the truth, so its game time replaces the whole-tick guess
+                    if(whole_ticks && spacewarp_clock_now.valid && spacewarp_clock_now.game>cam.clock.game+1e-6 && spacewarp_clock_now.game-cam.clock.game<.11)
+                        {game_ahead=spacewarp_clock_now.game-cam.clock.game;++spacewarp_clock_ahead_n;}
+loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
+                const bool clock_used=clock_ok && spacewarp_loco_clock;
+                if(clock_used) {locomotion=loco_clock;++spacewarp_loco_clock_n;spacewarp_loco_ahead_ms=game_ahead*1000;spacewarp_loco_span_ms=game_span*1000;spacewarp_loco_ticks=cam.clock.ticks;}
                 for(unsigned k=3;k>0;--k) hist[k]=hist[k-1];
-                hist[0]={true,O,display,alternate_frame};
+                hist[0]={true,O,display,alternate_frame,cam.clock};
                 // v1426 movers: the share of the motion texture's span (this eye's previous real frame to this one) that reaches the target slot
                 const double mover_share=hist[1].valid && hist[1].frame+1==alternate_frame && display>hist[1].time?
                     std::clamp(static_cast<double>(slot_time-display)/static_cast<double>(display-hist[1].time),0.,1.):0.;
+                // 2026-11-29 (game clock): what the game moves (NPCs and props by their motion vectors, the drawn legs) moved over the previous
+                // real frame's GAME time; the tracked head and hands keep the display-time share
+                const double world_span=clock_used && mover_share>0 && hist[1].clock.valid?cam.clock.game-hist[1].clock.game:0.;
+                const double world_share=world_span>.5/120?std::clamp(game_ahead/world_span,0.,2.):mover_share;
                 const SwRigid head=sw_from_pose(at[1][eye].pose)*sw_from_pose(at[0][eye].pose).inverse();
                 if(eye==0) sw_head_step0=head;
                 // v1534 (user: "spacewarp creates a lot of artifacts around the hand, and weapons render with a lot of artifacts"; Fable 5.2): a hand
@@ -3364,6 +3483,8 @@ public:
                 // the CONTROLLER's step: the tremor the filter took out of the real frames came back every other frame (a 45 Hz shimmer growing
                 // with the blade or barrel). Such a hand now takes its drawn grip's own step since this eye's previous real frame (play space),
                 // scaled to the slot as the movers are; with no previous real frame, after a cut or past 15 cm / 34 degrees: the controller's.
+                // 2026-11-29: hand_step_other = the controller's located step for every hand (the truth A/B `spacewarp alt ctrl`; the sim flags every
+                // hand drawn off its controller, drawn_bits 3, so the drawn_all switch alone compared a choice with itself)
                 std::array<SwRigid,2> hand_step=grip_step;
                 if(spacewarp_drawn_step && mover_share>0) {
                     const auto& pr=sw_prev_[eye];
@@ -3376,7 +3497,47 @@ public:
                         if(d.step()<.15 && d.angle()<.6) {hand_step[side]=d.power(mover_share);++spacewarp_drawn_steps[side];}
                     }
                 }
+                if(eye==0) learn_hand_steps_(cam,O,grip_step,display,period);   // 2026-11-29: the online hand-step blend (once a real frame)
+                const auto hand_step_drawn=hand_step;   // v1536 production (the paired alt `spacewarp alt drawn`)
+                if(spacewarp_hand_blend) for(unsigned side=0;side<2;++side) {
+                    // the controller's weight: A (A^-1 B)^w from the drawn step A to the controller's B. 2026-11-29 (paired truth A/B, v1545: in the
+                    // crouched D2 sims the reach clamp held both hands 9-12 cm short of their controllers on 98 % of frames and the drawn step alone
+                    // won, sweeps 19/3, reaches 12/0; standing, the blend won the hip sweeps): a hand the clamp holds rides the shoulder, so the
+                    // controller's share fades out from 1 to 3 cm of clamp
+                    const double w=sw_hand_learn_[side].w*(1-std::clamp((static_cast<double>(cam.reach_over[side])-.01)/.02,0.,1.));
+                    if(sw_hand_learn_[side].have && w>1e-3) hand_step[side]=hand_step[side]*(hand_step[side].inverse()*grip_step[side]).power(std::min(w,1.));
+                }
                 const auto motion=spacewarp_eye_motion(S,V,locomotion,head,hand_step);
+                const auto motion_other=(spacewarp_truth_alt&32u)?spacewarp_eye_motion(S,V,locomotion,head,hand_step_drawn):motion;
+                if(spacewarp_trace && eye==0 && sw_trace_rows_<200000 && !afw_capture_dir.empty()) try {   // 2026-11-29: one row a real frame
+                    auto& o=sw_trace_;
+                    if(!sw_trace_rows_) {o<<"frame,display_ns,slot_ns,source_ns,game,global,ticks,clock_ok,O_t0,O_t1,O_t2";for(int i=0;i<9;++i) o<<",O_r"<<i;
+                        o<<",V_t0,V_t1,V_t2,steps_t0,steps_t1,steps_t2,steps_ang,clock_t0,clock_t1,clock_t2,clock_ang,clock_used,ahead_ms,span_ms,cut,world_share,mover_share";
+                        o<<",lat_off_ms,now_game,now_global,now_ticks,now_ok,root_ok,root0,root1,root2,hw0,hw1,ro0,ro1";
+                        for(int s=0;s<2;++s) {o<<",hb"<<s<<",drawn"<<s<<"_0,drawn"<<s<<"_1,drawn"<<s<<"_2,ctrl"<<s<<"_0,ctrl"<<s<<"_1,ctrl"<<s<<"_2,ctrlt"<<s<<"_0,ctrlt"<<s<<"_1,ctrlt"<<s<<"_2";
+                            o<<",step"<<s<<"_0,step"<<s<<"_1,step"<<s<<"_2,eb"<<s<<",elbow"<<s<<"_0,elbow"<<s<<"_1,elbow"<<s<<"_2";}
+                        o<<"\n";}
+                    const auto v3=[&](const std::array<double,3>& a) {o<<","<<a[0]<<","<<a[1]<<","<<a[2];};
+                    o<<std::setprecision(12)<<alternate_frame<<","<<display<<","<<slot_time<<","<<source_time<<","<<cam.clock.game<<","<<cam.clock.global<<","<<cam.clock.ticks<<","<<(cam.clock.valid?1:0);
+                    v3(O.t);for(int i=0;i<9;++i) o<<","<<O.r[i];v3(V.t);v3(loco_steps.t);o<<","<<loco_steps.angle();v3(loco_clock.t);o<<","<<loco_clock.angle();
+                    o<<","<<(clock_used?1:0)<<","<<game_ahead*1000<<","<<game_span*1000<<","<<(cut?1:0)<<","<<world_share<<","<<mover_share;
+                    o<<","<<sw_lat_off_*1000<<","<<spacewarp_clock_now.game<<","<<spacewarp_clock_now.global<<","<<spacewarp_clock_now.ticks<<","<<(spacewarp_clock_now.valid?1:0);
+                    {const auto r=spacewarp_root_now.value_or(Vec3{});o<<","<<(spacewarp_root_now?1:0)<<","<<r.x<<","<<r.y<<","<<r.z;}
+                    o<<","<<sw_hand_learn_[0].w<<","<<sw_hand_learn_[1].w<<","<<cam.reach_over[0]<<","<<cam.reach_over[1];   // ro: the reach clamp (2026-11-29)
+                    const auto Oi=O.inverse();
+                    for(unsigned s=0;s<2;++s) {
+                        const auto& g=cam.hands[s];
+                        const SwRigid gw=sw_from_world_camera({g.position.x,g.position.y,g.position.z},{{{g.basis[0].x,g.basis[0].y,g.basis[0].z},{g.basis[1].x,g.basis[1].y,g.basis[1].z},{g.basis[2].x,g.basis[2].y,g.basis[2].z}}});
+                        o<<","<<((cam.hand_bits>>s&1u)|((grip_at_bits>>s&1u)<<1));v3((Oi*gw).t);
+                        v3({grip_at[s][0].position.x,grip_at[s][0].position.y,grip_at[s][0].position.z});v3({grip_at[s][1].position.x,grip_at[s][1].position.y,grip_at[s][1].position.z});
+                        v3(hand_step[s].t);o<<","<<(cam.elbow_bits>>s&1u);v3(Oi.apply({cam.elbows[s].x,cam.elbows[s].y,cam.elbows[s].z}));
+                    }
+                    o<<"\n";
+                    if(++sw_trace_rows_%256==0) {
+                        std::thread([text=o.str(),path=afw_capture_dir+L"\\sw-trace.csv"] {static std::mutex m;std::lock_guard<std::mutex> l(m);try {std::ofstream(path,std::ios::app)<<text;} catch(...) {}}).detach();
+                        o.str({});o.clear();
+                    }
+                } catch(...) {}
                 SpacewarpParams p{};
                 const auto tans=[](const XrFovf& f) {return std::array<double,4>{std::tan(f.angleLeft),std::tan(f.angleRight),std::tan(f.angleUp),std::tan(f.angleDown)};};
                 // The submitted image is the straight view of a canted render (v808: the same eye position, the cant turned back off, the
@@ -3423,7 +3584,13 @@ public:
                         }
                     }
                 }
+                std::array<bool,2> skel_avail{};   // 2026-11-29: hand ownership by the drawn skeleton (the truth A/B flips it: `spacewarp alt skel`)
+                for(unsigned side=0;side<2;++side) if((cam.hand_bits&cam.hand_joint_bits)>>side&1u) {
+                    skel_avail[side]=true;p.hand_joints_on[side]=spacewarp_hand_skeleton;
+                    for(unsigned j=0;j<16;++j) {const Vec3& x=cam.hand_joints[side][j];p.hand_joint[side][j]=length(x)>1e-6?Si.apply({x.x,x.y,x.z}):std::array<double,3>{};}
+                }
                 p.rest=to_pass(motion.rest);p.rest_on=true;p.rig_near=.5;  // no rig mask in true stereo: within arm's reach is the rig
+                p.near_scenery=spacewarp_near_scenery;   // 2026-11-29 (needs prev_on and carry_on, set below)
                 // v1418: the drawn grips (world; the camera convention, only their changes and forward axes are used) and this eye's previous
                 // real frame: what a hand holds past its palm's reach (a sword's blade, a gun's barrel) follows the hand when that frame shows it
                 // moved with the hand and did not stand still in the world
@@ -3460,7 +3627,11 @@ public:
                 // moves with the tracked head's step to the slot (torso_local, as a hand with its grip's); each leg point with its own step in
                 // the play space since the previous image, carried by the locomotion (a planted foot stays in the world). image_rule false
                 // (build/spacewarp-legacy-body; the capture A/B `altbody2`): v1445's rule. count: this is the frame submitted (status).
-                const auto fill_body=[&](SpacewarpParams& q,bool image_rule,bool count) {
+                // 2026-11-29: leg_share - the share of the legs' last step that reaches the slot: the display-time share (paired truth A/B, v1544:
+                // the game-time share lost in D2, walk 10/0, turn 4/0, body layer 4.0% -> 0.6% on a walk slot; DOTO the same either way: the drawn
+                // legs hang under a pelvis that follows the tracked head every display frame); build/spacewarp-legs-game-time and the truth A/B
+                // `alt legshare` take the game-time share
+                const auto fill_body=[&](SpacewarpParams& q,bool image_rule,bool count,double leg_share) {
                     const auto& ib=spacewarp_image_body;
                     const bool image=image_rule && ib.valid;
                     const std::optional<Vec3> root=image?std::optional<Vec3>(ib.origin):spacewarp_body_root;
@@ -3483,14 +3654,14 @@ public:
                         // v1438: each drawn leg segment and its joints' steps to the target slot (a step over 0.5 m is a cut: no leg rule)
                         if(!spacewarp_leg_rule || !spacewarp_legs.valid) return;
                         if(count) ++spacewarp_leg_valid;  // v1438 status: which test let the rule apply
-                        if(!(mover_share>0)) {if(count) ++spacewarp_leg_noshare;return;}
+                        if(!(leg_share>0)) {if(count) ++spacewarp_leg_noshare;return;}
                         bool sane=true;
                         for(unsigned side=0;side<2;++side) for(unsigned j=0;j<4;++j) {
                             const Vec3 s=spacewarp_legs.seg[side][j],n=spacewarp_legs.next[side][j],b=spacewarp_legs.past[side][j];
                             if(!(length(n)<.5) || !(length(b)<.5)) sane=false;
                             const auto a=Si.apply({s.x,s.y,s.z}),dn=dir(n),db=dir(b);
                             q.leg_point[4*side+j]={a[0],a[1],a[2],radius[j]};
-                            q.leg_step[4*side+j]={dn[0]*mover_share,dn[1]*mover_share,dn[2]*mover_share};
+                            q.leg_step[4*side+j]={dn[0]*leg_share,dn[1]*leg_share,dn[2]*leg_share};
                             q.leg_past[4*side+j]={db[0],db[1],db[2]};
                         }
                         if(count) {const Vec3 h=spacewarp_legs.seg[0][0];spacewarp_leg_hip={h.x,h.y,h.z};spacewarp_leg_step_m=length(spacewarp_legs.past[0][0]);
@@ -3531,15 +3702,15 @@ public:
                     if(!image) {legacy_legs();return;}
                     if(!spacewarp_leg_rule || !history) return;
                     if(count) ++spacewarp_leg_valid;
-                    if(!(mover_share>0)) {if(count) ++spacewarp_leg_noshare;return;}
-                    const double span=static_cast<double>(display-hist[1].time)*1e-9;  // seconds between the two images
+                    if(!(leg_share>0)) {if(count) ++spacewarp_leg_noshare;return;}
+                    const double span=world_span>.5/120?world_span:static_cast<double>(display-hist[1].time)*1e-9;  // seconds between the two images (game time)
                     bool sane=span>0;unsigned planted=0;
                     for(unsigned side=0;side<2;++side) for(unsigned j=0;j<4;++j) {
                         const Vec3 x=ib.leg[side][j],xp=ib.prev_leg[side][j];
                         const double moved=length(x-xp);if(!(moved<.5)) sane=false;
                         const auto a=Si.apply({x.x,x.y,x.z}),c=Si.apply(carry.apply({xp.x,xp.y,xp.z})),db=dir(x-xp);
                         const double speed=span>0?moved/span:0;if(speed<.2) ++planted;
-                        const auto r=spacewarp_leg_own(a,c,db,mover_share,speed,motion.rest);
+                        const auto r=spacewarp_leg_own(a,c,db,leg_share,speed,motion.rest);
                         // the points: hip, knee, under the heel, toe tip (FullBodyDriver foot_line); the shin capsule ends under the heel, a
                         // little behind the ankle, so it is 1 cm wider than v1439's
                         static constexpr double image_radius[4]={.12,.10,.08,0};
@@ -3559,7 +3730,8 @@ public:
                     q.torso_on=d.torso_on;q.torso_step=d.torso_step;q.torso_rho=d.torso_rho;q.torso_pelvis_h=d.torso_pelvis_h;q.torso_neck_h=d.torso_neck_h;
                     q.torso_past_on=d.torso_past_on;q.torso_past_pelvis=d.torso_past_pelvis;q.torso_past_neck=d.torso_past_neck;
                 };
-                fill_body(p,spacewarp_body2,true);
+                const double leg_share=spacewarp_legs_game_time?world_share:mover_share,leg_share_other=spacewarp_legs_game_time?mover_share:world_share;
+                fill_body(p,spacewarp_body2,true,leg_share);
                 if(spacewarp_held_far && prev.valid && prev.frame+1==alternate_frame && sw_prev_srv_[eye]) {
                     p.prev_on=true;p.prev_tan=prev.tan;p.prev_m10=prev.m10;p.prev_m11=prev.m11;
                     const auto Pi=prev.S.inverse();p.prev_world=to_pass(Pi*S);
@@ -3577,17 +3749,38 @@ public:
                 {D3D11_SHADER_RESOURCE_VIEW_DESC v{};v.Format=DXGI_FORMAT_R32_FLOAT;v.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;v.Texture2D.MipLevels=1;
                  if(FAILED(device->CreateShaderResourceView(stale_depth_[eye].Get(),&v,&depth))) return skip("depth view");}
                 SpacewarpInputs in{sw_colour_srv_[eye].Get(),depth.Get(),nullptr,nullptr,stale_depth_width_[eye],stale_depth_height_[eye]};
-                if(p.prev_on) {in.prev_depth=sw_prev_srv_[eye].Get();in.prev_width=prev.width;in.prev_height=prev.height;}
+                if(p.prev_on) {in.prev_depth=sw_prev_srv_[eye].Get();in.prev_width=prev.width;in.prev_height=prev.height;
+                    if(prev.colour_ok && sw_prev_colour_srv_[eye]) {in.prev_colour=sw_prev_colour_srv_[eye].Get();p.temporal_fill=spacewarp_temporal_fill;p.prev_colour_m=prev.colour_m;p.prev_colour_tan=prev.colour_tan;}}   // 2026-11-29
+                // 2026-11-29 (stereo fill, spacewarp_pass.hpp): the other eye of this real frame sees what a moving near thing uncovers here from
+                // the interocular distance aside; its colour, depth and cameras (the truth A/B flips it: `spacewarp alt stereo`)
+                Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> other_depth;
+                if(spacewarp_stereo_fill || (spacewarp_truth_alt&16u)) {
+                    const UINT oe=1-eye;
+                    if(sw_colour_srv_[oe] && stale_depth_[oe] && rendered_camera_frame_[oe]==alternate_frame && stale_depth_frame_[oe]==alternate_frame) {
+                        D3D11_SHADER_RESOURCE_VIEW_DESC v{};v.Format=DXGI_FORMAT_R32_FLOAT;v.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;v.Texture2D.MipLevels=1;
+                        if(SUCCEEDED(device->CreateShaderResourceView(stale_depth_[oe].Get(),&v,&other_depth))) {
+                            const auto& oc=rendered_cameras_[oe];
+                            const SwRigid So=sw_from_world_camera({oc.pose.position.x,oc.pose.position.y,oc.pose.position.z},
+                                {{{oc.pose.basis[0].x,oc.pose.basis[0].y,oc.pose.basis[0].z},{oc.pose.basis[1].x,oc.pose.basis[1].y,oc.pose.basis[1].z},
+                                  {oc.pose.basis[2].x,oc.pose.basis[2].y,oc.pose.basis[2].z}}});
+                            const SwRigid Vo=sw_from_pose(rendered_views_[oe].pose),Vimg_o=sw_from_pose(sw_layer_pose_[oe]);
+                            in.other_colour=sw_colour_srv_[oe].Get();in.other_depth=other_depth.Get();in.other_width=stale_depth_width_[oe];in.other_height=stale_depth_height_[oe];
+                            p.stereo_fill=spacewarp_stereo_fill;p.other_from_source=to_pass(So.inverse()*S);p.other_tan=tans(rendered_views_[oe].fov);
+                            p.other_m10=oc.m10;p.other_m11=oc.m11;p.other_colour_m=(Vo.inverse()*Vimg_o).r;p.other_colour_tan=tans(sw_layer_fov_[oe]);
+                            if(spacewarp_stereo_fill) ++spacewarp_stereo_eyes;
+                        }
+                    }
+                }
                 {   // v1426 (true stereo): movers (NPCs, props, physics) by this eye's motion texture of this Present (paired receipts, the engine's
                     // motion vectors less the camera's): world metres since its previous render, times the share up to the target slot
                     const StaleMotion mv=stale_motion(eye);
-                    if(mv.texture && mover_share>0 && mv.width==stale_depth_width_[eye] && mv.height==stale_depth_height_[eye]) {
+                    if(mv.texture && world_share>0 && mv.width==stale_depth_width_[eye] && mv.height==stale_depth_height_[eye]) {
                         if(sw_motion_key_[eye]!=mv.texture) {
                             sw_motion_srv_[eye].Reset();sw_motion_key_[eye]=nullptr;
                             D3D11_SHADER_RESOURCE_VIEW_DESC v{};v.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;v.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;v.Texture2D.MipLevels=1;
                             if(SUCCEEDED(device->CreateShaderResourceView(mv.texture,&v,&sw_motion_srv_[eye]))) sw_motion_key_[eye]=mv.texture;
                         }
-                        if(sw_motion_srv_[eye]) {in.motion=sw_motion_srv_[eye].Get();p.motion_share=mover_share;p.world_to_source=S.inverse().r;++spacewarp_mover_eyes;}
+                        if(sw_motion_srv_[eye]) {in.motion=sw_motion_srv_[eye].Get();p.motion_share=world_share;p.world_to_source=S.inverse().r;++spacewarp_mover_eyes;}
                     }
                 }
                 if(spacewarp_truth) {   // truth mode: the same frame into an off-screen target, never submitted
@@ -3622,6 +3815,12 @@ public:
                     if(spacewarp_truth_alt) {   // the paired alternative, every frame (a capture frame must cost what the others do: the timing check)
                         auto pa=p;if(spacewarp_truth_alt&1u) pa.edge_gather=!pa.edge_gather;if(spacewarp_truth_alt&2u) pa.carry_fix=!pa.carry_fix;
                         if(spacewarp_truth_alt&4u) pa.forearm=!pa.forearm;
+                        if(spacewarp_truth_alt&16u) pa.stereo_fill=!pa.stereo_fill;   // 2026-11-29
+                        if(spacewarp_truth_alt&32u) for(unsigned side=0;side<2;++side) if(pa.hand_on[side]) pa.hand[side]=to_pass(motion_other.hand[side]);   // 2026-11-29: the other hand step
+                        if(spacewarp_truth_alt&64u) for(unsigned side=0;side<2;++side) pa.hand_joints_on[side]=skel_avail[side] && !pa.hand_joints_on[side];   // 2026-11-29
+                        if(spacewarp_truth_alt&128u) pa.temporal_fill=!pa.temporal_fill && in.prev_colour!=nullptr;   // 2026-11-29
+                        if(spacewarp_truth_alt&256u) {clear_body(pa);fill_body(pa,spacewarp_body2,false,leg_share_other);}   // 2026-11-29: the legs by the other share
+                        if(spacewarp_truth_alt&512u) pa.near_scenery=!pa.near_scenery;   // 2026-11-29
                         if(spacewarp_truth_alt&8u) pa.depth_jitter=pa.depth_jitter[0]!=0 || pa.depth_jitter[1]!=0?std::array<double,2>{}:std::array<double,2>{stale_depth_jitter_[eye][0],stale_depth_jitter_[eye][1]};
                         if(sw_truth_alt_target_[eye]) {D3D11_TEXTURE2D_DESC h{};sw_truth_alt_target_[eye]->GetDesc(&h);if(h.Width!=td.Width || h.Height!=td.Height) sw_truth_alt_target_[eye].Reset();}
                         if(!sw_truth_alt_target_[eye]) {D3D11_TEXTURE2D_DESC k=td;k.Format=sw_typeless_(td.Format);k.Usage=D3D11_USAGE_DEFAULT;k.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
@@ -3632,7 +3831,7 @@ public:
                             wchar_t n[64];swprintf_s(n,L"sw-truth-%02d-e%u-alt",sw_capture_index_,eye);afw_capture_save_(sw_truth_alt_target_[eye].Get(),n);}
                     }
                     if(spacewarp_capture_requested.load()<=0 && capture_pending_.empty()) {capture_prewarm_(sw_colour_[eye].Get(),24);capture_prewarm_(sw_pass_->words(),16);}
-                    keep_spacewarp_prev_(eye,S,O,grips_now,cam,view.fov);
+                    keep_spacewarp_prev_(eye,S,O,grips_now,cam,view.fov,p.colour_m,p.colour_tan);
                     continue;
                 }
                 XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};uint32_t index{};
@@ -3660,7 +3859,7 @@ public:
                             else if(spacewarp_capture_alt==4) alt.legs_on=false;  // v1438: without the leg rule
                             else if(spacewarp_capture_alt==5) alt.crack_reach=2;  // v1438: the v1437 crack reach
                             else if(spacewarp_capture_alt==6) alt.hand_scenery=false;  // v1438: the v1437 hand volumes
-                            else if(spacewarp_capture_alt==7) {clear_body(alt);fill_body(alt,!spacewarp_body2,false);}  // v1460: the other body rule (v1445's or the image's)
+                            else if(spacewarp_capture_alt==7) {clear_body(alt);fill_body(alt,!spacewarp_body2,false,leg_share);}  // v1460: the other body rule (v1445's or the image's)
                             else alt.soft_edges=!p.soft_edges;
                             if(sw_pass_->run(context_.Get(),alt_in,alt,rtv.Get(),width_,height_)) afw_capture_save_(target,std::wstring(n)+L"generated-alt");
                             drawn=sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_);
@@ -3679,7 +3878,7 @@ public:
                 if(!drawn) return skip("pass refused");
                 sw_views_[eye]={XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
                 sw_views_[eye].pose=sw_to_pose(head*Vimg);sw_views_[eye].fov=image_fov;
-                keep_spacewarp_prev_(eye,S,O,grips_now,cam,view.fov);
+                keep_spacewarp_prev_(eye,S,O,grips_now,cam,view.fov,p.colour_m,p.colour_tan);
                 sw_views_[eye].subImage.swapchain=chains_[eye];
                 sw_views_[eye].subImage.imageRect.extent={static_cast<int32_t>(width_),static_cast<int32_t>(height_)};
             }

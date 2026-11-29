@@ -2967,8 +2967,17 @@ static d2vr::PendingViews<d2vr::WarpPlaySpace> alt_play; // v1184: the play spac
 // Spacewarp (docs/SPACEWARP-PLAN-2026-11-19.md section 10): knob build/spacewarp (text "always": hold half rate). True stereo only (off
 // in performance mode); needs the FSR/DLSS per-eye depth copies. Setup records both eyes' game cameras into alt_cameras, the Present
 // hands them and the depth copies to GameXr, which generates the frames in between.
-static bool spacewarp_carry_fix_knob=false,spacewarp_forearm_knob=false;   // 2026-11-29 (Fable 5.2) build/spacewarp-carry-fix, build/spacewarp-forearm
+// 2026-11-29 (Fable 5.2): carry fix and forearm capsules default on since the elbow fix (DOTO paired pc2: reach 0.503 -> 0.452 %, 5/0;
+// walk + sweep 6/2); build/spacewarp-no-carry-fix, build/spacewarp-no-forearm. The hand-step blend: build/spacewarp-no-hand-blend.
+static bool spacewarp_carry_fix_knob=true,spacewarp_forearm_knob=true,spacewarp_hand_blend_knob=true,spacewarp_hand_skeleton_knob=true,spacewarp_temporal_fill_knob=true,spacewarp_near_scenery_knob=true,spacewarp_legs_game_time_knob=false;
 static bool spacewarp_edge_gather_knob=true;   // 2026-11-29: silhouette pixels gather by back-projection (plan 3.4); build/spacewarp-no-edge-gather = off
+// 2026-11-29 (game clock, game_clock.hpp): locomotion, movers and legs step in GAME time (build/spacewarp-loco-steps: the v1536 display-time
+// steps); the target is the smooth timeline (auto outside truth mode; build/spacewarp-loco-smooth) or the next real frame's whole ticks (auto in
+// truth mode; build/spacewarp-loco-ticks); build/spacewarp-trace writes sw-trace.csv (one row a real frame); build/spacewarp-elbow-latest: the
+// elbows as v1536 recorded them (the previous frame's image)
+static bool spacewarp_stereo_fill_knob=true;   // 2026-11-29 stereo fill (spacewarp_pass.hpp); build/spacewarp-no-stereo-fill: off
+static bool spacewarp_loco_clock_knob=true,spacewarp_trace_knob=false,spacewarp_elbow_latest_knob=false;static int spacewarp_loco_target_knob=0;
+static std::uint64_t spacewarp_image_elbows=0,spacewarp_image_elbow_misses=0;
 static bool sim_pose_time_knob=false,sim_paced_knob=false;   // 2026-11-29 build/sim-pose-time, build/sim-paced (simulated_xr Control)
 static double spacewarp_depth_jitter_knob=0;   // 2026-11-29 build/spacewarp-depth-jitter [multiplier, default 1]: the depth's raster jitter into the pass
 static bool spacewarp_knob=false,spacewarp_truth_knob=false,spacewarp_drawn_all_knob=false,spacewarp_loco_newest_knob=true,spacewarp_arm_segments_knob=false;static std::atomic<bool> spacewarp_always_knob{false};  // v1424: also the dev command `spacewarp always|auto`
@@ -3019,10 +3028,11 @@ static std::array<d2vr::SpacewarpWeaponLocal,2> spacewarp_weapons{};static std::
 static std::array<d2vr::SpacewarpWeaponLocal,2> spacewarp_held_bodies{};static std::array<ULONGLONG,2> spacewarp_held_tick{};
 static bool stale_afw2_knob=false; // v1184: build/afw2; v1216: default on in performance mode, build/no-afw2
 static bool rig_forensics_knob=false; // v1216: build/rig-forensics (RigMask draw-time probe, rig-dump-*.bin, image-skin log; off even with diagnostics)
-static std::array<d2vr::WorldTrackedPose,2> warp_grips{};static unsigned warp_grip_bits{};
+static std::array<d2vr::WorldTrackedPose,2> warp_grips{};static unsigned warp_grip_bits{};static d2vr::GameClock warp_clock{};   // 2026-11-29: the Setup's game clock
 // v1534 (user: "spacewarp: a lot of artifacts around the hand and on weapons"; Fable 5.2): the hands drawn off their controller this frame (the weapon
 // grip filter, the recoil kick, the clamp): spacewarp moves them by their drawn grip's own step (WarpCamera::drawn_bits)
 static unsigned warp_drawn_bits{},warp_steady_bits{},warp_kick_bits{};
+static std::array<float,2> warp_reach_over{};   // 2026-11-29: the reach clamp's pull on each drawn hand this frame (WarpCamera::reach_over)
 // v1193 diagnostic (sim-pose-hold truth dumps: "hands move on the frame after the pose changed"): each Setup's hand positions per stage of the
 // drawn-hand pipeline, keyed by display frame: 0 the XR grip (tracking space), 1 in the world (raw), 2 the palm, 3 after the clamp, 4 after
 // the hand-body visual choice, 5 drawn (after hand-weapon contact and the held clamp); plus the head origin and hand centre (game world / tracking).
@@ -8694,9 +8704,13 @@ static std::string run_test_command(const std::string& line) {
         else if(v=="variant") {std::string m;in>>m;   // 2026-11-29 truth A/B in one session: base (the defaults) or one change from them
             spacewarp_drawn_all_knob=m!="controller-hands";spacewarp_loco_newest_knob=m!="loco-average";spacewarp_arm_segments_knob=m=="arm-segments";
             spacewarp_edge_gather_knob=m!="no-edge-gather";spacewarp_depth_jitter_knob=m=="depth-jitter"?1.:m=="depth-jitter-neg"?-1.:0.;}
+        else if(v=="loco") {std::string m;in>>m;   // 2026-11-29 game clock A/B: loco clock|steps (the model), auto|smooth|ticks (its target)
+            if(m=="clock" || m=="steps") spacewarp_loco_clock_knob=m=="clock";else if(m=="auto" || m=="smooth" || m=="ticks" || m=="global") spacewarp_loco_target_knob=m=="ticks"?2:m=="smooth"?1:m=="global"?3:0;}
+        else if(v=="elbows") {std::string m;in>>m;if(m=="image" || m=="latest") spacewarp_elbow_latest_knob=m=="latest";}   // 2026-11-29
+        else if(v=="stereo") {std::string m;in>>m;if(m=="on" || m=="off") spacewarp_stereo_fill_knob=m=="on";}   // 2026-11-29 stereo fill on|off
         else if(v=="alt" && game_xr) {std::string m;unsigned bits=0;   // 2026-11-29 truth mode: the paired -alt pass flips these (alt none|gather|carry|forearm|jitter, or several: alt carry.forearm)
             in>>m;for(std::size_t s=0;s<=m.size();) {const auto e=m.find('.',s);const auto w=m.substr(s,e==std::string::npos?std::string::npos:e-s);
-                bits|=w=="gather"?1u:w=="carry"?2u:w=="forearm"?4u:w=="jitter"?8u:0u;if(e==std::string::npos) break;s=e+1;}
+                bits|=w=="gather"?1u:w=="carry"?2u:w=="forearm"?4u:w=="jitter"?8u:w=="stereo"?16u:w=="drawn" || w=="ctrl"?32u:w=="skel"?64u:w=="temporal"?128u:w=="legshare"?256u:w=="near"?512u:0u;if(e==std::string::npos) break;s=e+1;}
             game_xr->spacewarp_truth_alt=bits;}
         return game_xr?game_xr->pacer_status_json():std::string("no XR session");
     }
@@ -12359,7 +12373,7 @@ void prepare_head_view(void* view) noexcept {
                     const bool clamp_live=game_logic_mask()==2;
                     // C14 decides only on covered windows: an epoch change or a world-UI pause starts a new one (N4).
                     {static std::uint64_t budget_epoch{};if(clamp_epoch!=budget_epoch || !clamp_live) {hand_clamp_budget.reset_window();budget_epoch=clamp_epoch;}}
-                    ++hand_clamp_frame;for(auto& status:hand_clamp_status) status.active.store(false);
+                    ++hand_clamp_frame;warp_reach_over={};for(auto& status:hand_clamp_status) status.active.store(false);
                     for(unsigned side=0;side<2;++side) if(hands.hands&(1u<<side)) {
                         auto& g=hands.grips[side];const auto raw=raw_grips[side],palm=palm_grips[side]; // raw: swing speed (C9); palm: the clamp's input
                         // Collision shapes from the weapon models: the sword's visible tip is .63 m out (projected tip check), thin.
@@ -12446,6 +12460,7 @@ void prepare_head_view(void* view) noexcept {
                         const bool clamp_yield=d2vr::clamp_yields(side,authored_hands,carry_bits,physical_grab_requested && native_grab.holding(side)) || (held_clamp_live.releasing && held_clamp_live.side==(side&1u));   // a pending safe release owns the clamp's slots
                         bool reach_clamped=false;
                         const auto target=clamp_yield || !reach_fresh?palm:d2vr::reach_clamp(palm,arm_reach.reach[side],&reach_clamped);
+                        if(reach_clamped) warp_reach_over[side]=static_cast<float>(d2vr::length(target.position-palm.position));   // 2026-11-29
                         refresh_clamp_probes(side,palm);
                         const auto& probes=clamp_probes[side];
                         clamp_motion[side].sample(target.position,clamp_now);const auto velocity=clamp_motion[side].velocity();
@@ -14055,12 +14070,15 @@ void prepare_head_view(void* view) noexcept {
         const XrQuaternionf rendered_orientation{static_cast<float>(orientation.x),static_cast<float>(orientation.y),static_cast<float>(orientation.z),static_cast<float>(orientation.w)};
         ++head_writes;
         if(spyglass_scope_enabled && eye_slot==1) spyglass_scope_note(alt_display,scope_m); // the Present that shows this image reads the factor back
+        // 2026-11-29: the game clock of the frame this view renders, read once here for both recording branches below (performance mode and the
+        // paired layer-pose sync that true-stereo spacewarp uses); v1540 read it inside the first branch only, so true stereo never had a clock
+        warp_clock=spacewarp_knob?d2vr::read_game_clock(image_base,[](std::uintptr_t a,void* o,std::size_t n) {try {return read_self(a,o,n);} catch(...) {return false;}}):d2vr::GameClock{};
         if(alternate_on() && stereo_active.load()) { // alternate-eye: this view (the parity eye's own pose and FOV, or one of a paired frame) is recorded for
             // the Present that shows its image and promoted into GameXr there; until then the other eye keeps its kept record
             const int logical_eye=alt_eye>=0?alt_eye:eye;
             const XrView recorded=game_xr->rendered_view(static_cast<UINT>(logical_eye),{render_fov.left,render_fov.right,render_fov.up,render_fov.down},cant?&rendered_orientation:nullptr);
             alt_pending.record(alt_display,logical_eye,recorded,game_xr->pose_epoch(),game_xr->tracking_prediction_time(),game_xr->locate_cpu_time());
-            if(!authored_camera) alt_cameras.record(alt_display,logical_eye,{world,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms,warp_drawn_bits,warp_elbows,warp_elbow_bits},game_xr->pose_epoch(),0,0); // v796: the camera it renders (v802: and the hands)
+            if(!authored_camera) alt_cameras.record(alt_display,logical_eye,{world,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms,warp_drawn_bits,warp_elbows,warp_elbow_bits,warp_clock,warp_reach_over},game_xr->pose_epoch(),0,0); // v796: the camera it renders (v802: and the hands)
             std::optional<d2vr::WarpPlaySpace> play; // v1184: the play space of this Setup (same for the companion: one head pose, one play space)
             if(!authored_camera) try {play=d2vr::warp_play_space(d2vr::to_game_pose({head_origin.position,{0,0,0,1}},head_origin,anchor,1.0),warp_grips,warp_grip_bits);} catch(...) {}
             if(play) alt_play.record(alt_display,logical_eye,*play,game_xr->pose_epoch(),0,0);
@@ -14086,7 +14104,7 @@ void prepare_head_view(void* view) noexcept {
                     if(!authored_camera) { // v796: that eye's game camera at this Setup (its own pupil and rendered orientation)
                         const auto& o=companion->pose.orientation;const d2vr::Vec3 other_pupil{v.pose.position.x,v.pose.position.y,v.pose.position.z};
                         const auto target_pose=d2vr::to_game_pose({head_origin.position+head_offset+(other_pupil-centre),{o.x,o.y,o.z,o.w}},head_origin,anchor,1.0);
-                        alt_cameras.record_companion(alt_display,static_cast<int>(other),{target_pose,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms,warp_drawn_bits,warp_elbows,warp_elbow_bits});
+                        alt_cameras.record_companion(alt_display,static_cast<int>(other),{target_pose,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms,warp_drawn_bits,warp_elbows,warp_elbow_bits,warp_clock,warp_reach_over});
                         if(rig_target_knob) {const auto& f=companion->fov; // v1190: the rig target's cameras (E is made at the end of Setup)
                             rig_target_pending={true,world,target_pose,std::tan(f.angleLeft),std::tan(f.angleRight),std::tan(f.angleUp),std::tan(f.angleDown),logical_eye};}
                         if(play) alt_play.record_companion(alt_display,static_cast<int>(other),*play);
@@ -14103,7 +14121,7 @@ void prepare_head_view(void* view) noexcept {
                 if(mono) recorded.pose.position=xr_eye.pose.position;
                 alt_pending.record(alt_display,static_cast<int>(sync_eye),recorded,game_xr->pose_epoch(),game_xr->tracking_prediction_time(),game_xr->locate_cpu_time());
                 if(spacewarp_knob && !mono && !authored_camera) // spacewarp: the game camera this eye renders (and the drawn hands), for its frame in between
-                    alt_cameras.record(alt_display,static_cast<int>(sync_eye),{world,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms,warp_drawn_bits,warp_elbows,warp_elbow_bits},game_xr->pose_epoch(),0,0);
+                    alt_cameras.record(alt_display,static_cast<int>(sync_eye),{world,(*optical)[10],(*optical)[11],warp_grips,warp_grip_bits,warp_palms,warp_drawn_bits,warp_elbows,warp_elbow_bits,warp_clock,warp_reach_over},game_xr->pose_epoch(),0,0);
                 if(alt_pose_trace_on()) alt_pose_trace_setup(alt_display,static_cast<int>(sync_eye),recorded,position,basis);
             }
         } else if(mono) { // the one image serves both projection layers: same centre pose, same (union) FOV, so rendered_mask_ reaches 3
@@ -16530,6 +16548,13 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                             for(UINT slot_eye=0;slot_eye<2;++slot_eye) if(alt_slot->mask&(1u<<slot_eye))
                                 game_xr->record_rendered_view(slot_eye,alt_slot->view[slot_eye],alt_slot->display_time[slot_eye],alt_slot->locate_cpu_time[slot_eye]);
                         if(game_xr) {game_xr->spacewarp_enabled=spacewarp_knob && !alternate_on();game_xr->spacewarp_always=spacewarp_always_knob;game_xr->spacewarp_truth=spacewarp_truth_knob;game_xr->spacewarp_drawn_all=spacewarp_drawn_all_knob;game_xr->spacewarp_loco_newest=spacewarp_loco_newest_knob;game_xr->spacewarp_arm_segments=spacewarp_arm_segments_knob;game_xr->spacewarp_depth_jitter=spacewarp_depth_jitter_knob;game_xr->spacewarp_edge_gather=spacewarp_edge_gather_knob;game_xr->spacewarp_carry_fix=spacewarp_carry_fix_knob;game_xr->spacewarp_forearm=spacewarp_forearm_knob;
+                            game_xr->spacewarp_hand_blend=spacewarp_hand_blend_knob;game_xr->spacewarp_hand_skeleton=spacewarp_hand_skeleton_knob;game_xr->spacewarp_temporal_fill=spacewarp_temporal_fill_knob;game_xr->spacewarp_near_scenery=spacewarp_near_scenery_knob;game_xr->spacewarp_legs_game_time=spacewarp_legs_game_time_knob;game_xr->spacewarp_stereo_fill=spacewarp_stereo_fill_knob;game_xr->spacewarp_loco_clock=spacewarp_loco_clock_knob;game_xr->spacewarp_loco_target=spacewarp_loco_target_knob;   // 2026-11-29 game clock
+                            if(spacewarp_trace_knob && !game_xr->spacewarp_trace) {if(game_xr->afw_capture_dir.empty()) game_xr->afw_capture_dir=output_directory.always().wstring();game_xr->spacewarp_trace=true;}
+                            game_xr->spacewarp_image_elbows=spacewarp_image_elbows;game_xr->spacewarp_image_elbow_misses=spacewarp_image_elbow_misses;
+                            if(spacewarp_trace_knob || spacewarp_truth_knob) {   // 2026-11-29 trace / truth mode: the game clock and the player root as this Present sees them
+                                game_xr->spacewarp_clock_now=d2vr::read_game_clock(image_base,[](std::uintptr_t a,void* o,std::size_t n) {try {return read_self(a,o,n);} catch(...) {return false;}});
+                                try {game_xr->spacewarp_root_now=render_player_root();} catch(...) {game_xr->spacewarp_root_now.reset();}
+                            }
                             game_xr->spacewarp_palm_reach=spacewarp_palm_reach_knob;game_xr->spacewarp_drawn_step=!spacewarp_raw_hands_knob;game_xr->spacewarp_held_far=!spacewarp_no_held_far_knob;game_xr->spacewarp_tint_held=spacewarp_tint_held_knob;game_xr->spacewarp_soft_edges=!spacewarp_legacy_edges_knob;game_xr->spacewarp_sharp=!spacewarp_bilinear_knob;game_xr->spacewarp_body=!spacewarp_no_body_knob;game_xr->spacewarp_overlays=!spacewarp_baked_overlays_knob;game_xr->spacewarp_tint_classes=spacewarp_tint_classes_knob;
                             if(spacewarp_knob) {std::lock_guard<std::mutex> l(spacewarp_weapons_mutex);game_xr->spacewarp_weapon=spacewarp_weapons;}
                             game_xr->spacewarp_body_root=spacewarp_knob && !spacewarp_no_body_knob?render_player_root():std::nullopt;  // v1432: the player's body cylinder
@@ -16541,8 +16566,38 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                             {static std::uint64_t last_generated=0;static UINT64 last_tick=0;const auto generated=game_xr->spacewarp_generated;const auto tick=GetTickCount64();  // v1426
                              if(generated!=last_generated) {last_generated=generated;last_tick=tick;} spacewarp_recent=last_tick && tick-last_tick<1000;}}
                         if(spacewarp_knob && !alternate_on() && pair_ready && alt_slot && game_xr) { // spacewarp: both eyes' game cameras and depth of this Present
-                            if(const auto cameras=alt_cameras.take(number))
+                            if(auto cameras=alt_cameras.take(number)) {
+                                // 2026-11-29 (truth runs: the forearm capsules lost while walking): Setup recorded the LATEST solved image's elbows, and
+                                // at Setup that is the previous frame's (begin_image solves this frame's publication at its render, after the Setup):
+                                // walking, the elbows' own step then held the difference of two play-space steps (uneven by a whole game tick).
+                                // The image this Present shows began at frames - 1 (begin_image(frames) before this Present's ++frames).
+                                if(!spacewarp_elbow_latest_knob) {
+                                    static std::array<int,2> elbow_joint{-1,-1};std::array<d2vr::Vec3,2> elbows{};unsigned bits=0;
+                                    for(unsigned side=0;side<2;++side) {
+                                        if(elbow_joint[side]<0) elbow_joint[side]=full_body.arm_joint_index(side,side?"right_elbow_jnt":"left_elbow_jnt");
+                                        if(elbow_joint[side]>=0 && number>0) if(const auto x=full_body.image_world(side,static_cast<unsigned>(elbow_joint[side]),number-1)) {elbows[side]=x->p;bits|=1u<<side;}
+                                    }
+                                    if(bits) ++spacewarp_image_elbows;else ++spacewarp_image_elbow_misses;
+                                    for(UINT e=0;e<2;++e) {cameras->view[e].elbows=elbows;cameras->view[e].elbow_bits=bits;}
+                                }
+                                {   // 2026-11-29: each hand's skeleton as the shown image draws it (spacewarp hand ownership)
+                                    static const char* const names[16]={"wrist","thumb_01","thumb_02","thumb_end","index_01","index_03","index_end","medium_01","medium_03",
+                                        "medium_end","ring_01","ring_03","ring_end","pinky_01","pinky_03","pinky_end"};
+                                    static std::array<std::array<int,16>,2> joint{};static bool looked=false;static unsigned retry=0;
+                                    if(!looked && retry++%60==0) {   // before calibration the skeletons are not there: ask again a second later
+                                        for(unsigned side=0;side<2;++side) for(unsigned j=0;j<16;++j) joint[side][j]=full_body.arm_joint_index(side,std::string(side?"right_":"left_")+names[j]+"_jnt");
+                                        looked=joint[0][0]>=0 && joint[1][0]>=0;
+                                    }
+                                    std::array<std::array<d2vr::Vec3,16>,2> hj{};unsigned hb=0;
+                                    if(looked && number>0) for(unsigned side=0;side<2;++side) {
+                                        bool ok=true;   // a joint this skeleton lacks stays at the origin (the shader ends that digit there)
+                                        for(unsigned j=0;j<16 && ok;++j) if(joint[side][j]>=0) {const auto x=full_body.image_world(side,static_cast<unsigned>(joint[side][j]),number-1);if(x) hj[side][j]=x->p;else ok=false;}
+                                        if(ok) hb|=1u<<side;
+                                    }
+                                    for(UINT e=0;e<2;++e) {cameras->view[e].hand_joints=hj;cameras->view[e].hand_joint_bits=hb;}
+                                }
                                 for(UINT e=0;e<2;++e) if(cameras->mask&(1u<<e)) game_xr->record_rendered_camera(e,cameras->view[e],number);
+                            }
                         {   // v1438/v1439: the drawn legs over the last three real frames (spacewarp's leg rule); a gap of more than one Present restarts
                             // the history. spacewarp_legs_lag 1: the newest upload is a frame ahead of this Present's image (the engine uploaded the body
                             // for the next frame before this Present), so the image shows the one before and the newest is where the legs go next
@@ -21160,10 +21215,18 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
                 spacewarp_truth_knob=spacewarp_knob && fs::exists(root/L"build"/L"spacewarp-truth");
                 spacewarp_drawn_all_knob=!fs::exists(root/L"build"/L"spacewarp-controller-hands");   // 2026-11-29: on by default (truth runs)
                 spacewarp_loco_newest_knob=!fs::exists(root/L"build"/L"spacewarp-loco-average");
+                spacewarp_loco_clock_knob=!fs::exists(root/L"build"/L"spacewarp-loco-steps");   // 2026-11-29 game clock (game_clock.hpp)
+                spacewarp_loco_target_knob=fs::exists(root/L"build"/L"spacewarp-loco-ticks")?2:fs::exists(root/L"build"/L"spacewarp-loco-smooth")?1:0;
+                spacewarp_stereo_fill_knob=!fs::exists(root/L"build"/L"spacewarp-no-stereo-fill");   // 2026-11-29
+                spacewarp_trace_knob=fs::exists(root/L"build"/L"spacewarp-trace");spacewarp_elbow_latest_knob=fs::exists(root/L"build"/L"spacewarp-elbow-latest");
                 {std::ifstream j(root/L"build"/L"spacewarp-depth-jitter");double m=1;spacewarp_depth_jitter_knob=!j?0.:(j>>m) && std::isfinite(m) && std::abs(m)<=2?m:1.;}
                 // default since the paired truth runs (pr2/pr2g: equal or better on every captured frame, worse on none; slow reach 0.036 -> 0.026 %)
                 spacewarp_edge_gather_knob=!fs::exists(root/L"build"/L"spacewarp-no-edge-gather");
-                spacewarp_carry_fix_knob=fs::exists(root/L"build"/L"spacewarp-carry-fix");spacewarp_forearm_knob=fs::exists(root/L"build"/L"spacewarp-forearm");
+                spacewarp_carry_fix_knob=!fs::exists(root/L"build"/L"spacewarp-no-carry-fix");spacewarp_forearm_knob=!fs::exists(root/L"build"/L"spacewarp-no-forearm");
+                spacewarp_hand_blend_knob=!fs::exists(root/L"build"/L"spacewarp-no-hand-blend");spacewarp_hand_skeleton_knob=!fs::exists(root/L"build"/L"spacewarp-no-hand-skeleton");
+                spacewarp_temporal_fill_knob=!fs::exists(root/L"build"/L"spacewarp-no-temporal-fill");   // 2026-11-29
+                spacewarp_near_scenery_knob=!fs::exists(root/L"build"/L"spacewarp-no-near-scenery");
+                spacewarp_legs_game_time_knob=fs::exists(root/L"build"/L"spacewarp-legs-game-time");   // 2026-11-29
                 spacewarp_arm_segments_knob=fs::exists(root/L"build"/L"spacewarp-arm-segments");   // opt-in (truth t4: no gain)   // 2026-11-29: game_xr GameXr::spacewarp_truth
                 // v1418 diagnostics: the palm reach in metres (0.02..0.5; else the default), the held-far-part rule off, its pixels tinted
                 std::ifstream reach(root/L"build"/L"spacewarp-palm-reach");double metres=0;
