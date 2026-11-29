@@ -93,6 +93,9 @@ static void frames(unsigned n) {auto r=reader;for(unsigned i=0;i<n;++i) {clock_s
 static const std::array<float,9> up_axis{1,0,0,0,1,0,0,0,1};
 
 int main() {
+    // v1547 / DOTO v145852 (user: "a shrapnel mine put on the belt turned into a hook mine"): the two mines stay two kinds with two pouch keys
+    assert(game_kind(Kind::spring_razor)!=game_kind(Kind::hook_mine));
+    assert(std::strcmp(equip_key(game_kind(Kind::spring_razor)),equip_key(game_kind(Kind::hook_mine)))!=0);
     // ---- kinds ----
     assert(classify("models/weapons/gadgets/regular_grenade_equipment.def")==Kind::regular_grenade);
     assert(classify("Models/Weapons/Gadgets/STICKY_GRENADE_EQUIPMENT.def")==Kind::sticky_grenade);

@@ -2667,6 +2667,9 @@ public:
     bool spacewarp_near_scenery{true};   // 2026-11-29: near scenery is not the rig (build/spacewarp-no-near-scenery: off)
     bool spacewarp_legs_game_time{};   // 2026-11-29: the drawn legs step by the display-time share; build/spacewarp-legs-game-time: by game time
     bool spacewarp_temporal_fill{true};std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_prev_colour_;std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>,2> sw_prev_colour_srv_;
+    std::array<bool,2> sw_prev_swap_{};   // v1547: the kept and the previous colour trade places at generate_spacewarp_'s exit (no copy)
+    double spacewarp_palm_core{.12};   // v1547: build/spacewarp-palm-core <cm>
+    bool spacewarp_weapon_blend{};   // v1547: the hand-step blend for weapon hands too (build/spacewarp-weapon-blend; v1546 behaviour)
     bool spacewarp_stereo_fill{true};std::uint64_t spacewarp_stereo_eyes{};   // 2026-11-29 stereo fill (spacewarp_pass.hpp); build/spacewarp-no-stereo-fill: off
     bool spacewarp_loco_clock{true};int spacewarp_loco_target{0};std::uint64_t spacewarp_loco_clock_n{};double spacewarp_loco_ahead_ms{},spacewarp_loco_span_ms{};int spacewarp_loco_ticks{-1};
     // 2026-11-29: the display-time line (game_clock_ahead latency_off): a running mean of each real frame's display time minus its GLOBAL
@@ -3287,7 +3290,10 @@ public:
                     if(FAILED(device->CreateTexture2D(&cd,nullptr,&sw_prev_colour_[eye])) || FAILED(device->CreateShaderResourceView(sw_prev_colour_[eye].Get(),&sv,&sw_prev_colour_srv_[eye])))
                         {sw_prev_colour_[eye].Reset();sw_prev_colour_srv_[eye].Reset();}
                 }
-                if(sw_prev_colour_[eye]) {context_->CopyResource(sw_prev_colour_[eye].Get(),sw_colour_[eye].Get());prev.colour_m=colour_m;prev.colour_tan=colour_tan;prev.colour_ok=true;}
+                // v1547 (user: "spacewarp got more expensive for the GPU; can it be cheaper at the same quality"): no full-resolution copy; the kept
+                // image and the previous one trade places once both eyes' passes ran (generate_spacewarp_'s exit: the other eye's stereo fill
+                // reads this eye's kept image), and the next real frame's keep_spacewarp_eye_ overwrites the old one
+                if(sw_prev_colour_[eye]) {sw_prev_swap_[eye]=true;prev.colour_m=colour_m;prev.colour_tan=colour_tan;prev.colour_ok=true;}
             }
         } catch(...) {prev.valid=false;}
     }
@@ -3340,6 +3346,8 @@ public:
         }
     }
     void generate_spacewarp_(const XrFrameEndInfo& real) noexcept {
+        struct PrevSwap {GameXr& g;~PrevSwap() {for(UINT eye=0;eye<2;++eye) if(g.sw_prev_swap_[eye]) {   // v1547: see keep_spacewarp_prev_
+            std::swap(g.sw_prev_colour_[eye],g.sw_colour_[eye]);std::swap(g.sw_prev_colour_srv_[eye],g.sw_colour_srv_[eye]);g.sw_prev_swap_[eye]=false;g.sw_kept_[eye]=false;}}} prev_swap{*this};
         release_spacewarp_images_();sw_pending_=false;
         if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}  // v1450: a frame never sent nor dropped (not expected)
         if(!capture_pending_.empty()) afw_capture_pump_();   // 2026-11-29 truth captures, one a frame
@@ -3459,7 +3467,14 @@ public:
                         sw_lat_ok_=true;sw_lat_off_=std::clamp(y-sw_lat_mean_,-.004,.004);
                     } else {sw_lat_ok_=false;sw_lat_off_=0;}
                 }
-                if(clock_ok) {game_ahead=game_clock_ahead(cam.clock,static_cast<double>(slot_time-display)*1e-9,whole_ticks,spacewarp_loco_target==3?0.:sw_lat_off_);
+                // v1547 / DOTO v145852 (user, headset v1546 and v145851: "the image trembles strongly, as if rendered with small offsets very fast,
+                // almost always, especially when moving; it appeared in this version; spacewarp must work at 36-45 Hz, not be tuned for 120 Hz";
+                // Fable 5.2): the v1546 target put the generated frame on the display-time line while the real frames stay where the game drew them
+                // (whole ticks, the frame's own sampling time), so every real frame's offset from that line came back as an alternating 45 Hz offset.
+                // Production now rides with its own real frame: the clock's speed per game second times the display lead (no tick or latency
+                // terms; the same at 36 and 45 Hz). build/spacewarp-loco-smooth = the v1546 line, -ticks = the truth target.
+                const bool ride=!whole_ticks && spacewarp_loco_target==0;
+                if(clock_ok) {game_ahead=ride?static_cast<double>(slot_time-display)*1e-9:game_clock_ahead(cam.clock,static_cast<double>(slot_time-display)*1e-9,whole_ticks,spacewarp_loco_target==3?0.:sw_lat_off_);
                     // 2026-11-29 (trace d2-pc2: at the Present that generates, D2's clock already held the NEXT frame's game time in 6625 of 6625
                     // frames; DOTO's never did): in truth mode that next frame is the truth, so its game time replaces the whole-tick guess
                     if(whole_ticks && spacewarp_clock_now.valid && spacewarp_clock_now.game>cam.clock.game+1e-6 && spacewarp_clock_now.game-cam.clock.game<.11)
@@ -3505,6 +3520,11 @@ loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
                     // won, sweeps 19/3, reaches 12/0; standing, the blend won the hip sweeps): a hand the clamp holds rides the shoulder, so the
                     // controller's share fades out from 1 to 3 cm of clamp
                     const double w=sw_hand_learn_[side].w*(1-std::clamp((static_cast<double>(cam.reach_over[side])-.01)/.02,0.,1.));
+                    // v1547 (user, headset v1546/v145851: "unacceptable artifacts around the weapon when I swing it"; paired truth d2-draw1, sword
+                    // swing: the drawn step alone 2/0 better, hands layer 10.5 % -> 5.9 %): a hand holding a weapon body is drawn through the weapon
+                    // grip's steadying filter, so the controller's share brings back the motion the filter took out (v1534); only an empty hand
+                    // blends. build/spacewarp-weapon-blend: every hand, as v1546.
+                    if(spacewarp_weapon[side].valid && !spacewarp_weapon_blend) continue;
                     if(sw_hand_learn_[side].have && w>1e-3) hand_step[side]=hand_step[side]*(hand_step[side].inverse()*grip_step[side]).power(std::min(w,1.));
                 }
                 const auto motion=spacewarp_eye_motion(S,V,locomotion,head,hand_step);
@@ -3590,7 +3610,10 @@ loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
                     for(unsigned j=0;j<16;++j) {const Vec3& x=cam.hand_joints[side][j];p.hand_joint[side][j]=length(x)>1e-6?Si.apply({x.x,x.y,x.z}):std::array<double,3>{};}
                 }
                 p.rest=to_pass(motion.rest);p.rest_on=true;p.rig_near=.5;  // no rig mask in true stereo: within arm's reach is the rig
-                p.near_scenery=spacewarp_near_scenery;   // 2026-11-29 (needs prev_on and carry_on, set below)
+                // 2026-11-29 (needs prev_on and carry_on, set below). v1547 (GPU): only while the play space moves; standing, the carried and the
+                // still reprojection are the same and the test (two previous-frame lookups per near texel) cannot change a texel
+                p.near_scenery=spacewarp_near_scenery && (locomotion.step()>5e-4 || locomotion.angle()>5e-4);
+                p.palm_core=spacewarp_palm_core;   // v1547
                 // v1418: the drawn grips (world; the camera convention, only their changes and forward axes are used) and this eye's previous
                 // real frame: what a hand holds past its palm's reach (a sword's blade, a gun's barrel) follows the hand when that frame shows it
                 // moved with the hand and did not stand still in the world
@@ -3821,6 +3844,7 @@ loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
                         if(spacewarp_truth_alt&128u) pa.temporal_fill=!pa.temporal_fill && in.prev_colour!=nullptr;   // 2026-11-29
                         if(spacewarp_truth_alt&256u) {clear_body(pa);fill_body(pa,spacewarp_body2,false,leg_share_other);}   // 2026-11-29: the legs by the other share
                         if(spacewarp_truth_alt&512u) pa.near_scenery=!pa.near_scenery;   // 2026-11-29
+                        if(spacewarp_truth_alt&1024u) pa.palm_core=pa.palm_core>.09?.06:.12;   // v1547: the palm core 12 <-> 6 cm
                         if(spacewarp_truth_alt&8u) pa.depth_jitter=pa.depth_jitter[0]!=0 || pa.depth_jitter[1]!=0?std::array<double,2>{}:std::array<double,2>{stale_depth_jitter_[eye][0],stale_depth_jitter_[eye][1]};
                         if(sw_truth_alt_target_[eye]) {D3D11_TEXTURE2D_DESC h{};sw_truth_alt_target_[eye]->GetDesc(&h);if(h.Width!=td.Width || h.Height!=td.Height) sw_truth_alt_target_[eye].Reset();}
                         if(!sw_truth_alt_target_[eye]) {D3D11_TEXTURE2D_DESC k=td;k.Format=sw_typeless_(td.Format);k.Usage=D3D11_USAGE_DEFAULT;k.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;

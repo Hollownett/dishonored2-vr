@@ -502,7 +502,7 @@ public:
         return image_out_.arm[side][joint].p;
     }
     Xf attachment_target(unsigned side,const Xf& grip) const {std::lock_guard<std::mutex> lock(mutex_);return hand_target(side&1u,grip);}   // the attachment joint a grip asks for (frame-order trace)
-    void clear() {std::lock_guard<std::mutex> lock(mutex_);contact_model_.reset();image_valid_=false;image_held_ok_=false;body_pelvis_model_valid_=false;have_track_=have_out_=have_native_body_=false;have_root_last_=have_root_at_publish_=have_root_solved_=false;have_xr_latest_=false;have_heading_last_=have_heading_at_publish_=have_heading_solved_=false;
+    void clear() {std::lock_guard<std::mutex> lock(mutex_);contact_model_.reset();image_valid_=false;image_held_ok_=false;body_pelvis_model_valid_=false;body_chest_model_valid_=false;have_track_=have_out_=have_native_body_=false;have_root_last_=have_root_at_publish_=have_root_solved_=false;have_xr_latest_=false;have_heading_last_=have_heading_at_publish_=have_heading_solved_=false;
         have_native_arm_[0]=have_native_arm_[1]=false;native_={};for(auto& c:gun_clip_) c.clear();legacy_gun_clip_.clear();gun_clip_have_last_=false;gun_clip_calm_=0;gun_clip_type_=0;clip_fallbacks_={};last_={};solved_track_={};diag_={};chest_heading_={1,0,0};solver_.reset();}
     void clear_calibration() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -608,6 +608,23 @@ public:
     // v1523 (user, D2 headset v1522: "only the Heart icon still lags behind"): a world point placed from the last body upload's frames (the chest
     // pocket's hint, from the controls thread's body frames) as the GPU draws that upload: through the upload's conversion into model space, then
     // the model frame `live`. Nothing before the first upload.
+    // v1547 (user, D2 headset v1546: "the Heart icon on the chest still lags; the belt icons are fine"; Fable 5.2): upload_point_in carries a chest
+    // point the controls thread made from an OLDER solve, so the walk between that solve and this upload stayed in it. The chest as the GPU draws
+    // the last body upload instead (center_spine03_jnt in the model frame `live`), with its levelled forward and left, as holster_rig's chest frame.
+    std::optional<std::array<Vec3,3>> upload_chest_in(const std::array<float,15>& live) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!body_chest_model_valid_) return {};
+        try {
+            const auto& sk=solver_.skeleton(0);
+            const int chest=sk.find("center_spine03_jnt");if(chest<0 || chest>=20) return {};
+            const auto w=to_world(frame_of(live),body_chest_model_);
+            auto forward=rotated(body::mul(w.q,body::conj(sk.bind[static_cast<std::size_t>(chest)].q)),{1,0,0});forward.z=0;
+            const double l=length(forward);
+            if(!finite(w.p) || !(l>.1)) return {};   // pitched near vertical: the controls thread's carried point stands
+            forward=forward*(1/l);
+            return std::array<Vec3,3>{w.p,forward,Vec3{-forward.y,forward.x,0}};
+        } catch(...) {return {};}
+    }
     std::optional<Vec3> upload_point_in(const std::array<float,15>& live,Vec3 p) const {
         std::lock_guard<std::mutex> lock(mutex_);
         if(!body_pelvis_model_valid_) return {};
@@ -631,6 +648,7 @@ public:
         const auto pelvis_index=sk.find("center_root_jnt");
         diag_.pelvis=to_world(conv,to_xf(out[pelvis_index]));
         body_pelvis_model_=to_xf(out[pelvis_index]);body_pelvis_model_valid_=true;body_conv_=conv;   // v1521: as uploaded (model space), for upload_pelvis_in / upload_point_in
+        if(const auto ci=sk.find("center_spine03_jnt");ci>=0 && ci<20) {body_chest_model_=to_xf(out[static_cast<std::size_t>(ci)]);body_chest_model_valid_=true;}   // v1547: upload_chest_in
         const auto pelvis_heading=body::mul(diag_.pelvis.q,body::conj(sk.bind[pelvis_index].q));
         diag_.pelvis_forward=rotated(pelvis_heading,{1,0,0});
         diag_.pelvis_left=rotated(pelvis_heading,{0,1,0});
@@ -957,7 +975,7 @@ private:
         return out;
     }
     body::Output image_out_{};bool image_valid_{},image_held_ok_{};std::uint64_t image_fit_{},image_begins_{},image_frame_{};
-    Xf body_pelvis_model_{};bool body_pelvis_model_valid_{};Frame body_conv_{};   // v1521: the last body upload's pelvis in model space and its world -> model conversion
+    Xf body_pelvis_model_{};bool body_pelvis_model_valid_{};Frame body_conv_{};Xf body_chest_model_{};bool body_chest_model_valid_{};   // v1521: the last body upload's pelvis in model space and its world -> model conversion
     ImageCarry image_carry_{};bool image_carry_ok_{};   // v1258
     // v1104: the baked engine idle clip per type (model space, unscaled), built once. clip_for_type_locked picks the best authored
     // clip for a type: the calm captured one (v1370: a grip of that type), then the engine's own idle clip; never another type's.

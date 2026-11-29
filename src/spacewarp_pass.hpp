@@ -181,6 +181,7 @@ struct SpacewarpParams {
     // step carries it is scenery, not the rig (the upper arms move with the play space and keep the rule; standing still both tests pass
     // and nothing changes). Needs prev_on and carry_on.
     bool near_scenery{};
+    double palm_core{.12};   // v1547: a palm's core radius (m): every texel within it is that hand's (Core() in the shader)
 };
 
 class SpacewarpPass {
@@ -300,7 +301,9 @@ bool ToImage(float4 t,float3 q,out float2 uv) {
     const float2 a=q.xy/-q.z; uv=float2((a.x-t.x)/(t.y-t.x),(a.y-t.z)/(t.w-t.z)); return all(abs(uv)<1e6);
 }
 float3 Rigid(float4 R[3],float3 p) {return float3(dot(R[0].xyz,p)+R[0].w,dot(R[1].xyz,p)+R[1].w,dot(R[2].xyz,p)+R[2].w);}
-float2 TexelAt(uint2 t) {return (float2(t)+.5-depthJitter.xy)*grid.zw;}  // 2026-11-29: where depth texel t sampled the source view
+float2 TexelAt(uint2 t) {return (float2(t)+.5-depthJitter.xy)*grid.zw;}
+// v1547: a palm's core, every texel of which is that hand's (SpacewarpParams::palm_core; v1438-v1546 12 cm)
+float Core() {return depthJitter.z>0?depthJitter.z:.12;}  // 2026-11-29: where depth texel t sampled the source view
 float3 SourcePoint(uint2 t) {return Ray(srcTan,TexelAt(t))*Ahead(depthTex[t]);}
 )HLSL"
 R"HLSL(  // (split: MSVC caps one string literal at 16 KB)
@@ -418,10 +421,10 @@ uint ClassOf(uint2 t,float3 P) {
     // 2026-11-29 (Fable 5.2; truth runs: half the fast-reach error was the sleeve beyond a palm's reach, class 3 with no motion of its own while
     // the arm moved): each forearm capsule, past the palm's inner 12 cm, moves with its arm (ArmStep)
     if(opts.z>0) {
-        if(flags.x!=0u && elb0.w>0 && d0>.12 && d0<=d1 && ForearmHas(palm0,elb0,P)) return 1u|ARMW;
-        if(flags.y!=0u && elb1.w>0 && d1>.12 && ForearmHas(palm1,elb1,P)) return 2u|ARMW;
+        if(flags.x!=0u && elb0.w>0 && d0>Core() && d0<=d1 && ForearmHas(palm0,elb0,P)) return 1u|ARMW;
+        if(flags.y!=0u && elb1.w>0 && d1>Core() && ForearmHas(palm1,elb1,P)) return 2u|ARMW;
     }
-    const bool shellBody=misc.w>0 && prevFlags.x!=0u && !(in0 && d0<=.12) && !(in1 && d1<=.12);
+    const bool shellBody=misc.w>0 && prevFlags.x!=0u && !(in0 && d0<=Core()) && !(in1 && d1<=Core());
     const bool handCarries=(in0 && prevFlags.y!=0u && PrevShows(PH0,P,.015*d0)==1) || (in1 && prevFlags.z!=0u && PrevShows(PH1,P,.015*d1)==1);
     // v1439: the drawn legs, anywhere around the player, above the floor; scenery beside them (still in the world, not carried by the leg's
     // last step) stays
@@ -466,12 +469,12 @@ uint ClassOf(uint2 t,float3 P) {
         // 2026-11-29 (Fable 5.2; D2 class map: a sweeping hand's interior overlapped its own previous place, passed the carried test and
         // stood still as class 3): the hand's core (inner 12 cm) always stays the hand's; its shell only where the hand's own last step
         // explains the texel (handCarries), so a carried body beside a hand keeps the carry rule
-        const bool handReach=opts.y>0 && ((in0 && flags.x!=0u && (d0<=.12 || handCarries)) || (in1 && flags.y!=0u && (d1<=.12 || handCarries)));
+        const bool handReach=opts.y>0 && ((in0 && flags.x!=0u && (d0<=Core() || handCarries)) || (in1 && flags.y!=0u && (d1<=Core() || handCarries)));
         if(r>=C.w && r<carryTerms.x && !handReach && PrevShows(PR,P,carryTerms.y*r)==1 && PrevShows(PW,P,0)!=1) return flags.z!=0u?3u:0u;
     }
     // without a rig mask (true stereo): what lies within a drawn palm's reach, or nearer than C.w metres, is the player's rig
     // v1438: scenery in a palm's outer shell (past the inner 12 cm) stays (StillBesideHand)
-    const bool beside0=d0<=palm0.w && d0>.12 && StillBesideHand(0,P,d0,true),beside1=d1<=palm1.w && d1>.12 && StillBesideHand(1,P,d1,true);
+    const bool beside0=d0<=palm0.w && d0>Core() && StillBesideHand(0,P,d0,true),beside1=d1<=palm1.w && d1>Core() && StillBesideHand(1,P,d1,true);
     // 2026-11-29: near scenery (SpacewarpParams::near_scenery): still in the world and not carried by the play space's step
     const bool nearScenery=temporal.y>0 && prevFlags.x!=0u && carryTerms.z>0 && length(P)<C.w && PrevShows(PW,P,0)==1 && PrevShows(PR,P,carryTerms.y*length(P))!=1;
     const bool nearRig=C.w>0 && ((length(P)<C.w && !nearScenery) || (d0<=palm0.w && !beside0) || (d1<=palm1.w && !beside1));
@@ -985,7 +988,7 @@ inline bool SpacewarpPass::run(ID3D11DeviceContext* c,const SpacewarpInputs& in,
     }
     f4(k.C,p.c[0],p.c[1],p.c[2],in.rig?0:p.rig_near);f4(k.palm0,p.palm[0][0],p.palm[0][1],p.palm[0][2],p.palm[0][3]);f4(k.elb0,p.elbow_at[0][0],p.elbow_at[0][1],p.elbow_at[0][2],p.elbow_at[0][3]);f4(k.elb1,p.elbow_at[1][0],p.elbow_at[1][1],p.elbow_at[1][2],p.elbow_at[1][3]);f4(k.palm1,p.palm[1][0],p.palm[1][1],p.palm[1][2],p.palm[1][3]);
     k.flags[0]=p.hand_on[0];k.flags[1]=p.hand_on[1];k.flags[2]=p.rest_on;k.flags[3]=(in.motion?1u:0u)|(in.rig?2u:0u);
-    f4(k.out,out_width,out_height,1.0/out_width,1.0/out_height);f4(k.jitter,p.depth_jitter[0],p.depth_jitter[1],0,0);f4(k.opts,p.edge_gather?1:0,p.carry_fix?1:0,p.forearm?1:0,p.arm_segments?1:0);
+    f4(k.out,out_width,out_height,1.0/out_width,1.0/out_height);f4(k.jitter,p.depth_jitter[0],p.depth_jitter[1],static_cast<float>(p.palm_core),0);f4(k.opts,p.edge_gather?1:0,p.carry_fix?1:0,p.forearm?1:0,p.arm_segments?1:0);
     k.temporal[1]=p.near_scenery && p.prev_on && p.carry_on?1.f:0.f;   // 2026-11-29 near scenery
     if(p.temporal_fill && in.prev_colour && p.prev_on && in.prev_depth && in.prev_width && in.prev_height) {   // 2026-11-29 temporal fill (needs the previous frame's depth: prev_on)
         k.temporal[0]=1;

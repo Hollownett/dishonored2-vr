@@ -85,9 +85,11 @@ inline Kind classify(std::string_view name) noexcept {
 // v145821 (user, DOTO headset v145820: "I put the mine in a pouch and it still doesn't work"): the game's own kind. DOTO has one mine (the Hook
 // Mine) and one grenade (concussion), but a slot-1 name read with D2's inventory offsets named the Hook Mine "springrazor" (status pouch_keys
 // ["","springrazor"], every draw pouch_empty: no springrazor in DOTO's inventory). There a mine is the Hook Mine and a grenade the concussion one.
+// v1547 / DOTO v145852 (user, DOTO headset v145851: "I put a shrapnel mine on the belt and it turned into a hook mine"): DOTO has BOTH the Hook
+// Mine and the Springrazor (placed decl springrazor_throwable_*), so the mines are no longer merged; the slot-1 classification tells the Hook
+// Mine by its component's exact vtable (dxgi_probe.cpp, the left_gadget block) instead of trusting the name read.
 inline Kind game_kind(Kind k) noexcept {
     if constexpr(game_traits::hook_mine_equipment_vtable!=0) {
-        if(k==Kind::spring_razor || k==Kind::stun_mine) return Kind::hook_mine;
         if(k==Kind::regular_grenade || k==Kind::sticky_grenade) return Kind::concussion_grenade;
     }
     return k;

@@ -619,3 +619,62 @@ https://gafferongames.com/post/fix_your_timestep/ .
 - walking away, the hand stayed fixed in the world for about 5 frames (the clamp's `recover_wait`) and then eased back.
 
 That is the hand-collision design, and no predictor can foresee it. `tools/spacewarp_body_script.py` now walks backward first and then forward to the start.
+
+### 9.7 Headset v1546 / v145851: the shake, the weapon hands, the pocket icon, GPU (v1547 / DOTO v145852)
+
+**The shake was the display-time line.** User, both games: "the image trembles strongly, as if rendered with small offsets very fast, almost
+always, especially when moving; it appeared in this version; spacewarp must work at 36-45 Hz, not be tuned for 120 Hz". v1537-v1546 put the
+generated frame's world on the display-time line (`game_ahead = lead + (GLOBAL - GAME) + lat_off`), while the real frames stay where the game
+drew them: whole ticks, sampled whenever the frame's CPU work started. Every real frame's offset from that line came back as an alternating
+offset at 45 Hz. Truth mode never ran it (truth targets the next real frame's whole ticks), and the sim's sampling jitter is a third of the
+headset's (Fable 5.2: headset |display - start - mean| p90 2.7 ms, p99 8 ms; sim p90 1.0 ms). Production now **rides with its own real
+frame**: the clock's speed per game second times the display lead, with no tick or latency terms. It is the same at 36 and 45 Hz, and the
+movers' world share follows it. `build/spacewarp-loco-smooth` gives back the v1546 line.
+`tools/spacewarp_alternation.py` scores the displayed world's 45 Hz alternation (half the second difference of real, generated, real, ...)
+on a trace. Production sim traces:
+
+| Game | Run | Mean | p90 |
+|---|---|---|---|
+| D2 | v1546 | 4.26 mm | 8.50 mm |
+| D2 | v1547 | 4.44 mm | 7.67 mm |
+| DOTO | v1546 | 5.19 mm | 10.41 mm |
+| DOTO | v1547 | 6.16 mm | 10.0 mm |
+
+v1536's steps measured 4.90 / 7.68 (D2) and 6.51 / 10.03 (DOTO) in the same runs. The headset judges.
+
+**Weapon hands take their drawn step.** Paired truth d2-draw1/2/3: a fast pistol draw from the hip holster and a sword swing across the view.
+
+| Switched off | Draw | Swing |
+|---|---|---|
+| Carry fix | equal | equal |
+| Forearm | worse 0/2 | worse 2/4 |
+| Hand blend (`alt drawn`) | equal | **better 2/0**: hands layer 10.5 % -> 5.9 %, defect 1.92 -> 1.39 % |
+| Skeleton | equal | equal |
+| Temporal fill | equal | equal |
+| Stereo fill | worse 0/1 | worse 0/3 |
+| Palm core 6 cm (`alt core`) | equal | equal |
+| Near scenery | equal | equal |
+| Edge gather | worse 0/4 | equal |
+
+A weapon hand is drawn through the grip's steadying filter. The controller's share brings back the motion that filter took out (v1534's reason), so
+only an empty hand blends now (`build/spacewarp-weapon-blend`: every hand). The palm core is a parameter now (`Core()`,
+`build/spacewarp-palm-core <cm>`, `alt core`), still 12 cm: the sims could not tell 6 from 12. Hands near tables are not covered by any scene yet.
+
+**The chest pocket's icon is rebuilt on the drawn chest** (`FullBodyDriver::upload_chest_in`, the upload's `center_spine03_jnt` in the frame the
+pelvis hints use), as the hips are on the pelvis. The carried point (`upload_point_in`, v1523) came from an older solve and kept the walk
+between that solve and the upload. Status: `hint_chest_rebuilt`.
+
+**GPU.** The previous real frame's colour is no longer copied. The kept image and the previous one trade places at `generate_spacewarp_`'s exit,
+after both eyes' passes, because the other eye's stereo fill reads this eye's kept image. Near scenery runs only while the play space moves;
+standing, both of its tests agree and it cannot change a texel. The edge gather stays (draw 0/4 without it).
+
+**DOTO gameplay (sim m1-m3).**
+
+| Bug | Fix | Sim result |
+|---|---|---|
+| A shrapnel mine stowed on the belt came back a Hook Mine | v145821 had merged both mines into the Hook Mine. The Hook Mine is now told by its component vtable. | Pouch key `springrazor`; drawn and placed; `gadget count` springrazors 1 / hook 1 |
+| The right forearm's incendiary bolt fired regular | The copy that arrives after the wheel choice now starts from it (`pick_`, as D2's v1372). A copy fires the bolt its forearm shows. | `fired_bolts` 2 x incendiary |
+| The bolt-gun crosshair pointed up | The Voltaic model's barrel is its +Y axis; v145838 read +X, the gun's top | Hands level: `axis_dot` col1 0.986 / 0.989; rings at NDC (-0.14, 0.06) / (0.15, 0.02) instead of y 35; `build/voltaic-barrel-x` = old |
+
+**Body pickup (D2, both games).** A free hand's held trigger at a body now takes that hand's interaction query, as a grip press does. The
+query serves one hand at a time, so a press on the other hand got no offer within the trigger's 250 ms grace and went to the weapon. Hand-test.

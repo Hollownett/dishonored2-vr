@@ -353,6 +353,10 @@ public:
             }
             const auto entry=ammo_entry(read,lk->comp,ammo);if(!entry) return 0;
             copy_ammo_[side][Shot::crossbow]=entry;hand_choice_[side][Shot::crossbow]=ammo;++wheel_picks_;++copy_ammo_sets_;
+            // v1547 / DOTO v145852 (user, DOTO headset v145851: "I chose the incendiary bolt for the right hand; it rendered right but fired a regular
+            // bolt"): the right forearm's copy often appears AFTER this choice (route same_item), and a copy component new to the hand clears
+            // copy_ammo_ (set_copy_comp) and, with no pick to start from, keeps the pooled instance's old own bolt (track_ammo, v1372 as D2)
+            pick_[side][Shot::crossbow]={ammo,clock()};
             note_pick(side,Shot::crossbow,0,ammo_index(read,lk->comp,entry));
             // v145838 (user, DOTO headset v145837, "very important": "the bolt type renders right, but not on the left hand"; Fable 5.2): every bolt
             // sector equips the Voltaic, so a LEFT choice lands on the engine's gun on the left forearm: it gets the choice itself (handing the game its
@@ -561,7 +565,9 @@ public:
         }
         o<<"]";
         std::lock_guard<std::mutex> l(m_);
-        o<<",\"shots\":[";
+        o<<",\"fired_bolts\":[";   // v1547: side:ammo of the last shots (user, DOTO v145851: "the incendiary bolt fired as a regular one")
+        for(std::size_t i=0;i<fired_bolts_.size();++i) o<<(i?",":"")<<'"'<<fired_bolts_[i]<<'"';
+        o<<"],\"shots\":[";
         for(std::size_t i=0;i<shots_.size();++i) o<<(i?",":"")<<shots_[i];
         o<<"],\"plans\":[";
         for(std::size_t i=0;i<plans_.size();++i) o<<(i?",":"")<<'"'<<plans_[i]<<'"';
@@ -1013,7 +1019,7 @@ private:
         *slot=OwnAmmo{comp,entry,++own_tick_};
     }
     inline static ranged_fire::HandState hands_[2]{};
-    inline static std::vector<std::string> shots_,plans_;
+    inline static std::vector<std::string> shots_,plans_,fired_bolts_;
     struct Track {
         std::uintptr_t entity{},component{};std::uint32_t id{};std::uint64_t born{};unsigned side{},kind{};
         std::array<float,3> start{},at100{},last{};unsigned comps{},started0{},started100{};std::uint32_t flags0{},flags100{};bool sampled{};float moved{};
@@ -1045,7 +1051,9 @@ private:
                 l->pool=pool_count(read,l->inventory,l->ammo_decl);l->own=true;++own_shots_;
             }
         }
-        if(const auto own=l->own?0:copy_ammo_[s.side][static_cast<unsigned>(s.kind)&1u];own && own!=l->ammo && entry_valid(read,l->comp,own)) { // v1094: this hand's own ammo
+        // v1547 / DOTO v145852: a DOTO copy that fires through its own component fires the bolt its forearm shows (the render reads copy_ammo_,
+        // native_weapon_hands.hpp voltaic bolt), not a component ammo the game has not switched yet
+        if(const auto own=l->own && !game_traits::ranged_player_weapon_is_voltaic?0:copy_ammo_[s.side][static_cast<unsigned>(s.kind)&1u];own && own!=l->ammo && entry_valid(read,l->comp,own)) { // v1094: this hand's own ammo
             const auto ammo_decl=rig::value<std::uintptr_t>(read,own),def=rig::value<std::uintptr_t>(read,own+0x10);
             if(ammo_decl && rig::pointer(*ammo_decl) && def && rig::pointer(*def)) {l->ammo=own;l->ammo_decl=*ammo_decl;l->projectile_def=*def;l->pool=pool_count(read,l->inventory,l->ammo_decl);}
         }
@@ -1150,6 +1158,7 @@ private:
         if(spent) {++spent_;if(pool_after!=l.pool-1 && infinite_ammo(read,l.inventory)<=0) ++ammo_mismatch_;}
         finish_shot(s,l,now,hand,flags);
         ++fired_;if(l.unstarted) ++unstarted_shots_;if(clean) consecutive_faults_=0;
+        keep(fired_bolts_,std::to_string(s.side)+(l.own?" own ":" ")+ammo_name(read,l.comp,l.ammo));
         if(tracks_.size()>=8) tracks_.erase(tracks_.begin());
         tracks_.push_back(t);
         return Why::ok;
