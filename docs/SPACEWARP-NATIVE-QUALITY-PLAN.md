@@ -583,3 +583,39 @@ second. Over two frames 0.6 s apart the play space jumped 0.5 m up and back down
 0.5 m off for one real frame each time (d2-body3a trace frames 7171 and 7226). Not investigated. (2) Holes neither eye saw stay blended.
 (3) Fable's larger items (exact rig mask in paired stereo, per-pixel rig motion, rig re-rasterised at the slot pose, per-eye world plate)
 are not built.
+
+### 9.6 Prior art (web and paper research, 2026-11-29)
+
+Four research passes (two Sonnet, two Haiku helpers) looked for existing answers to the remaining errors.
+
+- **Shipping systems.**
+  - Oculus ASW 2.0 uses depth plus video-encoder motion vectors; Meta names disocclusions and view-dependent shading as its residual errors.
+  - Meta Application SpaceWarp takes the app's opaque motion vectors and depth plus `appSpaceDeltaPose`. Content without motion vectors stutters, and the app can switch it off per frame (teleports, cuts).
+  - SteamVR Motion Smoothing works from the last two images only.
+  - NVIDIA Reflex 2 Frame Warp warps the newest frame to the latest camera and inpaints disocclusions "from camera, color and depth data from prior frames". Our other-eye and previous-frame fills (9.3) are that recipe.
+  - DLSS frame generation and FSR 3 interpolate (they need the next real frame), so they do not apply here.
+- **Research extrapolators.** ExtraNet (SIGGRAPH Asia 2021), ExtraSS (SIGGRAPH Asia 2023), GFFE (TOG 2024, about 6.6 ms at 1080p), PatchEX (2024 preprint) and Amulet (2026 preprint). Amulet's layered image-space cache fills disocclusions with geometry rendered earlier. The networks cost several times our whole budget.
+- **Not covered anywhere found.**
+  - First-person IK arms whose drawn hand leaves its controller (reach clamp, contact holds).
+  - A world that advances in whole game ticks.
+  - Predicting a wall slide. Netcode only matches it by running the same collision code.
+  - Hand guidance in the runtimes ends at "give hands correct motion vectors" and "sample poses late".
+- **Candidates, cheapest first.**
+  1. Clamp each hole fill to the colour range of the background around the hole (TAA history rectification). This is risky where the revealed surface truly differs from its surroundings, so it needs an A/B.
+  2. A persistent per-eye background plate. It is warped forward every real frame and accumulated from texels that are not rig or edge, which extends the previous-frame fill across many frames. Risks: trails behind NPCs and lighting changes.
+  3. AppSW-style confidence: after a sudden locomotion turn (a wall slide), damp the next frame's step. The first frame of a slide is unknowable (D2 body test: 27 degree turn, 26 -> 3 mm).
+
+Sources: https://developers.meta.com/horizon/blog/developer-guide-to-asw-20/ ,
+https://developers.meta.com/horizon/documentation/native/android/mobile-asw/ ,
+https://www.nvidia.com/en-us/geforce/news/reflex-2-even-lower-latency-gameplay-with-frame-warp ,
+https://roadtovr.com/steamvr-motion-smoothing-asw-alex-vlachos/ , https://zheng95z.github.io/Guo-et-al.-2021/ ,
+https://sites.cs.ucsb.edu/~lingqi/publications/paper_siga23extrass.pdf , https://arxiv.org/abs/2406.18551 ,
+https://arxiv.org/abs/2407.17501 , https://arxiv.org/abs/2608.10423 , https://advances.realtimerendering.com/s2014/ ,
+https://gafferongames.com/post/fix_your_timestep/ .
+
+**D2 standing walk, explained.** The test spot has an obstacle about 1.2 m ahead. The standing walk reached it:
+- the step turned 27 degrees and dropped from 26 to 3 mm a frame;
+- the right hand was pushed 9 cm back and held at the wall;
+- walking away, the hand stayed fixed in the world for about 5 frames (the clamp's `recover_wait`) and then eased back.
+
+That is the hand-collision design, and no predictor can foresee it. `tools/spacewarp_body_script.py` now walks backward first and then forward to the start.
