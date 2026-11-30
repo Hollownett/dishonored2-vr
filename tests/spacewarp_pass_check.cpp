@@ -90,6 +90,13 @@ static Image run(ID3D11Device* device,ID3D11DeviceContext* context,d2vr::Spacewa
     context->Unmap(rb.Get(),0);return img;
 }
 static int near_level(int a,int b,int tolerance) {return std::abs(a-b)<=tolerance;}
+// v1555: the last run's texel class (word bits 0-2) at (x, y)
+static unsigned class_at(ID3D11Device* device,ID3D11DeviceContext* context,const d2vr::SpacewarpPass& pass,unsigned x,unsigned y) {
+    D3D11_TEXTURE2D_DESC d{};pass.words()->GetDesc(&d);d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;d.MiscFlags=0;
+    ComPtr<ID3D11Texture2D> rb;require(SUCCEEDED(device->CreateTexture2D(&d,nullptr,&rb)),"words readback");context->CopyResource(rb.Get(),pass.words());
+    D3D11_MAPPED_SUBRESOURCE m{};require(SUCCEEDED(context->Map(rb.Get(),0,D3D11_MAP_READ,0,&m)),"words map");
+    const unsigned w=static_cast<const std::uint32_t*>(m.pData)[y*m.RowPitch/4+x];context->Unmap(rb.Get(),0);return w&7u;
+}
 
 int main() {
     try {
@@ -131,15 +138,30 @@ int main() {
             check(img1.b(21,30)>128 && img1.b(41,30)<64,"v1426 mover cap: a 0.25 m step is cut to 3 cm (less than a texel here): no overshoot");
         }
         {   // 5. a drawn hand (rig 255, 1 m ahead, centred at texel 30) moved 0.125 m right by its rigid motion: 4 texels right; the rest of
-            // the rig (the same mask beyond the palm's reach) follows the rest motion (here: none)
+            // the rig (the same mask beyond the palm's reach) follows the rest motion (here: none). v1555: the mask is exact ownership, 254 = arm
             Scene s;const auto hand=[](unsigned x,unsigned y) {return x>=26 && x<34 && y>=26 && y<34;};
-            s.distance=[hand](unsigned x,unsigned y) {return hand(x,y)?1.f:3.f;};s.object=hand;s.rig=[hand](unsigned x,unsigned y) {return static_cast<unsigned char>(hand(x,y)?255:0);};
+            s.distance=[hand](unsigned x,unsigned y) {return hand(x,y)?1.f:3.f;};s.object=hand;s.rig=[hand](unsigned x,unsigned y) {return static_cast<unsigned char>(hand(x,y)?254:0);};
             d2vr::SpacewarpParams p{};p.hand_on={true,false};p.hand[0].t={.125,0,0};
             const double centre=(30.0/N)*2-1;p.palm[0]={centre,-centre,-1,.3};  // texel 30 at 1 m: tangent (30/64)*2-1 in x, its mirror in y
             const auto img=run(device.Get(),context.Get(),pass,s,p);
             check(img.b(36,30)>128 && img.b(30,30)>128 && img.b(27,30)<64,"hand moved 4 texels right (B at 36 and 30, not at 27)");
             p.palm[0][3]=0;const auto img2=run(device.Get(),context.Get(),pass,s,p);  // no palm owns it: the rest rule (off) keeps it
             check(img2.b(27,30)>128 && img2.b(35,30)<64,"rig outside every palm's reach stays (rest motion off)");
+        }
+        {   // 5b. v1555 exact mask (paired stereo): a hand (254, columns 26..33), a table beside it in the palm's reach (34..37, mask 0) and the
+            // body in the palm's shell (19..22, mask 255), all 1 m ahead; palm at texel 30, reach 0.3 m. With the mask: hand 1, table world 0,
+            // body the rest of the rig 3. Without it (rig_near): the palm's reach takes all three as the hand's (the old bubble).
+            const auto box=[](unsigned x,unsigned y,unsigned x0,unsigned x1) {return x>=x0 && x<=x1 && y>=26 && y<=33;};
+            Scene s;s.distance=[=](unsigned x,unsigned y) {return box(x,y,19,37)?1.f:3.f;};s.object=[=](unsigned x,unsigned y) {return box(x,y,19,37);};
+            s.rig=[=](unsigned x,unsigned y) {return static_cast<unsigned char>(box(x,y,26,33)?254:box(x,y,19,22)?255:0);};
+            d2vr::SpacewarpParams p{};p.hand_on={true,false};p.hand[0].t={.125,0,0};p.rest_on=true;p.rig_near=.5;
+            const double centre=(30.0/N)*2-1;p.palm[0]={centre,-centre,-1,.3};
+            (void)run(device.Get(),context.Get(),pass,s,p);
+            const unsigned hand=class_at(device.Get(),context.Get(),pass,30,30),table=class_at(device.Get(),context.Get(),pass,36,30),body=class_at(device.Get(),context.Get(),pass,22,30);
+            check(hand==1 && table==0 && body==3,"exact mask: hand "+std::to_string(hand)+" (want 1), table in the palm's reach "+std::to_string(table)+" (want 0, world), body in the shell "+std::to_string(body)+" (want 3)");
+            Scene u=s;u.rig=nullptr;(void)run(device.Get(),context.Get(),pass,u,p);
+            const unsigned hand0=class_at(device.Get(),context.Get(),pass,30,30),table0=class_at(device.Get(),context.Get(),pass,36,30),body0=class_at(device.Get(),context.Get(),pass,22,30);
+            check(hand0==1 && table0==1 && body0==1,"no mask (old rule): hand "+std::to_string(hand0)+", table "+std::to_string(table0)+", body "+std::to_string(body0)+" (want 1 1 1: the palm's reach)");
         }
         {   // 7. true stereo has no rig mask: the same hand found by its palm's reach (rig_near on); the wall (3 m) is beyond rig_near
             Scene s;const auto hand=[](unsigned x,unsigned y) {return x>=26 && x<34 && y>=26 && y<34;};

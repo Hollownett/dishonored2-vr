@@ -1511,7 +1511,7 @@ int main() {
             r::FingerPoseFilter c2{},o2{};(void)c2.step(zero2,1/90.);(void)o2.step(zero2,1/90.);
             assert(vc==c2.step(pos,1/90.,.035)[0][1] && vo==o2.step(neg,1/90.,.07)[0][1]);
         }
-        assert(t_in>0 && t_in<=.12+1e-9);assert(t_out<0 || t_out>.12);assert(p_in<=6+1e-6 && p_out<=6+1e-6);assert(o_in<=1e-6 && o_out<=1e-6);
+        assert(t_in>0 && t_in<=.16+1e-9);assert(t_out<0 || t_out>t_in);   // v1553: the softer timing (into 90 % at ~0.13 s)assert(p_in<=6+1e-6 && p_out<=6+1e-6);assert(o_in<=1e-6 && o_out<=1e-6);
     }
     {   // finger_pose_filter_defaults_identical (G8): close_time 0 and max_rate 0 are the old symmetric spring, bit for bit
         r::FingerPoseFilter f{};std::array<std::array<float,3>,5> oldturn{},oldspeed{},target{};

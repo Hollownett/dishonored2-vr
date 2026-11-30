@@ -538,6 +538,8 @@ public:
     std::atomic<bool> enabled{false},ready{false};
     std::wstring dump_path; // diagnostics: one R32 depth dump of the left eye after dump_after replacements
     std::uint64_t dump_after=0;unsigned dumped_eyes_{};
+    // diagnostics (build/fsr-input-burst N): N consecutive dispatches of eye 0 instead (dump_path-eye0-NN.*, plus -NN.txt: the told jitter, render size)
+    unsigned dump_burst=0,dump_seq_{};
     std::atomic<bool> reactive_enabled{true}; // build/no-fsr-reactive disables the near-field mask
     std::atomic<float> fraction{1}; // <1: upscale mode (the engine renders each eye at this fraction)
     // Upscale contexts are built for max(fraction, max_fraction) and reused for any smaller fraction (FSR
@@ -1193,35 +1195,38 @@ private:
         e.depth_w=depth_w;e.depth_h=depth_h;
         // v1163: the rig mask of this render: the rig depth (rig_mask.hpp, replayed rig draws) where it equals the final scene depth
         e.rig_valid=false;e.rig_live=false;e.rig_motion=false;
+        // v1555: the paired-stereo spacewarp mask: every render is copied (the copy zeroes the keys for the next eye); no wild-MV marks, no
+        // guard (the TAA's input is untouched), no rig target, and the motion pass below keeps its v1426 paired form (no rig rule)
+        const bool paired_mask=RigMask::paired.load(std::memory_order_relaxed);
         {
             const bool view_render=RigMask::take_view_draws()>0;
             // v1179: rig motion validity is per pixel (mask 255 = a draw with the eye's own previous palette and rows); with the feature on,
             // rig_motion says only that 255 pixels carry own motion (no per-render tally any more)
             const bool rig_motion_now=RigMask::motion.load(std::memory_order_relaxed) && job.receipt && !job.receipt->reset && !job.receipt->paired;  // v1426: alternate receipts only
             Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> rig_depth;Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rig_target;Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> rig_keys; // v1288: the UAV replay's mask keys (u2)
-            if(view_render && rig_copy_.p && rig_cb_.p && e.rig_uav.p && e.rig_count_uav.p && e.rig_count_staging[0].p && RigMask::target(depth_resource_.p,rig_depth,rig_target,&rig_keys)) {
+            if((view_render || paired_mask) && rig_copy_.p && rig_cb_.p && e.rig_uav.p && e.rig_count_uav.p && e.rig_count_staging[0].p && RigMask::target(depth_resource_.p,rig_depth,rig_target,&rig_keys)) {
                 float k[4]{0,0,static_cast<float>(depth_w),static_cast<float>(depth_h)};rig_mask_eps(depth_srv_format_,k[0],k[1]);
                 c->UpdateSubresource(rig_cb_.p,0,nullptr,k,0,0);
                 const UINT zero[4]{};c->ClearUnorderedAccessViewUint(e.rig_count_uav.p,zero);
-                if(job.motion.p && e.mv_key!=job.motion.p) { // v1207: the TAA's MV input at t2 (wild rig vectors census); the motion pass reuses it
+                if(!paired_mask && job.motion.p && e.mv_key!=job.motion.p) { // v1207: the TAA's MV input at t2 (wild rig vectors census); the motion pass reuses it
                     ++motion_srv_misses;e.mv_srv.reset();e.mv_key=nullptr;ID3D11Device* dev{};c->GetDevice(&dev);ID3D11ShaderResourceView* v{};
                     if(dev && SUCCEEDED(dev->CreateShaderResourceView(job.motion.p,nullptr,&v))) {e.mv_srv.adopt(v);e.mv_key=job.motion.p;}
                     if(dev) dev->Release();
                 }
-                ID3D11ShaderResourceView* in[3]{depth_view_.p,rig_depth.Get(),e.mv_key==job.motion.p?e.mv_srv.p:nullptr};ID3D11UnorderedAccessView* outs2[3]{e.rig_uav.p,e.rig_count_uav.p,rig_keys.Get()};
+                ID3D11ShaderResourceView* in[3]{depth_view_.p,rig_depth.Get(),!paired_mask && e.mv_key==job.motion.p?e.mv_srv.p:nullptr};ID3D11UnorderedAccessView* outs2[3]{e.rig_uav.p,e.rig_count_uav.p,rig_keys.Get()};
                 c->CSSetShader(rig_copy_.p,nullptr,0);c->CSSetShaderResources(0,3,in);c->CSSetUnorderedAccessViews(0,3,outs2,nullptr);c->CSSetConstantBuffers(0,1,&rig_cb_.p);
                 c->Dispatch((depth_w+7)/8,(depth_h+7)/8,1);
                 ID3D11ShaderResourceView* none[3]{};ID3D11UnorderedAccessView* no_uav[3]{};ID3D11Buffer* no_cb{};
                 c->CSSetShaderResources(0,3,none);c->CSSetUnorderedAccessViews(0,3,no_uav,nullptr);c->CSSetConstantBuffers(0,1,&no_cb);
                 // v1209: rig pixels marked wild (252) get zero motion in the TAA's motion input, before the motion pass and the upscaler
-                if(e.mv_key==job.motion.p) RigMask::guard(c,job.motion.p,e.rig_srv.p,depth_w,depth_h);
+                if(!paired_mask && e.mv_key==job.motion.p) RigMask::guard(c,job.motion.p,e.rig_srv.p,depth_w,depth_h);
                 const float far_value[4]{};if(rig_target) c->ClearRenderTargetView(rig_target.Get(),far_value); // the next render's rig depth starts empty (v1288 keys: zeroed by the copy)
                 e.rig_count_display[e.rig_count_serial%e.rig_count_staging.size()]=job.receipt && !job.receipt->paired?job.receipt->key.display:0;
                 c->CopyResource(e.rig_count_staging[e.rig_count_serial%e.rig_count_staging.size()].p,e.rig_count.p);++e.rig_count_serial;++rig_live_renders;
-                e.rig_valid=true;e.rig_live=true;++rig_copies;
+                e.rig_valid=true;e.rig_live=!paired_mask || ((job.eye==0 || job.eye==1) && RigMask::eye_had_rig(static_cast<unsigned>(job.eye)));++rig_copies;
                 e.rig_motion=rig_motion_now; // v1166: every rig prepass draw of this render had the eye's own previous palette and rows
                 // v1190: the rig target this render drew for the OTHER eye's target camera, copied out for that eye and cleared
-                if(RigMask::target_on.load(std::memory_order_relaxed) && (job.eye==0 || job.eye==1)) {
+                if(!paired_mask && RigMask::target_on.load(std::memory_order_relaxed) && (job.eye==0 || job.eye==1)) {
                     auto& se=(*eyes_)[static_cast<std::size_t>(job.eye^1)];D3D11_TEXTURE2D_DESC td{};
                     if(RigMask::target_desc(depth_resource_.p,td)) {
                         D3D11_TEXTURE2D_DESC have{};if(se.rig_target.p) se.rig_target.p->GetDesc(&have);
@@ -1262,13 +1267,13 @@ private:
                     if(dev) dev->Release();
                 }
                 // v1162: a live rig mask replaces the 0.5 m arm rule for this render (rig pixels: no motion, the warp's hand layers own them)
-                if(e.rig_live && e.rig_srv.p) {
+                if(e.rig_live && e.rig_srv.p && !paired_mask) {
                     // v1179: rig pixels are zeroed unless the mask says own motion (255) and the rig motion feature is on
                     k.mv_scale[2]=1;if(e.rig_motion) {k.mv_scale[3]=1;++motion_rig_moving;}
                     ++motion_rig_masks;
                 }
                 bool dispatched=false;
-                if(e.mv_srv.p) {ModGpuScope motion_scope(c,ModSpan::eye_motion);dispatched=motion_pass_.dispatch(c,e.mv_srv.p,e.depth_srv.p,e.motion_uav.p,k,e.rig_live?e.rig_srv.p:nullptr);} // v1191 timing
+                if(e.mv_srv.p) {ModGpuScope motion_scope(c,ModSpan::eye_motion);dispatched=motion_pass_.dispatch(c,e.mv_srv.p,e.depth_srv.p,e.motion_uav.p,k,e.rig_live && !paired_mask?e.rig_srv.p:nullptr);} // v1191 timing
                 if(dispatched) {e.motion_valid=true;e.motion_w=depth_w;e.motion_h=depth_h;++motion_passes;}
             }
             if(!e.motion_valid) ++motion_refused;
@@ -1305,7 +1310,8 @@ private:
         in.cam_near=.01f;in.cam_far=1e6f;in.vfov_rad=job.vfov>.1f && job.vfov<3?job.vfov:1.6f;
         // Diagnostics (v911: both eyes, also the live knob build/fsr-depth-dump-now): what this dispatch reads, its depth copy,
         // motion vectors and colour, each u32 width,height,format,row pitch then mip 0 rows, at dump_path-eye<N>.depth|.mv|.colour.
-        if(!dump_path.empty() && replaced.load()>=dump_after && !(dumped_eyes_&(1u<<job.eye))) {
+        if(!dump_path.empty() && replaced.load()>=dump_after && !(dumped_eyes_&(1u<<job.eye)) && (!dump_burst || job.eye==0)) {
+            const std::wstring seq=dump_burst?L"-"+std::to_wstring(dump_seq_):L"";
             ID3D11Device* dev{};c->GetDevice(&dev);
             const auto dump=[&](ID3D11Resource* r,const wchar_t* suffix) {
                 ID3D11Texture2D* t{};
@@ -1316,7 +1322,7 @@ private:
                     c->CopySubresourceRegion(s,0,0,0,0,t,0,nullptr);D3D11_MAPPED_SUBRESOURCE m{};
                     if(SUCCEEDED(c->Map(s,0,D3D11_MAP_READ,0,&m))) {
                         FILE* f{};
-                        if(!_wfopen_s(&f,(dump_path+L"-eye"+std::to_wstring(job.eye)+suffix).c_str(),L"wb") && f) {
+                        if(!_wfopen_s(&f,(dump_path+L"-eye"+std::to_wstring(job.eye)+seq+suffix).c_str(),L"wb") && f) {
                             const UINT header[4]{d.Width,d.Height,static_cast<UINT>(d.Format),m.RowPitch};fwrite(header,4,4,f);
                             for(UINT y=0;y<d.Height;++y) fwrite(static_cast<char*>(m.pData)+y*m.RowPitch,1,m.RowPitch,f);
                             fclose(f);
@@ -1329,8 +1335,15 @@ private:
             };
             dump(e.depth.p,L".depth");dump(job.motion.p,L".mv");dump(job.colour.p,L".colour");
             if(dev) dev->Release();
+            if(dump_burst) {
+                FILE* f{};
+                if(!_wfopen_s(&f,(dump_path+L"-eye0"+seq+L".txt").c_str(),L"w") && f) {
+                    std::fprintf(f,"%.9g %.9g %u %u %u %u %d\n",in.jitter_px_x,in.jitter_px_y,in.render_w,in.render_h,w,h,job.upscale?1:0);fclose(f);}
+                ++dump_seq_;if(!--dump_burst) dump_path.clear();
+            } else {
             dumped_eyes_|=1u<<job.eye;
             if(dumped_eyes_==3) {dump_path.clear();dumped_eyes_=0;}
+            }
         }
         if(!job.probe.stem.empty()) write_motion_probe(c,job,e.depth.p,depth_w,depth_h);
         const auto previous_generation=eye_upscaler_generation[static_cast<std::size_t>(job.eye)].load();

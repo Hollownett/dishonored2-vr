@@ -95,6 +95,11 @@ inline constexpr bool sword_copy_takes_player_model = true;
 // v145745: the Gauss charge (static RE, release 0x8d0bc0 / fire 0x3c1d70 / rebuild 0x68cf80): overcharged byte (charged = voltaic_configure_from),
 // the component flags byte and its charged-mode bit (the charge upgrade owned for the ammo in use)
 inline constexpr std::uintptr_t voltaic_shot_overcharged = 0xe1, voltaic_charge_flags = 0xc8; inline constexpr unsigned voltaic_charge_bit = 4;
+// v1549 (static RE, Gauss vslot 0x100 = 0x3c1980, 0x3c2970, projectile getter vslot 0x170 = 0x3c1d20): one ammo, the weapon decl's +0x2e0 item,
+// has variants: when it is selected and the component's int list +0x250 (count +0x258) is not empty, comp+0x260 is set and the shot's projectile
+// def is the variant table decl+0x2f0 {model def, projectile def}[list[0]].projectile (its loaded bolt shows .model, decl+0x2e8 without a variant).
+// A copy shot that swaps comp+0xa0 to that ammo must set comp+0x260 too, or it fires the entry's plain projectile.
+inline constexpr std::uintptr_t voltaic_special_item = 0x2e0, voltaic_variant_list = 0x250, voltaic_variant_on = 0x260, voltaic_variant_table = 0x2f0;
 inline constexpr bool displaced_sword_stows = true;   // v145747: a wheel item that takes the sword's arm puts the sword away at once
 // The second gun the other forearm shows in dual wield: the gun's own entity def, spawned by name (no owner: its components never start).
 inline constexpr const char* voltaic_copy_def = "models/weapons/dlc01/player/billie/gaussgun01/ply_billie_gaussgun01.def";
@@ -150,6 +155,7 @@ inline constexpr std::uintptr_t placeable_acquire_rva = 0x451040;
 inline constexpr std::uintptr_t entity_set_model_by_name = 0x87b720;
 inline constexpr bool sword_copy_takes_player_model = false;   // the copy def shows sword_player.md6, the player's own sword
 inline constexpr std::uintptr_t voltaic_shot_overcharged = 0, voltaic_charge_flags = 0; inline constexpr unsigned voltaic_charge_bit = 0;
+inline constexpr std::uintptr_t voltaic_special_item = 0, voltaic_variant_list = 0, voltaic_variant_on = 0, voltaic_variant_table = 0;
 inline constexpr bool displaced_sword_stows = false;
 inline constexpr const char* voltaic_copy_def = nullptr;
 inline constexpr std::uintptr_t voltaic_configure = 0, voltaic_configure_from = 0, voltaic_mark_attribute = 0,

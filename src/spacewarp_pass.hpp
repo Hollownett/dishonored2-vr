@@ -38,12 +38,15 @@ struct SpacewarpInputs {
     ID3D11ShaderResourceView* colour{};  // the source eye image (display size), an _SRGB (or float) view: sampled in linear light
     ID3D11ShaderResourceView* depth{};   // R32_FLOAT reverse-Z device depth; the render rectangle (width x height) at the top left
     ID3D11ShaderResourceView* motion{};  // optional: RGBA16F (eye_motion_pass.hpp), same rectangle
-    ID3D11ShaderResourceView* rig{};     // optional: R8_UINT rig mask (rig_mask.hpp), same rectangle
+    // optional: R8_UINT rig mask (rig_mask.hpp), same rectangle. v1555: EXACT ownership (paired stereo): 254/252 the arms, 253/251 held
+    // weapon/prop parts, 255 the avatar body (rig_body: the body's draws are in the mask, so no other texel is body), 0 the world
+    ID3D11ShaderResourceView* rig{};
     unsigned width{},height{};           // the render rectangle
     ID3D11ShaderResourceView* prev_depth{};unsigned prev_width{},prev_height{};  // v1418, optional: the previous real frame's depth (R32_FLOAT) and its rectangle
     // 2026-11-29 (stereo fill), optional: the other eye's colour image (an _SRGB view, as `colour`) and depth (its render rectangle) of the same real frame
     ID3D11ShaderResourceView* other_colour{};ID3D11ShaderResourceView* other_depth{};unsigned other_width{},other_height{};
     ID3D11ShaderResourceView* prev_colour{};   // 2026-11-29 (temporal fill), optional: this eye's previous real frame's colour (an _SRGB view)
+    bool rig_body{};                           // v1555: with `rig`, the avatar body is covered by the mask (flags.w bit 2)
 };
 struct SpacewarpParams {
     std::array<double,4> source_tan{},target_tan{};  // tan(left), tan(right), tan(up), tan(down)
@@ -402,25 +405,31 @@ bool ForearmHas(float4 palm,float4 elb,float3 P) {
     return distance(P,palm.xyz+u*a)<=.065;
 }
 // The texel's class (the rules in this header's comment; v1424: decided once per texel, its displacement from the class)
+// v1555: with an exact rig mask (flags.w bit 1, paired stereo) only what the game drew as the player's arms (254/252), held parts (253/251)
+// and body (255) can move with the player; every other texel is the world (still, or a mover by its motion texture), whatever lies near a
+// palm, a weapon body or inside the body cylinder. Bit 2: the body is in the mask (else the body rules keep testing unmasked texels).
 uint ClassOf(uint2 t,float3 P) {
     const float4 mo=(flags.w&1u)?motionTex[t]:0;
     const float d0=palm0.w>0?distance(P,palm0.xyz):1e9,d1=palm1.w>0?distance(P,palm1.xyz):1e9;
-    int heldBy=WeaponHand(P);
-    if(heldBy>=0 && StillBesideHand(heldBy,P,heldBy==0?d0:d1,false)) heldBy=-1;  // v1438: scenery inside a weapon body stays
-    if(heldBy<0) heldBy=FarHand(P,d0,d1);
+    const bool exact=(flags.w&2u)!=0u; const uint mk=exact?rigTex[t]:0u;
+    const bool held=mk==253u || mk==251u,arm=!exact || mk==254u || mk==252u,bodyOk=!exact || (flags.w&4u)==0u || mk==255u;
+    int heldBy=!exact || held?WeaponHand(P):-1;
+    if(heldBy>=0 && !exact && StillBesideHand(heldBy,P,heldBy==0?d0:d1,false)) heldBy=-1;  // v1438: scenery inside a weapon body stays
+    if(heldBy<0 && (!exact || held || mk==0u)) heldBy=FarHand(P,d0,d1);
+    if(heldBy<0 && held) heldBy=flags.x!=0u && (d0<=d1 || flags.y==0u)?0:flags.y!=0u?1:-1;  // v1555: a held part beyond its weapon body: the nearer hand's
     if(heldBy==0) return 1u|TINT;
     if(heldBy==1) return 2u|TINT;
     // 2026-11-29: the drawn hand's own skeleton (SpacewarpParams::hand_joint): its palm and finger bones are the hand, whatever their past
-    if(flags.x!=0u && handSkel.x>0 && HandBone(0,P)) return 1u;
-    if(flags.y!=0u && handSkel.y>0 && HandBone(1,P)) return 2u;
+    if(arm && flags.x!=0u && handSkel.x>0 && HandBone(0,P)) return 1u;
+    if(arm && flags.y!=0u && handSkel.y>0 && HandBone(1,P)) return 2u;
     // v1534 (user: "spacewarp makes a lot of artifacts around the hand when I take items from the pouch"; Fable 5.2): a palm's outer shell (past
     // its inner 12 cm) no longer hides the player's body: the coat and the thigh under a hand at the belt took the hand's step (a bubble up to
     // 44 cm wide at the hip). In the shell a leg or torso point is the body's when the previous real frame shows it where the BODY's own last
     // step carries it from and not where the hand's does. The inner 12 cm stays the hand's. misc.w 0 (the v1437 switch): as before.
-    const bool in0=d0<=palm0.w,in1=d1<=palm1.w;
+    const bool in0=arm && d0<=palm0.w,in1=arm && d1<=palm1.w;   // v1555: with the mask, only an arm texel is in a palm's reach
     // 2026-11-29 (Fable 5.2; truth runs: half the fast-reach error was the sleeve beyond a palm's reach, class 3 with no motion of its own while
     // the arm moved): each forearm capsule, past the palm's inner 12 cm, moves with its arm (ArmStep)
-    if(opts.z>0) {
+    if(opts.z>0 && arm) {
         if(flags.x!=0u && elb0.w>0 && d0>Core() && d0<=d1 && ForearmHas(palm0,elb0,P)) return 1u|ARMW;
         if(flags.y!=0u && elb1.w>0 && d1>Core() && ForearmHas(palm1,elb1,P)) return 2u|ARMW;
     }
@@ -428,7 +437,7 @@ uint ClassOf(uint2 t,float3 P) {
     const bool handCarries=(in0 && prevFlags.y!=0u && PrevShows(PH0,P,.015*d0)==1) || (in1 && prevFlags.z!=0u && PrevShows(PH1,P,.015*d1)==1);
     // v1439: the drawn legs, anywhere around the player, above the floor; scenery beside them (still in the world, not carried by the leg's
     // last step) stays
-    if(legs.x>0 && bodyUp.w>0 && ((!in0 && !in1) || shellBody)) {
+    if(bodyOk && legs.x>0 && bodyUp.w>0 && ((!in0 && !in1) || shellBody)) {
         float3 lm,lb;
         if(LegStep(P,lm,lb) && dot(P-bodyAxis.xyz,bodyUp.xyz)>(legs.y>0?legs.w:body.y)) {  // v1460: the legs' own floor (the feet too)
             const bool scenery=prevFlags.x!=0u && PrevShows(PW,P,0)==1 && PrevShows(PW,P-lb,.01+.01*length(P))!=1;
@@ -436,7 +445,7 @@ uint ClassOf(uint2 t,float3 P) {
         }
     }
     // v1432: the player's own body (legs, torso): inside the player's cylinder above the floor (SpacewarpParams::body_on)
-    if(bodyUp.w>0 && ((!in0 && !in1) || shellBody)) {
+    if(bodyOk && bodyUp.w>0 && ((!in0 && !in1) || shellBody)) {
         const bool shell=in0 || in1;   // v1534: confirmed by the body's own past step below
         const float3 q=P-bodyAxis.xyz; const float h=dot(q,bodyUp.xyz); const float3 hor=q-h*bodyUp.xyz;
         if(h>body.y && h<body.z && dot(hor,hor)<body.x*body.x) {
@@ -462,6 +471,19 @@ uint ClassOf(uint2 t,float3 P) {
             }
         }
     }
+    // v1555: a world texel under the exact mask: still or a mover, unless the previous real frame shows it moved with a hand (within its
+    // palm's reach and not standing still in the world: something the mask missed in that hand)
+    if(exact && mk==0u) {
+        if(prevFlags.x!=0u && PrevShows(PW,P,0)!=1) {
+            if(flags.x!=0u && prevFlags.y!=0u && d0<=palm0.w && d0<=d1 && PrevShows(PH0,P,.015*d0)==1) return 1u;
+            if(flags.y!=0u && prevFlags.z!=0u && d1<=palm1.w && PrevShows(PH1,P,.015*d1)==1) return 2u;
+        }
+        // v1556: what the player carries and the mask does not cover (a body on the shoulder, a thing the game's Use holds): the carry rule
+        // (v1423), confirmed by the previous real frame - carried with the play space, not standing still in the world
+        if(prevFlags.x!=0u && carryTerms.z>0) {const float r=length(P);
+            if(r<carryTerms.x && PrevShows(PR,P,carryTerms.y*r)==1 && PrevShows(PW,P,0)!=1) return flags.z!=0u?3u:0u;}
+        return mo.w>=terms.w && terms.z>0?4u:0u;
+    }
     // v1423: what the player carries, confirmed by the previous real frame, moves with the rest of the rig
     if(prevFlags.x!=0u && carryTerms.z>0) {
         const float r=length(P);
@@ -478,7 +500,13 @@ uint ClassOf(uint2 t,float3 P) {
     // 2026-11-29: near scenery (SpacewarpParams::near_scenery): still in the world and not carried by the play space's step
     const bool nearScenery=temporal.y>0 && prevFlags.x!=0u && carryTerms.z>0 && length(P)<C.w && PrevShows(PW,P,0)==1 && PrevShows(PR,P,carryTerms.y*length(P))!=1;
     const bool nearRig=C.w>0 && ((length(P)<C.w && !nearScenery) || (d0<=palm0.w && !beside0) || (d1<=palm1.w && !beside1));
-    const uint rig=(flags.w&2u)?rigTex[t]:(nearRig?1u:0u);
+    if(exact) {   // v1555: the masked player: an arm texel in a palm's reach is that hand's, else its own motion, else the rest of the rig
+        if(arm && flags.x!=0u && in0 && d0<=d1) return 1u;
+        if(arm && flags.y!=0u && in1) return 2u;
+        if(mo.w>=.5 && terms.z>0) return 4u;
+        return flags.z!=0u?3u:0u;
+    }
+    const uint rig=nearRig?1u:0u;
     if(rig!=0u) {
         if(flags.x!=0u && d0<=palm0.w && d0<=d1 && !beside0) return 1u;
         if(flags.y!=0u && d1<=palm1.w && !beside1) return 2u;
@@ -987,7 +1015,7 @@ inline bool SpacewarpPass::run(ID3D11DeviceContext* c,const SpacewarpInputs& in,
         f4(k.RR[i],p.rest.r[i*3],p.rest.r[i*3+1],p.rest.r[i*3+2],p.rest.t[i]);
     }
     f4(k.C,p.c[0],p.c[1],p.c[2],in.rig?0:p.rig_near);f4(k.palm0,p.palm[0][0],p.palm[0][1],p.palm[0][2],p.palm[0][3]);f4(k.elb0,p.elbow_at[0][0],p.elbow_at[0][1],p.elbow_at[0][2],p.elbow_at[0][3]);f4(k.elb1,p.elbow_at[1][0],p.elbow_at[1][1],p.elbow_at[1][2],p.elbow_at[1][3]);f4(k.palm1,p.palm[1][0],p.palm[1][1],p.palm[1][2],p.palm[1][3]);
-    k.flags[0]=p.hand_on[0];k.flags[1]=p.hand_on[1];k.flags[2]=p.rest_on;k.flags[3]=(in.motion?1u:0u)|(in.rig?2u:0u);
+    k.flags[0]=p.hand_on[0];k.flags[1]=p.hand_on[1];k.flags[2]=p.rest_on;k.flags[3]=(in.motion?1u:0u)|(in.rig?2u:0u)|(in.rig && in.rig_body?4u:0u);
     f4(k.out,out_width,out_height,1.0/out_width,1.0/out_height);f4(k.jitter,p.depth_jitter[0],p.depth_jitter[1],static_cast<float>(p.palm_core),0);f4(k.opts,p.edge_gather?1:0,p.carry_fix?1:0,p.forearm?1:0,p.arm_segments?1:0);
     k.temporal[1]=p.near_scenery && p.prev_on && p.carry_on?1.f:0.f;   // 2026-11-29 near scenery
     if(p.temporal_fill && in.prev_colour && p.prev_on && in.prev_depth && in.prev_width && in.prev_height) {   // 2026-11-29 temporal fill (needs the previous frame's depth: prev_on)

@@ -435,13 +435,18 @@ public:
     }
     // An ammo entry's name: its item decl's name (+8, as arkDeclInventoryItem), JSON-safe (letters, digits, "_./-"); "ammo<index>" when unreadable.
     template<class Read> static std::string ammo_name(Read& read,std::uintptr_t comp,std::uintptr_t entry) {
-        std::string out;
         const auto item=entry?rig::value<std::uintptr_t>(read,entry):std::nullopt;
-        const auto name=item && rig::pointer(*item)?rig::value<std::uintptr_t>(read,*item+8):std::nullopt;
+        std::string out=decl_name(read,item.value_or(0));
+        if(out.empty()) out="ammo"+std::to_string(ammo_index(read,comp,entry));
+        return out;
+    }
+    // A decl's name (+8), JSON-safe; "" when unreadable
+    template<class Read> static std::string decl_name(Read& read,std::uintptr_t decl) {
+        std::string out;
+        const auto name=decl && rig::pointer(decl)?rig::value<std::uintptr_t>(read,decl+8):std::nullopt;
         std::array<char,96> text{};
         if(name && rig::pointer(*name) && read(*name,text.data(),text.size()-1))
             for(const char c:std::string(text.data())) if(std::isalnum(static_cast<unsigned char>(c)) || c=='_' || c=='.' || c=='/' || c=='-') out+=c;
-        if(out.empty()) out="ammo"+std::to_string(ammo_index(read,comp,entry));
         return out;
     }
     // Test (sim): "voltaic bolt left|right <index>": entry <index> of the hand's gun, applied as that hand's wheel choice would (the game thread does it at
@@ -473,7 +478,7 @@ public:
     static std::string voltaic_bolts_json() {
         std::lock_guard<std::mutex> l(bolt_names_m_);
         const auto q=[](const std::string& n) {return n.empty()?std::string("null"):'"'+n+'"';};
-        return "{\"native\":"+q(bolt_names_[0])+",\"left_copy\":"+q(bolt_names_[1])+",\"right_copy\":"+q(bolt_names_[2])+'}';
+        return "{\"native\":"+q(bolt_names_[0])+",\"left_copy\":"+q(bolt_names_[1])+",\"right_copy\":"+q(bolt_names_[2])+",\"special\":"+q(bolt_names_[3])+'}';
     }
     // Serials NativeWeaponHands plays the copy's upgrade animations from (fire = ANIMATE_ON_FIRE, reload start = ANIMATE_ON_RELOAD).
     static std::uint64_t shot_serial(unsigned side) {return side<2?shot_serial_[side]:0;}
@@ -927,8 +932,11 @@ private:
          for(unsigned side=0;side<2;++side) {const auto cc=copy_kind_[side].load()==1?copy_comp_[side]:0;const auto a=cc?rig::value<std::uintptr_t>(read,cc+0x98):std::nullopt;bolts_[1+side]=a?ammo_index(read,cc,*a):-1;
              if(!cc && copy_kind_[side].load()==1 && lb) {const auto own=copy_ammo_[side][Shot::crossbow];bolts_[1+side]=ammo_index(read,lb->comp,own?own:lb->ammo);}}   // a copy sharing the engine gun's component: its own pick
          if constexpr(game_traits::ranged_player_weapon_is_voltaic) {   // v145764 status voltaic_bolts: the bolt each gun shows, by name
-            std::array<std::string,3> names;
+            std::array<std::string,4> names;
             if(lb) if(const auto a=rig::value<std::uintptr_t>(read,lb->comp+0x98);a && *a) names[0]=ammo_name(read,lb->comp,*a);
+            if(lb) if(const auto d=rig::value<std::uintptr_t>(read,lb->comp+8);d && rig::pointer(*d))   // v1549: the ammo with variants (game_traits::voltaic_special_item)
+                names[3]=decl_name(read,rig::value<std::uintptr_t>(read,*d+game_traits::voltaic_special_item).value_or(0))+":"+
+                    std::to_string(rig::value<std::uint8_t>(read,lb->comp+game_traits::voltaic_variant_on).value_or(255))+":"+std::to_string(rig::value<std::uint32_t>(read,lb->comp+game_traits::voltaic_variant_list+8).value_or(0)&0xffffffu)+":"+voltaic_variant_model(read,lb->comp);
             for(unsigned side=0;side<2;++side) {const auto cc=copy_kind_[side].load()==1?copy_comp_[side]:0;const auto a=cc?rig::value<std::uintptr_t>(read,cc+0x98):std::nullopt;if(a && *a) names[1+side]=ammo_name(read,cc,*a);
                 else if(!cc && copy_kind_[side].load()==1 && lb) {const auto own=copy_ammo_[side][Shot::crossbow];const auto e=own?own:lb->ammo;if(e) names[1+side]=ammo_name(read,lb->comp,e);}}
             std::lock_guard<std::mutex> g(bolt_names_m_);bolt_names_=std::move(names);
@@ -997,7 +1005,7 @@ private:
     static std::array<OwnAmmo,16> own_;inline static std::uint64_t own_tick_{};
     inline static std::atomic<std::uint64_t> native_follows_{};inline static std::array<std::atomic<int>,3> bolts_{{-1,-1,-1}};
     inline static std::atomic<int> infinite_request_{-1},infinite_old_{0},infinite_new_{0};inline static std::atomic<bool> infinite_done_{false};
-    inline static std::array<std::atomic<int>,2> bolt_request_{{-1,-1}};inline static std::mutex bolt_names_m_;inline static std::array<std::string,3> bolt_names_;   // v145764
+    inline static std::array<std::atomic<int>,2> bolt_request_{{-1,-1}};inline static std::mutex bolt_names_m_;inline static std::array<std::string,4> bolt_names_;   // v145764
     inline static std::atomic<bool> forget_owners_{};   // v1284
     // v1372: per hand (game thread) the copy it showed at the last look, the native it last drew (weapon, that weapon's ammo entry, when), and
     // its last wheel choice per weapon (ammo item, when) still waiting for the copy it was made for (track_ammo, ranged_fire::fresh_copy_take).
@@ -1104,9 +1112,13 @@ private:
         alignas(16) float axis[12]{};std::memcpy(axis,s.axis,sizeof(float)*9);
         // v1094: the hand's own ammo for this shot only: comp+0x98 and the modifier list it keys (0x638190 rebuilds +0xa8/+0xb0/+0xb8 from
         // m_upgrades for the current ammo), put back right after on the same game-thread call. 0x63b5f0, 0x63b3c0, 0x639360 read +0x98 live.
-        struct AmmoSwap {std::uintptr_t base,comp,back;bool on;~AmmoSwap() {if(on) set_ammo(base,comp,back);}};
+        // v1549 (user, DOTO headset v145853: "the incendiary bolt rendered on the right forearm but fired as a regular bolt"): the Gauss keeps one
+        // ammo's variant in comp+0x260 (game_traits::voltaic_variant_on), set by its own ammo switch; the swap sets it as that switch would
+        struct AmmoSwap {std::uintptr_t base,comp,back;bool on;int variant{-1};
+            ~AmmoSwap() {if(on) set_ammo(base,comp,back);if(variant>=0) voltaic_byte(comp+game_traits::voltaic_variant_on,variant);}};
         AmmoSwap swap{base,l.comp,l.native_ammo,false};
-        if(l.ammo!=l.native_ammo) {if(!set_ammo(base,l.comp,l.ammo)) return fault();swap.on=true;++ammo_swaps_;}
+        if(l.ammo!=l.native_ammo) {if(!set_ammo(base,l.comp,l.ammo)) return fault();swap.on=true;++ammo_swaps_;
+            if constexpr(game_traits::ranged_player_weapon_is_voltaic) swap.variant=voltaic_byte(l.comp+game_traits::voltaic_variant_on,voltaic_variant_for(read,l.comp,l.ammo)?1:0);}
         const auto flags=rig::value<std::uint8_t>(read,l.comp+0xb8).value_or(0);
         constexpr bool voltaic=game_traits::ranged_player_weapon_is_voltaic;   // DOTO: the Gauss fire always creates its projectile, has no spread and no muzzle flash
         const bool no_bullet=!voltaic && (flags&0x20)!=0;
@@ -1158,7 +1170,7 @@ private:
         if(spent) {++spent_;if(pool_after!=l.pool-1 && infinite_ammo(read,l.inventory)<=0) ++ammo_mismatch_;}
         finish_shot(s,l,now,hand,flags);
         ++fired_;if(l.unstarted) ++unstarted_shots_;if(clean) consecutive_faults_=0;
-        keep(fired_bolts_,std::to_string(s.side)+(l.own?" own ":" ")+ammo_name(read,l.comp,l.ammo));
+        keep(fired_bolts_,std::to_string(s.side)+(l.own?" own ":" ")+ammo_name(read,l.comp,l.ammo)+(voltaic?" proj "+decl_name(read,rig::value<std::uintptr_t>(read,projectile+game_traits::voltaic_entity_decl).value_or(0)):std::string()));
         if(tracks_.size()>=8) tracks_.erase(tracks_.begin());
         tracks_.push_back(t);
         return Why::ok;
@@ -1289,6 +1301,32 @@ private:
         ~VoltaicConfigure() {if(!comp) return;if(old>=0) voltaic_configure(comp,old);if(old_e0>=0) voltaic_byte(comp+game_traits::voltaic_configure_from,old_e0);if(old_e1>=0) voltaic_byte(comp+game_traits::voltaic_shot_overcharged,old_e1);}
     };
     struct NoConfigure {void begin(std::uintptr_t,bool,bool) noexcept {}}; // clang-cl checks the discarded if constexpr branch (voltaic is not dependent)
+    // v1549: does the Gauss show its special ammo's variant for this ammo entry (0x3c1980 -> 0x3c2970), and the projectile def its getter
+    // (vslot 0x170 = 0x3c1d20) returns with comp+0x260 as it is now
+    template<class Read> static bool voltaic_variant_for(Read& read,std::uintptr_t comp,std::uintptr_t entry) {
+        const auto decl=rig::value<std::uintptr_t>(read,comp+8);const auto item=entry?rig::value<std::uintptr_t>(read,entry):std::nullopt;
+        const auto special=decl && rig::pointer(*decl)?rig::value<std::uintptr_t>(read,*decl+game_traits::voltaic_special_item):std::nullopt;
+        const auto n=rig::value<std::uint32_t>(read,comp+game_traits::voltaic_variant_list+8);
+        return item && *item && special && *special==*item && n && (*n&0xffffffu)>0;
+    }
+    // status: the variant's model decl name the engine's loaded bolt shows (0x3c2970: table[list[0]].model, else decl+0x2e8)
+    template<class Read> static std::string voltaic_variant_model(Read& read,std::uintptr_t comp) {
+        const auto decl=rig::value<std::uintptr_t>(read,comp+8);if(!decl || !rig::pointer(*decl)) return {};
+        const auto n=rig::value<std::uint32_t>(read,comp+game_traits::voltaic_variant_list+8).value_or(0)&0xffffffu;
+        if(!n) return decl_name(read,rig::value<std::uintptr_t>(read,*decl+game_traits::voltaic_special_item+8).value_or(0));
+        const auto list=rig::value<std::uintptr_t>(read,comp+game_traits::voltaic_variant_list);const auto i=list && *list?rig::value<std::int32_t>(read,*list):std::nullopt;
+        const auto table=rig::value<std::uintptr_t>(read,*decl+game_traits::voltaic_variant_table);
+        if(!i || *i<0 || *i>64 || !table || !*table) return {};
+        return decl_name(read,rig::value<std::uintptr_t>(read,*table+static_cast<std::uintptr_t>(*i)*16).value_or(0));
+    }
+    template<class Read> static std::uintptr_t voltaic_shot_def(Read& read,std::uintptr_t comp,std::uintptr_t entry_def) {
+        if(!rig::value<std::uint8_t>(read,comp+game_traits::voltaic_variant_on).value_or(0)) return entry_def;
+        const auto list=rig::value<std::uintptr_t>(read,comp+game_traits::voltaic_variant_list);const auto i=list && *list?rig::value<std::int32_t>(read,*list):std::nullopt;
+        const auto decl=rig::value<std::uintptr_t>(read,comp+8);
+        const auto table=decl && rig::pointer(*decl)?rig::value<std::uintptr_t>(read,*decl+game_traits::voltaic_variant_table):std::nullopt;
+        if(!i || *i<0 || *i>64 || !table || !*table) return entry_def;
+        return rig::value<std::uintptr_t>(read,*table+static_cast<std::uintptr_t>(*i)*16+8).value_or(entry_def);
+    }
     static bool voltaic_info(std::uintptr_t projectile_component,std::uintptr_t value) noexcept {
         __try {*reinterpret_cast<volatile std::uintptr_t*>(projectile_component+game_traits::voltaic_info_field)=value;return true;} __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
     }
@@ -1297,10 +1335,13 @@ private:
     template<class Read> static void voltaic_before_launch(std::uintptr_t base,Read& read,const Natives& n,const Located& l,std::uintptr_t projectile,Track& t) {
         t.component=n.component(base,projectile,projectile_info_rva);if(!t.component) return;
         const auto decl=rig::value<std::uintptr_t>(read,l.comp+8);if(!decl || !rig::pointer(*decl)) return;
-        if(const auto special=rig::value<std::uintptr_t>(read,*decl+game_traits::voltaic_info_def);special && *special && *special==l.projectile_def)
+        // v1549: as the Gauss fire (0x3c1e49): the projectile def its getter returns NOW (a variant after the swap), and the mark from the ammo
+        // attribute as it reads after the swap (locate read it for the engine gun's own ammo)
+        if(const auto special=rig::value<std::uintptr_t>(read,*decl+game_traits::voltaic_info_def);special && *special && *special==voltaic_shot_def(read,l.comp,l.projectile_def))
             if(const auto v=rig::value<std::uintptr_t>(read,*decl+game_traits::voltaic_info_value);v && voltaic_info(t.component,*v)) ++voltaic_infos_;
         const auto marked=rig::value<std::uintptr_t>(read,*decl+game_traits::voltaic_mark_decl);
-        if(l.mark && marked && *marked && rig::value<std::uintptr_t>(read,projectile+game_traits::voltaic_entity_decl)==*marked && n.mark(base,t.component)) ++voltaic_marks_;
+        const auto mark_now=attribute_value(read,l.comp,game_traits::voltaic_mark_attribute);
+        if(mark_now && *mark_now>0.f && marked && *marked && rig::value<std::uintptr_t>(read,projectile+game_traits::voltaic_entity_decl)==*marked && n.mark(base,t.component)) ++voltaic_marks_;
     }
     // v145745: whether the player owns the charge upgrade: the Gauss component's flags byte has the charge upgrade's m_chargedMode (bit 2), ORed
     // in by the modifier rebuild 0x68cf80 from the upgrade's entry for the ammo in use (the player state tests it at 0x4d5180 before it lets a press
@@ -1325,6 +1366,16 @@ public:
     inline static std::atomic<int> native_e0_{-1},native_e1_{-1},native_flags_{-1};inline static std::atomic<std::uint64_t> native_charge_changes_{},charge_forced_writes_{};
     static bool voltaic_charge_owned() noexcept {return charge_owned_.load(std::memory_order_relaxed);}
     inline static std::atomic<unsigned> voltaic_native_hands_{1u};   // v145750: bit h = hand h's forearm carries the engine's gun (dxgi_probe, control thread)
+    // v1549: the model the Gauss's own loaded bolt shows for ammo `entry` when that is its special ammo (0x3c2970: the variant's, else decl+0x2e8),
+    // "" for any other ammo (its def's own model): a copy's bolt shows what the engine gun would (NativeWeaponHands::service_voltaic_ammo)
+    template<class Read> static std::string voltaic_bolt_model(Read& read,std::uintptr_t engine_comp,std::uintptr_t entry) {
+        if constexpr(!game_traits::ranged_player_weapon_is_voltaic) {(void)read;(void)engine_comp;(void)entry;return {};}
+        else {
+            const auto decl=engine_comp?rig::value<std::uintptr_t>(read,engine_comp+8):std::nullopt;const auto item=entry?rig::value<std::uintptr_t>(read,entry):std::nullopt;
+            const auto special=decl && rig::pointer(*decl)?rig::value<std::uintptr_t>(read,*decl+game_traits::voltaic_special_item):std::nullopt;
+            return item && *item && special && *special==*item?voltaic_variant_model(read,engine_comp):std::string{};
+        }
+    }
 private:
     inline static std::atomic<bool> charge_owned_{};
 };

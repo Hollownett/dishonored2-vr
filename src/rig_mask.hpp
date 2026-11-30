@@ -118,6 +118,17 @@ public:
     static constexpr unsigned buffer_slots=6;
     inline static std::atomic<bool> enabled{};          // dxgi_probe, each Present: alternate-eye on and build/no-stale-eye-rig absent
     inline static std::atomic<std::uintptr_t> view{};    // the alternate one-view whose passes are replayed (0: a paired frame)
+    // v1555 paired (true) stereo spacewarp mask (dxgi_probe: build/spacewarp-rig-mask or truth alt bit 2048, default off): with view 0 the draws of
+    // either eye's view (paired_view[e], the eye's Setup) are replayed like the one-view's; the copy then marks class 1 (255) for the avatar
+    // BODY's draws (no own motion in paired mode), so in paired mode 255 means "body", 254 arm, 253/251 held
+    inline static std::atomic<bool> paired{};
+    inline static std::array<std::atomic<std::uintptr_t>,2> paired_view{};
+    // FsrTaa's copy (paired): this eye replayed rig/held draws since its last copy or the one before (the CPU counts may land a render late)
+    static bool eye_had_rig(unsigned e) noexcept {
+        e&=1u;const auto n=eye_replays_[e].exchange(0,std::memory_order_relaxed);
+        return n || eye_replays_last_[e].exchange(n,std::memory_order_relaxed);
+    }
+    static bool body_published() noexcept {return buffers_[4].load(std::memory_order_relaxed) || buffers_[5].load(std::memory_order_relaxed);} // the avatar body's two wrappers
     // v1171: rig motion vectors (own previous palette + rows, v1166-v1169) are opt-in: dxgi_probe sets this from build/stale-eye-rig-motion.
     // Off: rig draws keep the engine's previous rows and palette (v1165), no copies, no substitution, rig pixels zeroed by the mask.
     inline static std::atomic<bool> motion{false};
@@ -515,6 +526,7 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
          <<",\"held_draws\":"<<held_draws_.load()<<",\"held_marks\":["<<held_marks_[0].load()<<','<<held_marks_[1].load()<<','<<held_marks_[2].load()<<','<<held_marks_[3].load()<<','<<held_marks_[4].load()<<','<<held_marks_[5].load()<<']'<<",\"target\":{\"on\":"<<(target_on.load()?"true":"false")<<",\"draws\":"<<target_draws_.load()
          <<",\"misses\":"<<target_misses_.load()<<",\"slice_misses\":["<<target_slice_misses_[0].load()<<','<<target_slice_misses_[1].load()<<"],\"zero_draw_renders\":{\"lent\":"<<target_lent_.load()<<",\"empty\":"<<target_empty_.load()<<'}'<<",\"valid_renders\":"<<target_valid_.load()<<",\"invalid_renders\":"<<target_invalid_.load()<<",\"no_retarget\":["<<no_retarget_[0].load()<<','<<no_retarget_[1].load()<<"],\"invalid_by_no_retarget\":"<<invalid_no_retarget_.load()<<",\"no_retarget_draws\":"<<no_retarget_json()<<",\"instanced_not_rig\":"<<not_rig_.load()<<",\"draws_last_render\":"<<target_draws_last_.load()<<'}'<<",\"rig_draws\":"<<rig_draws_.load()<<",\"replays_last_present\":"<<replays_last_.load()<<",\"replays\":"<<replays_.load()
          <<",\"skipped\":{\"no_depth_view\":"<<no_dsv_.load()<<",\"msaa\":"<<msaa_.load()<<"},\"failures\":"<<failures_.load();
+        o<<",\"paired\":{\"on\":"<<(paired.load()?"true":"false")<<",\"eye_replays\":["<<eye_replays_total_[0].load()<<','<<eye_replays_total_[1].load()<<"],\"body_published\":"<<(body_published()?"true":"false")<<'}'; // v1555
         o<<",\"recreated\":"<<recreated_.load()<<",\"lost\":["<<lost_events_.load()<<","<<lost_replays_.load()<<"],\"take_miss\":"<<take_miss_.load()<<",\"other_depth\":"<<other_depth_.load();   // v1327
         // v1286: the replay path (uav: engine targets kept, UAV writes; legacy: the v1285 target switches, knob or device), the draws each way
         // took, the per-draw fallbacks by reason, and the per-render slice conversions (one per take; failures = out had no UAV / no shader)
@@ -546,13 +558,17 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
             if(nested_) {nested_scopes_.fetch_add(1,std::memory_order_relaxed);return;}
             tl_probe_display_=~0ull;
             tl_rig_=false;tl_own_=false;tl_held_=false;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_pass_=pass;tl_unmapped_c_=nullptr;tl_scoped_=false;
+            tl_eye_=-1;tl_body_=false;
             if(!c || !enabled.load(std::memory_order_relaxed)) return;
             const std::uintptr_t one_view=view.load(std::memory_order_relaxed);
-            if(!one_view) return;
+            if(!one_view) {   // v1555: a paired frame; with the paired mask, the eye whose view this pass renders
+                if(!paired.load(std::memory_order_relaxed)) return;
+                for(unsigned e=0;e<2;++e) if(pass_view && paired_view[e].load(std::memory_order_relaxed)==pass_view) tl_eye_=static_cast<int>(e);
+            }
             tl_scoped_=true;
             // v1295: a draw of another (or no) mapped pass during a one-view frame: nothing is queried here (no cost per draw); only a draw
             // ObjectMotion marks held is tested for a scene-depth write (mark_held) and then replayed like one of the one-view's passes
-            if(pass_view!=one_view) {tl_unmapped_c_=c;c_=c;return;}
+            if(one_view?pass_view!=one_view:tl_eye_<0) {tl_unmapped_c_=c;c_=c;return;}
             view_draws_.fetch_add(1,std::memory_order_relaxed);
             ID3D11DepthStencilState* bound{};UINT ref{};c->OMGetDepthStencilState(&bound,&ref);
             const int writes=writes_depth(bound);
@@ -567,10 +583,13 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
             if(tl_probe_display_!=~0ull && c_) {probe_capture(c_);tl_probe_display_=~0ull;} // v1210: what this draw read, in GPU order
             if(tl_foreign_t0_) foreign_count_.store(args.count,std::memory_order_relaxed); // v1169 diagnostic: the draw's index/vertex count
             restore_t0(); // v1166: the engine's previous palette again before the replay (it sees the engine's bindings)
-            if(c_ && draw && targets && (tl_rig_ || tl_held_)) replay(c_,args,draw,targets,targets_uav);
+            if(c_ && draw && targets && (tl_rig_ || tl_held_)) {
+                const auto before=replays_.load(std::memory_order_relaxed);replay(c_,args,draw,targets,targets_uav);
+                if(tl_eye_>=0 && replays_.load(std::memory_order_relaxed)!=before) {eye_replays_[tl_eye_].fetch_add(1,std::memory_order_relaxed);eye_replays_total_[tl_eye_].fetch_add(1,std::memory_order_relaxed);} // v1555
+            }
             c_=nullptr;
         }
-        ~Scope() {--tl_scope_depth_;if(nested_) return;restore_t0();tl_held_view_.Reset();tl_rig_=false;tl_held_=false;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_prepass_=false;tl_unmapped_c_=nullptr;tl_scoped_=false;if(tl_current_) {tl_current_->Release();tl_current_=nullptr;}}
+        ~Scope() {--tl_scope_depth_;if(nested_) return;tl_eye_=-1;tl_body_=false;restore_t0();tl_held_view_.Reset();tl_rig_=false;tl_held_=false;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_prepass_=false;tl_unmapped_c_=nullptr;tl_scoped_=false;if(tl_current_) {tl_current_->Release();tl_current_=nullptr;}}
         void restore_t0() noexcept {
             if(!tl_saved_set_ || !c_) return;
             c_->VSSetShaderResources(tl_saved_slot_,1,&tl_saved_t0_);if(tl_saved_t0_) tl_saved_t0_->Release();
@@ -622,6 +641,9 @@ private:
     inline static std::atomic<std::uint64_t> rig_draws_{},rig_draws_frame_{},rig_draws_last_{},replays_{},replays_frame_{},replays_last_{},view_draws_{},
         no_dsv_{},msaa_{},failures_{};
     inline static thread_local bool tl_rig_{};
+    // v1555 (paired mask): the eye of this draw's view (-1 none / not paired), the rig hit is the avatar body's buffers only; per-eye replays
+    inline static thread_local int tl_eye_{-1};inline static thread_local bool tl_body_{};
+    inline static std::array<std::atomic<std::uint64_t>,2> eye_replays_{},eye_replays_last_{},eye_replays_total_{};
     inline static thread_local bool tl_no_target_{};inline static std::atomic<std::uint64_t> instanced_held_{};   // v1307
     inline static thread_local ID3D11ShaderResourceView* tl_slice_view_[2]{};   // v1315
     inline static std::atomic<std::uint64_t> not_rig_{};   // v1317
@@ -917,6 +939,7 @@ private:
             describe_foreign(views[0],views[1]);
         }
         if(tl_prepass_) {tl_model_=static_cast<unsigned>(which[1]/2);tl_current_=views[1];views[1]=nullptr;}
+        tl_body_=hit;for(unsigned k=0;k<scan;++k) if(which[k]>=0 && which[k]/2!=2) tl_body_=false; // v1555: model 2 = the avatar body
         for(auto* v:views) if(v) v->Release();
         return hit;
     }
@@ -1073,7 +1096,7 @@ private:
                 if(device && device_!=device) new_device(device);
                 ready=device && uav_ready(device);
                 if(ready && dd.SampleDesc.Count==1 && dd.Width && prepare(device,depth,dd,created) && target_.keys) {
-                    mask_uav=target_.mask_uav;key_uav=target_.key_uav;ps=uav_.mask[tl_held_?(tl_no_target_?3:2):tl_own_?1:0];slice_ps=uav_.slice[tl_held_?1:0];
+                    mask_uav=target_.mask_uav;key_uav=target_.key_uav;ps=uav_.mask[tl_held_?(tl_no_target_?3:2):(tl_own_ || (tl_body_ && paired.load(std::memory_order_relaxed)))?1:0];slice_ps=uav_.slice[tl_held_?1:0];   // v1555: class 1 (255) = body in paired mode
                     equal=equal_;off=uav_.off;none=uav_.none;
                 }
             } catch(...) {}
@@ -1143,7 +1166,7 @@ private:
                 ID3D11Device* device{};c->GetDevice(&device);bool created=false;
                 try {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if(device && dd.Width && prepare(device,depth,dd,created)) {rig=target_.rtv.Get();rig->AddRef();ps=tl_held_?ps_held_:tl_own_?ps_own_:ps_;equal=equal_;opaque=blend_;
+                    if(device && dd.Width && prepare(device,depth,dd,created)) {rig=target_.rtv.Get();rig->AddRef();ps=tl_held_?ps_held_:(tl_own_ || (tl_body_ && paired.load(std::memory_order_relaxed)))?ps_own_:ps_;equal=equal_;opaque=blend_;   // v1555: own (255) = body in paired mode
                         trg_rtv=target_.trg_rtv;trg_dsv=target_.trg_dsv;trg_ps=tl_held_?ps_target_held_:ps_target_rig_;nearest=nearest_;}
                 } catch(...) {}
                 if(device) device->Release();

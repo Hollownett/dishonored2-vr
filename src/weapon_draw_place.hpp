@@ -1419,6 +1419,23 @@ public:
     static constexpr int report(int s) noexcept {return s>=static_cast<int>(Sides::hands)?static_cast<int>(Sides::hands)-1:s;}   // Result::side for a true side
     static double reach_of(const Side& w) noexcept {const double r=reach.load(std::memory_order_relaxed);return w.reach>0?std::min(w.reach,r):r;}
     static Mat full(const Rows& m) noexcept {Mat o=identity();for(std::size_t i=0;i<12;++i) o[i]=m[i];return o;}
+    // v1558 (user, DOTO headset v145865: "with the sword in the hand the loaded bolt leaves the rail"; bolt-probe.csv renders 6468-6471: the
+    // engine drew the right copy's bolt at the staged origin (0.02 mm) but turned 81 deg off the staged frame - its long axis (X) along the
+    // staged -Z - while without the sword it only spins about X, 0-4 deg): a targeted child's draw keeps only its turn ABOUT its own X axis
+    // relative to the frame it matched (the long axis stays the staged one, so target * inverse(staged) * draw lies along the rail); scales
+    // and origin kept. build/strict-child-axes = the draw as it is.
+    static Mat kid_axis(const Side& w,int h,const Mat& matched,const Mat& m) noexcept {
+        if(h<2 || h>=hist0 || strict_child_axes.load(std::memory_order_relaxed) || !w.extra_tgt[static_cast<std::size_t>(h-2)]) return m;
+        Mat inv{};if(!inverse(matched,inv)) return m;
+        Mat r=mul(inv,m);double n[3]{};
+        for(int c=0;c<3;++c) n[c]=std::sqrt(r[static_cast<std::size_t>(c)]*r[static_cast<std::size_t>(c)]+r[static_cast<std::size_t>(4+c)]*r[static_cast<std::size_t>(4+c)]+r[static_cast<std::size_t>(8+c)]*r[static_cast<std::size_t>(8+c)]);
+        const double y1=r[5],y2=r[9],ny=std::hypot(y1,y2);   // the Y axis' part across X: the turn about X
+        if(!(n[0]>1e-9 && n[1]>1e-9 && n[2]>1e-9 && ny>1e-6)) return m;
+        const double c=y1/ny,sn=y2/ny;   // columns: X=(1,0,0), Y=(0,c,s), Z=(0,-s,c)
+        const double ax[3][3]{{1,0,0},{0,c,sn},{0,-sn,c}};
+        for(int k=0;k<3;++k) for(int row=0;row<3;++row) r[static_cast<std::size_t>(row*4+k)]=ax[k][row]*n[k];
+        return mul(matched,r);
+    }
 
     // One draw: cur/prev = its cb2 rows; pass_eye names the eye of the render pass (exact). A bound side is placed in every pass
     // (current-only colour layouts included); a side without a valid G reports `unbound` and the caller keeps the engine's rows.
@@ -1454,9 +1471,21 @@ public:
                 for(int h=0;h<frames_end(w);++h) {   // v1239: the earlier reads of a held thing too
                     if(!has_frame(w,h) || (h && !(w.bound && pass_eye_ok))) continue;
                     const Mat& f=frame_of(w,h);
-                    if(!same_orientation(cur_model[e],f,tol)) continue;
-                    side_oriented=true;
+                    // v1553 (user, DOTO headset v145860: "the bolt was right only at the start of the test, then it broke"; bolt-probe.csv: from
+                    // render ~6900 on the right copy's bolt draws were never placed - drawn at the engine's pose on the UNMIRRORED rail, (54, -40,
+                    // +51) mm in the drawn gun, while their axes turned from render to render): the engine turns the bolt's model every tick, so its
+                    // draw never kept the axes of the frame staged at the publish. A child with its own target (the forearm copy's bolt) matches by
+                    // its origin alone (4 mm) and is placed through target * inverse(staged) * the draw: the copy's correction on whatever pose the
+                    // engine draws it at (the turn kept, the mirror applied). build/strict-child-axes = the axes test for them too.
+                    const bool loose=h>1 && !strict_child_axes.load(std::memory_order_relaxed) && w.extra_tgt[static_cast<std::size_t>(h-2)];
+                    if(!loose && !same_orientation(cur_model[e],f,tol)) continue;
                     const double d=origin_distance(cur_model[e],f);
+                    // v1556 (user, DOTO headset v145862: "the bolt flies off the rail when the sword is in the hand"; bolt-probe: with the sword held the
+                    // forearm swings, and the bolt's frame staged at the publish was up to several cm from the one it was drawn with - publish_voltaic_copy
+                    // writes it later in the same render): 50 mm. The copy's other parts sit at its own origin (75 mm from the bolt's), the nearest
+                    // frame wins, and every part of the copy takes the same correction anyway.
+                    if(loose && !(d<=.05)) continue;
+                    side_oriented=true;
                     if(d<=reach_of(w) && (side_distance[s]<0 || d<side_distance[s])) {side_distance[s]=d;hit[s]=h;}
                 }
             }
@@ -1553,7 +1582,7 @@ public:
         const Rows& model=cur_model[eye];
         const int h=hit[candidate];const bool use_alt=h==1,use_hist=h>=hist0;const Mat& matched=frame_of(w,h);
         if(!predicted && !(origin_distance(model,matched)<=reach_of(w))) {result.stage=far_away;return result;}
-        const Mat m=full(model);
+        const Mat m=kid_axis(w,h,matched,full(model));   // v1558
         const Mat vp=views.vp[eye];
         const bool previous=w.have_prev && w.prev_eye_ok[eye] && cv>=0 && views.prev_frame[cv]==w.prev_frame && views.prev_ok[cv][eye];
         Mat hist_delta{},hist_prev{};
@@ -1592,6 +1621,7 @@ public:
     template<class Get>
     static Result place(std::uint32_t frame,Get&& get_views,const float* cur,const float* prev,float* cur_out,float* prev_out,int tag_eye,int pass_eye,float* still_out,std::uint64_t draw_key,bool census_near) noexcept {
         Result r=place(frame,get_views,cur,prev,cur_out,prev_out,tag_eye,pass_eye,still_out,draw_key);
+        if(probe_frames_.load(std::memory_order_relaxed)>0) probe(frame,get_views,cur,cur_out,tag_eye,pass_eye,draw_key,r);   // v1552 bolt probe
         if(!census_near || r.stage==no_views || !(cur[15]>0.01f && cur[15]<near_w.load(std::memory_order_relaxed))) return r;
         const Slot* slot=slot_of(frame);if(!slot) return r;
         std::uint32_t req0=0,req1=0;prev_request(*slot,req0,req1);
@@ -1644,7 +1674,35 @@ public:
             if(trace_.size()<(4u<<20)) trace_+=line;
         }
     }
+    // v1552 (user: "measure the bolt properly - coordinates and vectors"): for `probe_frames_` renders, every draw within 0.6 m of a hand side's
+    // published frame (placed or not): its engine model and the model it is drawn with (world, column vectors), plus each hand side's published
+    // frame F and its children's frames per render. Offline (bolt_probe.py): each part in its drawn gun's own model space, left vs right.
+    inline static std::atomic<int> probe_frames_{0};inline static std::uint32_t probe_last_{};inline static std::mutex probe_m_;inline static std::string probe_;
+    static void put(std::string& o,const Mat& m) {char b[32];for(unsigned i=0;i<16;++i) {std::snprintf(b,sizeof b,",%.6f",m[i]);o+=b;}}
+    template<class Get> static void probe(std::uint32_t frame,Get&& get_views,const float* cur,const float* cur_out,int tag_eye,int pass_eye,std::uint64_t key,const Result& r) noexcept {
+        try {
+            const Slot* slot=slot_of(frame);if(!slot) return;
+            std::uint32_t req0=0,req1=0;prev_request(*slot,req0,req1);const Views* v=get_views(frame,req0,req1);if(!v) return;
+            const unsigned e=pass_eye==0 || pass_eye==1?static_cast<unsigned>(pass_eye):tag_eye==1?1u:0u;if(!v->ok[e]) return;
+            const Mat em=full(model_rows(v->inv[e].data(),cur));const Mat pm=r.side>=0?full(model_rows(v->inv[e].data(),cur_out)):em;
+            int nside=-1;for(unsigned s=0;s<2 && nside<0;++s) {const Side& w=slot->side[s];if(w.valid && (distance(em,w.model)<.6 || distance(pm,w.model)<.6)) nside=static_cast<int>(s);}
+            if(nside<0) return;
+            std::lock_guard<std::mutex> lock(probe_m_);
+            if(frame!=probe_last_) {
+                if(probe_last_ && probe_frames_.fetch_sub(1)<=1) return;
+                probe_last_=frame;
+                for(unsigned s=0;s<2;++s) {const Side& w=slot->side[s];if(!w.valid) continue;
+                    for(int h=0;h<frames_end(w);++h) if(has_frame(w,h)) {char b[64];std::snprintf(b,sizeof b,"F,%u,%u,%u,%d",frame,e,s,h);probe_+=b;put(probe_,frame_of(w,h));put(probe_,frame_of(w,h));probe_+=",0,0\n";}}
+            }
+            if(probe_.size()>(16u<<20)) return;
+            char b[96];std::snprintf(b,sizeof b,"D,%u,%u,%d,%d",frame,e,r.side>=0?(r.place>=0?r.place:r.side):nside,r.side>=0?1:0);probe_+=b;put(probe_,em);put(probe_,pm);
+            std::snprintf(b,sizeof b,",%d,%016llx\n",r.reflect?1:0,static_cast<unsigned long long>(key));probe_+=b;
+        } catch(...) {}
+    }
 public:
+    inline static std::atomic<bool> strict_child_axes{false};   // v1553 (place: a targeted child matched by origin alone)
+    static void probe_start(int renders) noexcept {std::lock_guard<std::mutex> lock(probe_m_);probe_.clear();probe_last_=0;probe_frames_=renders;}
+    static std::string probe_take() {std::lock_guard<std::mutex> lock(probe_m_);std::string o;o.swap(probe_);return o;}
     static std::string take_trace() {std::lock_guard<std::mutex> lock(trace_m_);std::string o;o.swap(trace_);return o;}
     // v1283 (plan A4): a draw within a published WEAPON side's reach that no frame placed: its nearest frame by axes (F, the previous read, a child,
     // an earlier read). Per render and side the smallest angle is kept; a render that ends unplaced with draws refused (census bit 8 without bit 1)
@@ -1930,8 +1988,9 @@ public:
         Mat hist_delta{},hist_prev{};
         if(use_hist && !rebase(w,hit,0,hist_delta,hist_prev)) {result.stage=rejected;return result;}
         Mat l=predicted_l;const unsigned lref=predicted?static_cast<unsigned>(hit):l_ref(hit);
-        const bool rigid=predicted || rigid_part(w,static_cast<unsigned>(candidate),matched,draw_key,frame,full(m),hit,l);
-        const Mat model=predicted?predicted_x:rigid?mul(matched,l):full(m);
+        const Mat mk=kid_axis(w,hit,matched,full(m));   // v1558
+        const bool rigid=predicted || rigid_part(w,static_cast<unsigned>(candidate),matched,draw_key,frame,mk,hit,l);
+        const Mat model=predicted?predicted_x:rigid?mul(matched,l):mk;
         const bool use_kid=hit>1 && hit<hist0 && w.extra_rok[static_cast<std::size_t>(hit-2)];   // v1304: a part through its place on the weapon
         const Mat kid_delta=use_kid?mul(w.bound_frame,w.extra_r[static_cast<std::size_t>(hit-2)]):Mat{};
         const Mat& delta=use_alt?w.alt_delta:use_hist?hist_delta:use_kid?kid_delta:w.delta; // v1223

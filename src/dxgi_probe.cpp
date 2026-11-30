@@ -2969,20 +2969,24 @@ static d2vr::PendingViews<d2vr::WarpPlaySpace> alt_play; // v1184: the play spac
 // hands them and the depth copies to GameXr, which generates the frames in between.
 // 2026-11-29 (Fable 5.2): carry fix and forearm capsules default on since the elbow fix (DOTO paired pc2: reach 0.503 -> 0.452 %, 5/0;
 // walk + sweep 6/2); build/spacewarp-no-carry-fix, build/spacewarp-no-forearm. The hand-step blend: build/spacewarp-no-hand-blend.
-static bool spacewarp_carry_fix_knob=true,spacewarp_forearm_knob=true,spacewarp_hand_blend_knob=true,spacewarp_hand_skeleton_knob=true,spacewarp_temporal_fill_knob=false,spacewarp_near_scenery_knob=false,spacewarp_legs_game_time_knob=false,spacewarp_weapon_blend_knob=false;static double spacewarp_palm_core_knob=.06;
-static bool spacewarp_edge_gather_knob=true;   // 2026-11-29: silhouette pixels gather by back-projection (plan 3.4); build/spacewarp-no-edge-gather = off
+static bool spacewarp_carry_fix_knob=false,spacewarp_forearm_knob=false,spacewarp_hand_blend_knob=false,spacewarp_hand_skeleton_knob=false,spacewarp_temporal_fill_knob=false,spacewarp_near_scenery_knob=false,spacewarp_legs_game_time_knob=false,spacewarp_weapon_blend_knob=false;static double spacewarp_palm_core_knob=.06;
+static bool spacewarp_edge_gather_knob=false;   // 2026-11-29: silhouette pixels gather by back-projection (plan 3.4); build/spacewarp-no-edge-gather = off
 // 2026-11-29 (game clock, game_clock.hpp): locomotion, movers and legs step in GAME time (build/spacewarp-loco-steps: the v1536 display-time
 // steps); the target is the smooth timeline (auto outside truth mode; build/spacewarp-loco-smooth) or the next real frame's whole ticks (auto in
 // truth mode; build/spacewarp-loco-ticks); build/spacewarp-trace writes sw-trace.csv (one row a real frame); build/spacewarp-elbow-latest: the
 // elbows as v1536 recorded them (the previous frame's image)
 static bool spacewarp_stereo_fill_knob=false;   // 2026-11-29 stereo fill (spacewarp_pass.hpp); v1548 off by default (build/spacewarp-stereo-fill: on)
-static bool spacewarp_loco_clock_knob=true,spacewarp_trace_knob=false,spacewarp_elbow_latest_knob=false;static int spacewarp_loco_target_knob=0;
+static bool spacewarp_loco_clock_knob=false,spacewarp_trace_knob=false,spacewarp_elbow_latest_knob=false;static int spacewarp_loco_target_knob=0;
 static std::uint64_t spacewarp_image_elbows=0,spacewarp_image_elbow_misses=0;
 static bool sim_pose_time_knob=false,sim_paced_knob=false;   // 2026-11-29 build/sim-pose-time, build/sim-paced (simulated_xr Control)
 static double spacewarp_depth_jitter_knob=0;   // 2026-11-29 build/spacewarp-depth-jitter [multiplier, default 1]: the depth's raster jitter into the pass
-static bool spacewarp_knob=false,spacewarp_truth_knob=false,spacewarp_drawn_all_knob=false,spacewarp_loco_newest_knob=true,spacewarp_arm_segments_knob=false;static std::atomic<bool> spacewarp_always_knob{false};  // v1424: also the dev command `spacewarp always|auto`
+static bool finger_put_out_instant=true;   // v1556: instant again (v1553 eased it over 40 ms: fingers sank into things); build/finger-put-out-eased
+static bool finger_body_shapes=true;static std::array<std::atomic<std::uint64_t>,2> finger_body_shape_n{},finger_gun_shape_n{};   // v1556 (build/no-finger-body)
+static bool spacewarp_drawn_filtered_knob=true,spacewarp_contact_moves_knob=true;   // v1551 (GameXr::spacewarp_drawn_filtered)
+static std::atomic<bool> spacewarp_rig_mask_knob{false};  // v1555: build/spacewarp-rig-mask (and `spacewarp mask on|off`): the exact rig mask in paired stereo
+static bool spacewarp_knob=false,spacewarp_truth_knob=false,spacewarp_drawn_all_knob=false,spacewarp_loco_newest_knob=false,spacewarp_arm_segments_knob=false;static std::atomic<bool> spacewarp_always_knob{false};  // v1424: also the dev command `spacewarp always|auto`
 static double spacewarp_palm_reach_knob=0;static bool spacewarp_no_held_far_knob=false,spacewarp_tint_held_knob=false; // v1418 diagnostics (GameXr fields)
-static bool spacewarp_raw_hands_knob=false;   // v1534 build/spacewarp-raw-hands: every hand moves by its controller in generated frames
+static bool spacewarp_raw_hands_knob=true;   // v1534 build/spacewarp-raw-hands: every hand moves by its controller in generated frames
 static std::atomic<bool> spacewarp_legacy_edges_knob{false};   // v1424: build/spacewarp-legacy-edges, or the dev command `spacewarp edges off`
 // v1426 (spacewarp movers, true stereo): the paired render's receipt for its motion texture: this eye's view object's current and previous
 // camera (probe 2026-11-20, sim: each eye keeps one view object and its previous view-projection is its own last current, 710 of 711), the
@@ -5016,17 +5020,58 @@ static d2vr::weapon_draw::Mat voltaic_draw_offset(unsigned hand) noexcept {
     }
     return voltaic_tag_offset(hand);
 }
+// v1556 (user, DOTO headset v145862: "the Voltaic bolt flies off the rail when the sword is in the hand"; bolt-probe.csv: with the sword held, 156 of
+// 350 renders drew the right copy's bolt nowhere near the staged frame - the draw-time match failed and the bolt kept the engine's pose): the bolt
+// is no longer re-placed at draw time. publish_voltaic_copy writes it straight onto the DRAWN copy's rail (the forearm * the exact mirror * its
+// place; one axis turned to keep the frame proper - the bolt is symmetric about its own axis) and the copy's draw-time parts never carry it.
+// build/voltaic-bolt-direct = this direct write (opt-in; default: the bolt a draw-time child of the copy, v1553).
+static bool voltaic_bolt_kid_knob=true;   // v1556 sim o1: the direct write sat beside the drawn gun (the copy's draws are placed with a learned L, not exactly forearm*mirror): the child path stays the default
+static bool voltaic_bolt_direct(unsigned side) noexcept {
+    return side==1 && !voltaic_bolt_kid_knob && voltaic_true_mirror && d2vr::ObjectMotion::mirror_ready() && voltaic_right().mirror;
+}
 // The forearm copy of `hand` and its parts (the bolt) as children of what that hand's side places this render, each on its own target: the
 // drawn forearm helper times the draw offset (the exact mirror on the right), gated on the rotation tag being where the engine has the copy.
 // v145817 moved it from the hand weapon's motion to that target; 2026-11-28 the held-prop side carries it too (a right hand carrying a prop
 // left the forearm copy at its game-tick pose, now visibly not the mirror). own: the side's own thing (never its own child). need_target:
 // nothing is added unless the target holds (a prop's motion is not the forearm's).
 static std::array<std::atomic<UINT64>,2> voltaic_child[2]{};static std::array<std::atomic<UINT64>,2> voltaic_bolt_kids{};
+static std::array<std::atomic<UINT64>,6> voltaic_bolt_why[2]{};static bool voltaic_bolt_target_b=false;   // v1551 diagnostic A/B (build/voltaic-bolt-target-b)   // v1551 status voltaic_place.bolt_why per hand: no bolt, already a prop child (moved), already ours, id/model read, too far, added
+// v1560 (user, DOTO headset v145867: "the bolt can leave the rail when I pick up a glass or a bottle", left hand; bolt-probe renders 12983-12986 and
+// 13204-13207: the left forearm carried the ENGINE's gun (no copy), the hand's lead was the glass, and the gun's loaded bolt was drawn unplaced
+// 225-248 mm from the gun and turned ~30 deg off its axis): the engine gun's loaded bolt is staged as a targeted child of whatever this side leads,
+// its target the gun as drawn (its model frame: the engine gun is not re-placed at draw time) times the bolt's measured place on the rail, scaled
+// like the bolt's own frame; Place matches it by origin and keeps only its turn about its own axis (kid_axis). A bind-list entry of it is sent away.
+// build/no-voltaic-native-bolt = off. Status voltaic_place.native_bolt: staged, no ammo, read fail, far, the gun itself leads.
+static std::atomic<std::uintptr_t> voltaic_native_ent{};   // the engine's slot-1 weapon entity (hand state), the gun hidden while only the right carries it
+static bool voltaic_native_bolt_knob=true;static std::array<std::atomic<UINT64>,5> voltaic_native_bolt_n{};
+static void voltaic_native_bolt_kid(unsigned hand,std::uintptr_t own,d2vr::weapon_draw::Mat* kids,std::uintptr_t* kid_ids,d2vr::weapon_draw::Mat* kid_targets,
+                                    bool* kid_has_target,unsigned& n,unsigned max) noexcept {
+    namespace wd=d2vr::weapon_draw;
+    if(!voltaic_native_bolt_knob || n>=max || !(d2vr::NativeRangedFire::voltaic_native_hands_.load(std::memory_order_relaxed)>>hand&1u)) return;
+    const std::uintptr_t gun=voltaic_native_ent.load(std::memory_order_relaxed);if(!gun) return;
+    if(own==gun) {voltaic_native_bolt_n[4].fetch_add(1,std::memory_order_relaxed);return;}   // re-placed itself: its bolt is a plain child of it
+    const auto va=d2vr::NativeWeaponHands::voltaic_native_ammo();if(!va.valid) {voltaic_native_bolt_n[1].fetch_add(1,std::memory_order_relaxed);return;}
+    std::array<float,15> gf{},af{};
+    {const std::uintptr_t ent=gun;std::uintptr_t model{};   // ent: the port's idEntity base
+     if(!read_self(ent+0xf0,&model,sizeof model) || !model || !read_self(model+0x1860,gf.data(),sizeof gf)) {voltaic_native_bolt_n[2].fetch_add(1,std::memory_order_relaxed);return;}}
+    {const std::uintptr_t ent=va.ammo;std::uint32_t id{};std::uintptr_t model{};
+     if(!read_self(ent+0xa8,&id,4) || id!=va.id || !read_self(ent+0xf0,&model,sizeof model) || !model || !read_self(model+0x1860,af.data(),sizeof af))
+        {voltaic_native_bolt_n[2].fetch_add(1,std::memory_order_relaxed);return;}}
+    auto g=wd::model_of(gf.data());const auto bm=wd::model_of(af.data());
+    for(unsigned c=0;c<3;++c) {const double sc=gf[12+c];if(!(std::abs(sc)>1e-6)) return;for(unsigned r=0;r<3;++r) g[r*4+c]/=sc;}   // the gun's rigid frame
+    if(!wd::finite(g) || !wd::finite(bm) || !(wd::distance(g,bm)<.5)) {voltaic_native_bolt_n[3].fetch_add(1,std::memory_order_relaxed);return;}
+    auto t=wd::mul(g,wd::pose_mat(va.place));
+    for(unsigned c=0;c<3;++c) {const double sc=std::sqrt(bm[c]*bm[c]+bm[4+c]*bm[4+c]+bm[8+c]*bm[8+c]);for(unsigned r=0;r<3;++r) t[r*4+c]*=sc;}   // the bolt's own scales
+    for(unsigned k=0;k<n;++k) if(kid_ids[k]==va.ammo) {kids[k][3]+=1000.;kid_ids[k]=0;}
+    kids[n]=bm;kid_ids[n]=va.ammo;kid_targets[n]=t;kid_has_target[n]=true;++n;
+    voltaic_native_bolt_n[0].fetch_add(1,std::memory_order_relaxed);
+}
 static void voltaic_forearm_kids(unsigned hand,std::uintptr_t own,std::uint64_t now,d2vr::weapon_draw::Mat* kids,std::uintptr_t* kid_ids,d2vr::weapon_draw::Mat* kid_targets,
                                  bool* kid_has_target,unsigned& n,unsigned max,bool need_target) noexcept {
     if constexpr(!d2vr::game_traits::ranged_player_weapon_is_voltaic) {(void)hand;(void)own;(void)now;(void)kids;(void)kid_ids;(void)kid_targets;(void)kid_has_target;(void)n;(void)max;(void)need_target;}
     else {
-        if(!voltaic_forearm_place || hand>1 || !voltaic_copy_at[hand].load(std::memory_order_relaxed) || n>=max) return;
+        if(!voltaic_forearm_place || hand>1 || n>=max) return;
+        if(!voltaic_copy_at[hand].load(std::memory_order_relaxed)) {voltaic_native_bolt_kid(hand,own,kids,kid_ids,kid_targets,kid_has_target,n,max);return;}   // v1560
         const auto hc=d2vr::NativeWeaponHands::held_copy_entity(hand);const std::uintptr_t entity=hc.first;
         std::uint32_t cid{};std::uintptr_t cmodel{};std::array<float,15> cf{};
         const bool lead=entity && entity==own;   // the copy is the side's own thing (its lead): only its bolt is added
@@ -5036,23 +5081,38 @@ static void voltaic_forearm_kids(unsigned hand,std::uintptr_t own,std::uint64_t 
         const auto cm=wd::model_of(cf.data());if(!wd::finite(cm)) return;
         const unsigned first=n;if(!lead) {kids[n]=cm;kid_ids[n]=entity;++n;bound_children(entity,cm,kids,n,max,kid_ids);}
         // 2026-11-29 (truth run t5: the copy's bolt trailed the moving forearm gun 2-3 cm): its bolt - a model class bound_children's typed
-        // read skips, written each render by publish_voltaic_copy at +0x1860 - rides with the gun at draw time too. That frame is already on
-        // the mirrored rail, so it takes the forearm's own correction (the rotation tag's, b * inverse(cm)), not the mirror again.
-        int bolt_k=-1;
-        if(n<max) if(const auto va=d2vr::NativeWeaponHands::voltaic_ammo_draw(hand);va.valid && va.ammo) {
-            std::uint32_t aid{};std::uintptr_t amodel{};std::array<float,15> af{};bool dup=false;for(unsigned k=first;k<n;++k) dup|=kid_ids[k]==va.ammo;
-            if(!dup && read_self(va.ammo+0xa8,&aid,4) && aid==va.id && read_self(va.ammo+0xf0,&amodel,sizeof amodel) && amodel && read_self(amodel+0x1860,af.data(),sizeof af)) {
-                const auto bm=wd::model_of(af.data());
-                if(wd::finite(bm) && wd::distance(bm,cm)<.5) {bolt_k=static_cast<int>(n);kids[n]=bm;kid_ids[n]=va.ammo;++n;voltaic_bolt_kids[hand].fetch_add(1,std::memory_order_relaxed);}
+        // read skips, written each render by publish_voltaic_copy at +0x1860 on the copy's own frame b - rides with the gun at draw time.
+        // v1551 (user, DOTO headset v145855: "the right bolt renders off the rail", two days running; status voltaic_place.bolt_kids [0,0]):
+        // the read used va.ammo+0xa8/+0xf0, a name tools/doto/port.py does not remap as an idEntity base, so DOTO read D2's offsets (DOTO:
+        // +0xb0/+0xf8), the id never matched and the bolt was never staged: drawn un-mirrored at b * place, 83 mm across the gun's side
+        // axis from the drawn (mirrored) rail. `ent` is a remapped base; the bolt now takes the copy's own correction like every part of it
+        // (as a D2 crossbow copy's bolt does), so the mirror carries it onto the drawn rail.
+        const auto va=d2vr::NativeWeaponHands::voltaic_ammo_draw(hand);std::uintptr_t bolt_ent=0;
+        if(!va.valid || !va.ammo) voltaic_bolt_why[hand][0].fetch_add(1,std::memory_order_relaxed);
+        else if(voltaic_bolt_direct(hand)) {   // v1556: drawn where publish_voltaic_copy wrote it; a bind-list entry of it is sent away (never matches a draw)
+            for(unsigned k=0;k<n;++k) if(kid_ids[k]==va.ammo) {kids[k][3]+=1000.;kid_ids[k]=0;voltaic_bolt_why[hand][1].fetch_add(1,std::memory_order_relaxed);}
+        }
+        else if(n<max) {
+            const std::uintptr_t ent=va.ammo;
+            std::uint32_t aid{};std::uintptr_t amodel{};std::array<float,15> af{};int at=-1;for(unsigned k=0;k<n;++k) if(kid_ids[k]==ent) at=static_cast<int>(k);
+            if(at>=static_cast<int>(first)) voltaic_bolt_why[hand][2].fetch_add(1,std::memory_order_relaxed);
+            else if(!(read_self(ent+0xa8,&aid,4) && aid==va.id && read_self(ent+0xf0,&amodel,sizeof amodel) && amodel && read_self(amodel+0x1860,af.data(),sizeof af))) voltaic_bolt_why[hand][3].fetch_add(1,std::memory_order_relaxed);
+            else if(const auto bm=wd::model_of(af.data());!wd::finite(bm) || !(wd::distance(bm,cm)<.5)) voltaic_bolt_why[hand][4].fetch_add(1,std::memory_order_relaxed);
+            else {
+                // v1551: a bolt the caller already staged as a plain child of the held copy (its bind list, no id, no target) would be drawn with
+                // the copy's rigid delta and without its mirror: that entry is sent away (never matches a draw) and the bolt is staged here
+                if(at>=0) {kids[at][3]+=1000.;kid_ids[at]=0;voltaic_bolt_why[hand][1].fetch_add(1,std::memory_order_relaxed);}
+                bolt_ent=ent;kids[n]=bm;kid_ids[n]=ent;++n;voltaic_bolt_kids[hand].fetch_add(1,std::memory_order_relaxed);voltaic_bolt_why[hand][5].fetch_add(1,std::memory_order_relaxed);
             }
         }
         bool targeted=false;
         if(voltaic_child_target) if(const int fj=forearm_helper_index(hand);fj>=0) if(const auto fx=full_body.image_world(hand,static_cast<unsigned>(fj),now)) {
             const auto b=wd::mul(weapon_mat(*fx),voltaic_tag_offset(hand));wd::Mat inv_cm{};
             if(wd::finite(b) && wd::distance(b,cm)<.3 && wd::angle(b,cm)<.5 && wd::inverse(cm,inv_cm)) {
-                const auto d=wd::mul(wd::mul(weapon_mat(*fx),voltaic_draw_offset(hand)),inv_cm);   // the copy's own correction, for its parts as well
-                const auto d_bolt=wd::mul(b,inv_cm);
-                for(unsigned k=first;k<n;++k) {kid_targets[k]=wd::mul(static_cast<int>(k)==bolt_k?d_bolt:d,kids[k]);kid_has_target[k]=true;}
+                const auto d=wd::mul(wd::mul(weapon_mat(*fx),voltaic_draw_offset(hand)),inv_cm);   // the copy's own correction, for its parts and its bolt
+                // build/voltaic-bolt-target-b (diagnostic A/B): the bolt by the forearm's tag frame b instead of the copy's live model frame cm
+                const auto d_b=voltaic_bolt_target_b?wd::mul(wd::mul(weapon_mat(*fx),voltaic_draw_offset(hand)),[&]{wd::Mat ib{};return wd::inverse(b,ib)?ib:inv_cm;}()):d;
+                for(unsigned k=first;k<n;++k) {kid_targets[k]=wd::mul(kid_ids[k]==bolt_ent?d_b:d,kids[k]);kid_has_target[k]=true;}
                 voltaic_child_targeted[hand].fetch_add(1,std::memory_order_relaxed);targeted=true;
             }
         }
@@ -6489,6 +6549,7 @@ static bool dual_wield_enabled=false;static d2vr::arm::ArmSet arm_set;static std
 static std::atomic<unsigned> trigger_carry_presses{};   // v1392: trigger-held Use frames on a body's Carry offer
 static std::array<bool,2> body_trigger_claims{};   // v1547: a free hand's trigger held at a body takes that hand's interaction query
 static bool npc_trigger_enabled=true;static std::array<bool,2> npc_trigger_consume{};static std::array<bool,2> npc_trigger_interact{};static std::array<bool,2> npc_owns_frame{};static std::array<d2vr::NpcTriggerOwner,2> npc_trigger_owner{}; // v963: Talk/Pickpocket on the hand's trigger
+static bool npc_trigger_gun_owns_knob=false,npc_trigger_claim_pull=true;static std::atomic<UINT64> npc_trigger_pulls{};   // v1560 build/npc-trigger-gun-owns, build/no-npc-trigger-pull
 static std::atomic<UINT64> npc_trigger_uses{},npc_prompt_frames{}; // v966 diagnostics: trigger Use frames, native prompts painted "Trig"
 bool dual_wield_on() noexcept {return dual_wield_enabled;}
 static std::atomic<unsigned> extra_kinds{}; // status mirror of each arm's copy: 4 bits per hand (d2vr::arm::Held, numbered as the old HandLoadout::Extra)
@@ -6516,7 +6577,6 @@ static std::atomic<bool> voltaic_copy_on{false};   // control thread: a copy is 
 static std::mutex voltaic_arms_mutex;static d2vr::VoltaicArms voltaic_arms_state;   // control thread (wheel events and the per-frame update)
 static std::atomic<unsigned> voltaic_arms_now{0u};   // bit 0 left (the engine's gun), bit 1 right (the copy); 0: not equipped
 static std::atomic<unsigned> voltaic_arms_test{};    // test command "voltaic left|right|both": 0x100 | mask
-static std::atomic<std::uintptr_t> voltaic_native_ent{};   // the engine's slot-1 weapon entity (hand state), the gun hidden while only the right carries it
 static std::array<std::atomic<std::uint64_t>,4> voltaic_arm_stats{};   // [wheel commits, same-item adds, swords sheathed for a right gun, test sets]
 // v145745: VoltaicArms' own counts, mirrored each control frame: [arrivals, same-item adds, kept by the other arm, copies displaced, put away by
 // the game, the other arm's item equipped again]
@@ -6734,16 +6794,13 @@ static void publish_voltaic_copy() noexcept {
                         auto place=va.place;
                         if(!voltaic_bolt_place_rot) place=d2vr::held_copy::with_axis_on(place,d2vr::Vec3{0,1,0});   // v1547: on the barrel (+Y), not the gun's top
                         auto ab=d2vr::weapon_draw::mul(b,d2vr::weapon_draw::pose_mat(place));
-                        // 2026-11-29 (DOTO sim e52: the right copy's bolt floated 4-5 cm beside the mirrored gun): b is the gun as the TICK placed it,
-                        // on the rotation tag, while its draws show the exact mirror (voltaic_draw_offset). The bolt (not staged at draw time) goes to
-                        // the mirrored rail: b * inverse(tag) * mirror, its frame kept proper (one axis turned: a bolt looks the same mirrored).
-                        if(side==1) if(const auto mirror=voltaic_draw_offset(1),tag=voltaic_tag_offset(1);mirror!=tag) {
-                            namespace wd=d2vr::weapon_draw;wd::Mat inv_tag{};
-                            if(wd::inverse(tag,inv_tag)) {
-                                ab=wd::mul(wd::mul(wd::mul(b,inv_tag),mirror),wd::pose_mat(place));
-                                if(wd::det3(ab)<0) for(unsigned r=0;r<3;++r) ab[r*4+2]=-ab[r*4+2];
-                            }
+                        if(voltaic_bolt_direct(side)) {   // v1556: on the drawn (mirrored) copy's rail, proper
+                            ab=d2vr::weapon_draw::mul(d2vr::weapon_draw::mul(weapon_mat(*x),voltaic_draw_offset(side)),d2vr::weapon_draw::pose_mat(place));
+                            if(d2vr::weapon_draw::det3(ab)<0) for(unsigned r=0;r<3;++r) ab[r*4+2]=-ab[r*4+2];
+                            voltaic_bolt_why[side][5].fetch_add(1,std::memory_order_relaxed);
                         }
+                        // v1549 (user, DOTO headset v145853: the right bolt "rendered not where the bolt should be"; sims m5/m6: beside the right gun with the
+                        // e52 mirrored-rail write; m7: on the rail): the bolt stays on the copy's own frame b, where the game's bind also keeps it
                         if(d2vr::HeldEnginePose::frame_from_pose(ab.data(),awant.data())) {
                             for(unsigned i=12;i<15;++i) awant[i]=acur[i];
                             // v1523 (user, DOTO headset v145822: "after picking up a mine or choosing another bolt type the bolt's tip loses its direction"):
@@ -6953,6 +7010,7 @@ static std::string arm_collision_json() {
     o<<",\"forearm_contact\":{\"enabled\":"<<(forearm_contact_enabled?"true":"false")<<",\"frames\":"<<forearm_contact_frames.load()<<",\"max_mm\":"<<forearm_contact_max_mm.load()<<'}';
     o<<",\"finger_put_out\":{\"enabled\":"<<(finger_put_out_enabled?"true":"false")<<",\"fingers\":["<<finger_put_outs[0].load()<<','<<finger_put_outs[1].load()<<"]}";
     o<<",\"finger_other_hand_shapes\":["<<finger_other_hand_shapes[0].load()<<','<<finger_other_hand_shapes[1].load()<<']';
+    o<<",\"finger_body_shapes\":["<<finger_body_shape_n[0].load()<<','<<finger_body_shape_n[1].load()<<"],\"finger_gun_shapes\":["<<finger_gun_shape_n[0].load()<<','<<finger_gun_shape_n[1].load()<<']';   // v1556
     o<<",\"hand_weapon\":{\"contacts\":"<<hand_weapon_contacts.load()<<",\"clashes\":"<<hand_weapon_clashes.load()<<",\"weapon_pair_frames\":"<<weapon_pair_frames.load()
      <<",\"events_walking\":"<<hand_weapon_events_walking.load()<<",\"copy_frame_fallbacks\":["<<copy_frame_fallbacks[0].load()<<','<<copy_frame_fallbacks[1].load()<<"]}";
     o<<'}';return o.str();
@@ -8734,15 +8792,16 @@ static std::string run_test_command(const std::string& line) {
         else if(v=="altbody2" && game_xr) game_xr->spacewarp_capture_alt=7;  // v1460: generated-alt = the other body2 rule
         else if(v=="overlays") {std::string m;in>>m;if(m=="on" || m=="off") spacewarp_baked_overlays_knob=m=="off";}  // v1432 A/B: spacewarp overlays on|off
         else if(v=="variant") {std::string m;in>>m;   // 2026-11-29 truth A/B in one session: base (the defaults) or one change from them
-            spacewarp_drawn_all_knob=m!="controller-hands";spacewarp_loco_newest_knob=m!="loco-average";spacewarp_arm_segments_knob=m=="arm-segments";
-            spacewarp_edge_gather_knob=m!="no-edge-gather";spacewarp_depth_jitter_knob=m=="depth-jitter"?1.:m=="depth-jitter-neg"?-1.:0.;}
+            spacewarp_drawn_all_knob=m=="drawn-all";spacewarp_drawn_filtered_knob=m!="weapon-controller";spacewarp_loco_newest_knob=m=="loco-newest";spacewarp_arm_segments_knob=m=="arm-segments";
+            spacewarp_edge_gather_knob=m=="edge-gather";spacewarp_depth_jitter_knob=m=="depth-jitter"?1.:m=="depth-jitter-neg"?-1.:0.;}
         else if(v=="loco") {std::string m;in>>m;   // 2026-11-29 game clock A/B: loco clock|steps (the model), auto|smooth|ticks (its target)
             if(m=="clock" || m=="steps") spacewarp_loco_clock_knob=m=="clock";else if(m=="auto" || m=="smooth" || m=="ticks" || m=="global") spacewarp_loco_target_knob=m=="ticks"?2:m=="smooth"?1:m=="global"?3:0;}
         else if(v=="elbows") {std::string m;in>>m;if(m=="image" || m=="latest") spacewarp_elbow_latest_knob=m=="latest";}   // 2026-11-29
         else if(v=="stereo") {std::string m;in>>m;if(m=="on" || m=="off") spacewarp_stereo_fill_knob=m=="on";}   // 2026-11-29 stereo fill on|off
+        else if(v=="mask") {std::string m;in>>m;if(m=="on" || m=="off") spacewarp_rig_mask_knob=m=="on";}   // v1555 paired rig mask on|off
         else if(v=="alt" && game_xr) {std::string m;unsigned bits=0;   // 2026-11-29 truth mode: the paired -alt pass flips these (alt none|gather|carry|forearm|jitter, or several: alt carry.forearm)
             in>>m;for(std::size_t s=0;s<=m.size();) {const auto e=m.find('.',s);const auto w=m.substr(s,e==std::string::npos?std::string::npos:e-s);
-                bits|=w=="gather"?1u:w=="carry"?2u:w=="forearm"?4u:w=="jitter"?8u:w=="stereo"?16u:w=="drawn" || w=="ctrl"?32u:w=="skel"?64u:w=="temporal"?128u:w=="legshare"?256u:w=="near"?512u:w=="core"?1024u:0u;if(e==std::string::npos) break;s=e+1;}
+                bits|=w=="gather"?1u:w=="carry"?2u:w=="forearm"?4u:w=="jitter"?8u:w=="stereo"?16u:w=="drawn" || w=="ctrl"?32u:w=="skel"?64u:w=="temporal"?128u:w=="legshare"?256u:w=="near"?512u:w=="core"?1024u:w=="mask"?2048u:0u;if(e==std::string::npos) break;s=e+1;}
             game_xr->spacewarp_truth_alt=bits;}
         return game_xr?game_xr->pacer_status_json():std::string("no XR session");
     }
@@ -8765,6 +8824,14 @@ static std::string run_test_command(const std::string& line) {
             <<" stale "<<t.stale.load()<<" | "<<rt.problem();
         return o.str();
     }
+    if(verb=="boltprobe") {std::string m;in>>m;   // v1552: `boltprobe N` records N renders of the hand sides' draws; `boltprobe save` writes artifacts/bolt-probe.csv
+        if(m=="save") {const auto text=d2vr::weapon_draw::Place::probe_take();
+            try {std::ofstream(output_directory.always()/L"bolt-probe.csv",std::ios::trunc)<<"kind,frame,eye,side,placed_or_h,e0,e1,e2,e3,e4,e5,e6,e7,e8,e9,e10,e11,e12,e13,e14,e15,p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,reflect,key\n"<<text;} catch(...) {}
+            return "boltprobe saved "+std::to_string(text.size())+" bytes";}
+        const int n=std::clamp(std::atoi(m.c_str()),1,60);d2vr::weapon_draw::Place::probe_start(n);return "boltprobe "+std::to_string(n);}
+    if(verb=="fsrburst") {unsigned n=12;in>>n;n=std::clamp(n,1u,64u);   // diagnostics: n consecutive eye-0 upscaler inputs (colour, motion, depth, told jitter)
+        if(!fsr_taa.dump_path.empty()) return "fsrburst busy";
+        fsr_taa.dump_burst=n;fsr_taa.dump_after=fsr_taa.replaced.load();fsr_taa.dump_path=(output_directory.always()/L"fsr-burst").wstring();return "fsrburst "+std::to_string(n);}
     if(verb=="eyeburst") {unsigned n=12;in>>n;n=std::clamp(n,2u,24u);alt_band_request=n;return "eyeburst "+std::to_string(n)+" presents (alternate-eye gameplay only)";}
     if(verb=="altparity") { // v790: the right eye on even display frames ("flip"), the default ("normal"), or the other one ("toggle")
         std::string v;in>>v;
@@ -9130,6 +9197,8 @@ void observe_eye_setup(void* view) noexcept {
             d2vr::ObjectMotion::note_alternate_view(alternate_on() && mono && stale_eye_motion_knob?address:0); // v1151: alternate one-view frames
             {const std::uintptr_t rig_view=alternate_on() && mono && stale_eye_rig_knob?address:0;if(rig_view && !d2vr::RigMask::view.load()) d2vr::RigMask::begin_epoch(); // v1167: a fresh palette history
              d2vr::RigMask::view=rig_view;} // v1162/v1163: the rig draws of this view's passes are replayed
+            {const std::uintptr_t paired_view=!mono && !alternate_on() && d2vr::RigMask::paired.load()?address:0; // v1555: the paired mask's eye views
+             d2vr::RigMask::paired_view[static_cast<std::size_t>(eye)&1u]=paired_view;if(!paired_view) d2vr::RigMask::paired_view[(static_cast<std::size_t>(eye)&1u)^1u]=0;}
             {const std::uintptr_t history_view=alternate_on() && mono?address:0; // v1180: census / per-eye engine history on one-view frames
              if(history_view && !d2vr::CrossEyeHistory::view.load()) {d2vr::CrossEyeHistory::begin_epoch();d2vr::SkinMotion::begin_epoch();} // v1182: and the skin rings
              d2vr::CrossEyeHistory::view=history_view;}
@@ -11710,6 +11779,7 @@ void prepare_head_view(void* view) noexcept {
         }
         // While physically crouched the game's own crouch drop is added back, so the view keeps the real head height.
         const double crouch_lift_now=crouch_lift_m.load();
+        if(per_frame && game_xr) game_xr->spacewarp_anchor_dbg={static_cast<double>(raw_anchor_position[2]),static_cast<double>(source_anchor.position[2]),crouch_lift_now};   // v1554 diagnostics
         head_offset.y=std::clamp(head_offset.y+crouch_lift_now,-.7,.3+crouch_lift_now);
         if(action_camera_alignment_enabled && action_camera_step.advance) action_camera_physical_offset=head_offset;
         const d2vr::Vec3 authored_physical_offset=action_camera_alignment_enabled?action_camera_physical_offset:d2vr::Vec3{};
@@ -13363,6 +13433,31 @@ void prepare_head_view(void* view) noexcept {
                                 finger_other_hand_shapes[side].fetch_add(count-before,std::memory_order_relaxed);
                             }
                         }
+                        // v1556 (user, headset v1554: "the fingers go through the sword, each other, the player's body and the weapons; they must react to
+                        // objects"): the player's own torso (the drawn body image, pelvis to neck) and a Voltaic Gun on the OTHER forearm are shapes like the
+                        // other hand's parts (kind "hand": put out, no surface rules), for a free hand within reach. build/no-finger-body = off
+                        if(finger_body_shapes && tracked && free_hand && !(hands.native_hands>>side&1u)) {
+                            const auto fr=frames.load();
+                            auto ij=full_body.image_joints(fr);if(!ij && fr>0) ij=full_body.image_joints(fr-1);if(!ij && fr>1) ij=full_body.image_joints(fr-2);
+                            const auto seg_gap=[&](d2vr::Vec3 a,d2vr::Vec3 b,double r) {const auto ab=b-a;const double t=std::clamp(d2vr::dot(palm.position-a,ab)/std::max(d2vr::dot(ab,ab),1e-12),0.,1.);return d2vr::length(palm.position-(a+ab*t))-r;};
+                            if(ij && count<d2vr::rig::max_contact_shapes) {
+                                const double r=.11*ij->scale;
+                                if(seg_gap(ij->pelvis,ij->neck,r)<=d2vr::rig::other_hand_reach) {shapes[count++]=d2vr::rig::capsule_shape(ij->pelvis,ij->neck,r);kinds[count-1]="hand";finger_body_shape_n[side].fetch_add(1,std::memory_order_relaxed);}
+                            }
+                            if constexpr(d2vr::game_traits::ranged_player_weapon_is_voltaic) {
+                                const unsigned o=side^1u;
+                                if((voltaic_arms_now.load(std::memory_order_relaxed)>>o&1u) && count<d2vr::rig::max_contact_shapes) {
+                                    static std::array<int,2> elbow_j{-1,-1},wrist_j{-1,-1};
+                                    if(elbow_j[o]<0) elbow_j[o]=full_body.arm_joint_index(o,o?"right_elbow_jnt":"left_elbow_jnt");
+                                    if(wrist_j[o]<0) wrist_j[o]=full_body.arm_joint_index(o,o?"right_wrist_jnt":"left_wrist_jnt");
+                                    if(elbow_j[o]>=0 && wrist_j[o]>=0) {
+                                        auto e=full_body.image_world(o,static_cast<unsigned>(elbow_j[o]),fr),w=full_body.image_world(o,static_cast<unsigned>(wrist_j[o]),fr);
+                                        if((!e || !w) && fr>0) {e=full_body.image_world(o,static_cast<unsigned>(elbow_j[o]),fr-1);w=full_body.image_world(o,static_cast<unsigned>(wrist_j[o]),fr-1);}
+                                        if(e && w && seg_gap(e->p,w->p,.06)<=d2vr::rig::other_hand_reach) {shapes[count++]=d2vr::rig::capsule_shape(e->p,w->p,.06);kinds[count-1]="hand";finger_gun_shape_n[side].fetch_add(1,std::memory_order_relaxed);}
+                                    }
+                                }
+                            }
+                        }
                         fk_shapes+=count;finger_route_hold[side].store(tracked && holding);
                         auto contact=d2vr::rig::free_curls();std::array<float,5> touch_wants{};bool touch_curl=false;
                         if(tracked) {
@@ -13440,7 +13535,12 @@ void prepare_head_view(void* view) noexcept {
                             if(free_hand && finger_put_out_enabled) {   // G1 (the reference mod's put-out): the eased finger never lies deeper in a probe shape than the solve allowed
                                 std::array<d2vr::rig::HeldShape,d2vr::rig::max_contact_shapes> probe{};unsigned probe_n=0;
                                 for(unsigned i=0;i<count && probe_n<probe.size();++i) if(kinds[i] && (std::strcmp(kinds[i],"probe")==0 || std::strcmp(kinds[i],"hand")==0)) probe[probe_n++]=shapes[i];
+                                const auto before_put=finger_pose_filter[side].turn;
                                 if(probe_n) if(const auto moved=finger_pose_filter[side].put_out(*geometry,palm,probe.data(),probe_n,put_target)) {
+                                    // v1553 (user: "the fingers react to collision too sharply"): the put-out moves a finger out of the surface over ~40 ms,
+                                    // not in one frame (build/finger-put-out-instant = at once)
+                                    if(!finger_put_out_instant && fdt>0) {auto& t=finger_pose_filter[side].turn;const float a=static_cast<float>(1-std::exp(-fdt/.04));
+                                        for(unsigned f=0;f<5;++f) for(unsigned j=0;j<3;++j) t[f][j]=before_put[f][j]+(t[f][j]-before_put[f][j])*a;}
                                     finger_turn[side]=finger_pose_filter[side].turn;finger_put_outs[side].fetch_add(moved,std::memory_order_relaxed);}
                             }
                             has_finger_turn[side]=true;finger_turn_last[side]=finger_turn[side];finger_turn_last_valid[side]=true;   // Revision 2: the settle's drawn finger pose
@@ -13628,6 +13728,11 @@ void prepare_head_view(void* view) noexcept {
             warp_drawn_bits=0;   // v1534: drawn off the controller: the filter, the kick, or the clamp moved the drawn hand > 5 mm from its palm target
             for(unsigned side=0;side<2;++side) if(hands.hands>>side&1u)
                 if(((warp_steady_bits|warp_kick_bits)>>side&1u) || d2vr::length(hands.grips[side].position-palm_grips[side].position)>.005) warp_drawn_bits|=1u<<side;
+            // v1552 (user, DOTO headset v145858: "the trembling and artifacts are almost always caused by collision"; that session: weapon collision
+            // up to 138 mm off the controller, 6.8 contact plane changes a second, hand clamp contact 195/169 frames): bits 2/3 = a collision (hand
+            // clamp, weapon or arm collision; not the reach clamp, measured apart) holds this drawn hand more than 5 mm off its palm target
+            for(unsigned side=0;side<2;++side) if(hands.hands>>side&1u)
+                if(d2vr::length(hands.grips[side].position-palm_grips[side].position)>static_cast<double>(warp_reach_over[side])+.005) warp_drawn_bits|=4u<<side;
             if(d2vr::sim_pose_hold::on.load()) {std::lock_guard<std::mutex> l(hand_stages_mutex);auto& st=hand_stage_slot(alt_display); // v1193 diagnostic
                 for(unsigned side=0;side<2;++side) st.hand[side][5]=hands.grips[side].position;st.head_origin=head_origin.position;st.hand_centre=hand_centre;st.centre=centre;}
             if(hand_trace.on && hand_trace.rows<60000) try { // v1196: one row per hand (the chain of this Setup), then cleared
@@ -14606,7 +14711,7 @@ std::string feedback_status_json() {    std::ostringstream out;
                ",\"src_running\":"+std::to_string(choke_src_running.load())+",\"hand0\":"+std::to_string(choke_hand_frames0.load())+",\"hand1\":"+std::to_string(choke_hand_frames1.load())+
                ",\"ready_to_choke\":"+std::to_string(choke_ready_to_choke.load())+",\"ready_to_other\":"+std::to_string(choke_ready_to_other.load())+
                ",\"other_to_choke\":"+std::to_string(choke_other_to_choke.load())+",\"choke_to_drain\":"+std::to_string(choke_choke_to_drain.load())+"}";return j;}()
-        << ",\"talk_y_input_frames\":" << talk_y_input_frames.load() << ",\"npc_trigger_interact_frames\":" << npc_trigger_uses.load()
+        << ",\"talk_y_input_frames\":" << talk_y_input_frames.load() << ",\"npc_trigger_interact_frames\":" << npc_trigger_uses.load() << ",\"npc_trigger_pulls\":" << npc_trigger_pulls.load()
         << ",\"npc_prompt_trig_frames\":" << npc_prompt_frames.load() << ",\"choke_range_widened\":false,\"observer\":{\"updates\":"
         << choke_diagnostics.updates << ",\"hints\":" << choke_diagnostics.hints << ",\"exact_candidates\":" << choke_diagnostics.exact_candidates
         << ",\"published\":" << choke_diagnostics.published << ",\"rejected\":{";
@@ -16582,7 +16687,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                         if((alternate_on() || layer_pose_sync_on()) && pair_ready && alt_slot && game_xr) // the promoted views are this Present's rendered views: the layer of each refreshed eye carries them
                             for(UINT slot_eye=0;slot_eye<2;++slot_eye) if(alt_slot->mask&(1u<<slot_eye))
                                 game_xr->record_rendered_view(slot_eye,alt_slot->view[slot_eye],alt_slot->display_time[slot_eye],alt_slot->locate_cpu_time[slot_eye]);
-                        if(game_xr) {game_xr->spacewarp_enabled=spacewarp_knob && !alternate_on();game_xr->spacewarp_always=spacewarp_always_knob;game_xr->spacewarp_truth=spacewarp_truth_knob;game_xr->spacewarp_drawn_all=spacewarp_drawn_all_knob;game_xr->spacewarp_loco_newest=spacewarp_loco_newest_knob;game_xr->spacewarp_arm_segments=spacewarp_arm_segments_knob;game_xr->spacewarp_depth_jitter=spacewarp_depth_jitter_knob;game_xr->spacewarp_edge_gather=spacewarp_edge_gather_knob;game_xr->spacewarp_carry_fix=spacewarp_carry_fix_knob;game_xr->spacewarp_forearm=spacewarp_forearm_knob;
+                        if(game_xr) {game_xr->spacewarp_enabled=spacewarp_knob && !alternate_on();game_xr->spacewarp_always=spacewarp_always_knob;game_xr->spacewarp_truth=spacewarp_truth_knob;game_xr->spacewarp_drawn_all=spacewarp_drawn_all_knob;game_xr->spacewarp_drawn_filtered=spacewarp_drawn_filtered_knob;game_xr->spacewarp_contact_moves=spacewarp_contact_moves_knob;game_xr->spacewarp_loco_newest=spacewarp_loco_newest_knob;game_xr->spacewarp_arm_segments=spacewarp_arm_segments_knob;game_xr->spacewarp_depth_jitter=spacewarp_depth_jitter_knob;game_xr->spacewarp_edge_gather=spacewarp_edge_gather_knob;game_xr->spacewarp_carry_fix=spacewarp_carry_fix_knob;game_xr->spacewarp_forearm=spacewarp_forearm_knob;game_xr->spacewarp_rig_mask=spacewarp_rig_mask_knob.load();
                             game_xr->spacewarp_hand_blend=spacewarp_hand_blend_knob;game_xr->spacewarp_hand_skeleton=spacewarp_hand_skeleton_knob;game_xr->spacewarp_temporal_fill=spacewarp_temporal_fill_knob;game_xr->spacewarp_near_scenery=spacewarp_near_scenery_knob;game_xr->spacewarp_legs_game_time=spacewarp_legs_game_time_knob;game_xr->spacewarp_weapon_blend=spacewarp_weapon_blend_knob;game_xr->spacewarp_palm_core=spacewarp_palm_core_knob;game_xr->spacewarp_stereo_fill=spacewarp_stereo_fill_knob;game_xr->spacewarp_loco_clock=spacewarp_loco_clock_knob;game_xr->spacewarp_loco_target=spacewarp_loco_target_knob;   // 2026-11-29 game clock
                             if(spacewarp_trace_knob && !game_xr->spacewarp_trace) {if(game_xr->afw_capture_dir.empty()) game_xr->afw_capture_dir=output_directory.always().wstring();game_xr->spacewarp_trace=true;}
                             game_xr->spacewarp_image_elbows=spacewarp_image_elbows;game_xr->spacewarp_image_elbow_misses=spacewarp_image_elbow_misses;
@@ -16691,7 +16796,9 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                             for(UINT e=0;e<2;++e) {UINT dw{},dh{};if(const auto depth=fsr_taa.eye_depth(static_cast<int>(e),dw,dh)) game_xr->stale_eye_depth(e,depth.Get(),dw,dh,number);
                                 game_xr->stale_eye_depth_jitter(e,fsr_taa.last_jitter_x[e].load(),fsr_taa.last_jitter_y[e].load());   // 2026-11-29 (B3)
                                 UINT mw{},mh{};const auto motion=spacewarp_movers_knob.load()?fsr_taa.eye_motion(static_cast<int>(e),mw,mh):nullptr;  // v1426: movers
-                                game_xr->stale_eye_motion(e,motion.Get(),mw,mh,number);}
+                                game_xr->stale_eye_motion(e,motion.Get(),mw,mh,number);
+                                if(d2vr::RigMask::paired.load()) {UINT rw{},rh{};bool live{};const auto rig=fsr_taa.eye_rig(static_cast<int>(e),rw,rh,&live);game_xr->stale_eye_rig(e,rig.Get(),rw,rh,number,live);}}   // v1555: the paired rig mask
+                            game_xr->spacewarp_rig_body=d2vr::RigMask::body_published();   // v1555: the body's draws are in the mask (only 255 is body then)
                         }
                         if(alternate_on() && pair_ready && alt_slot && game_xr && alt_fresh>=0) { // v792: the stale eye's view at the fresh eye's Setup
                             const auto other=static_cast<UINT>(1-alt_fresh);
@@ -16802,12 +16909,16 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                         if(!alternate_on() || !stale_eye_motion_knob) d2vr::ObjectMotion::note_alternate_view(0); // v1153: Setup's early returns cannot leave it set
                         if(!alternate_on()) d2vr::CrossEyeHistory::view=0; // v1180
                         { // v1162: the rig stencil mask (performance mode only; build/no-stale-eye-rig: inert)
-                            const bool rig_on=alternate_on() && stale_eye_rig_knob;
-                            if(!rig_on) d2vr::RigMask::view=0;
-                            d2vr::RigMask::probe_on=rig_on && d2vr::RigMask::motion.load() && rig_forensics_knob; // v1210 draw-time probe; v1216: only with build/rig-forensics
+                            const bool alt_rig=alternate_on() && stale_eye_rig_knob;
+                            // v1555: the paired-stereo spacewarp mask (opt-in: build/spacewarp-rig-mask, or the truth A/B's `spacewarp alt mask`)
+                            const bool paired_rig=!alternate_on() && spacewarp_knob && stale_eye_rig_knob && (spacewarp_rig_mask_knob.load() || (game_xr && (game_xr->spacewarp_truth_alt&2048u)));
+                            const bool rig_on=alt_rig || paired_rig;
+                            d2vr::RigMask::paired=paired_rig;
+                            if(!alt_rig) d2vr::RigMask::view=0;
+                            d2vr::RigMask::probe_on=alt_rig && d2vr::RigMask::motion.load() && rig_forensics_knob; // v1210 draw-time probe; v1216: only with build/rig-forensics
                             d2vr::RigMask::rig_turns_now=full_body.rig_turns(); // v1212 skin log
                             if(d2vr::RigMask::probe_on && d2vr::RigMask::dump_dir.empty()) try {d2vr::RigMask::dump_dir=output_directory.always().wstring();} catch(...) {} // v1212 wild-render dumps
-                            d2vr::RigMask::enabled=rig_on;if(game_xr) {game_xr->stale_rig_masks=rig_on;game_xr->stale_rig_motion_rules=stale_eye_rig_motion_knob;}
+                            d2vr::RigMask::enabled=rig_on;if(game_xr) {game_xr->stale_rig_masks=alt_rig;game_xr->stale_rig_motion_rules=stale_eye_rig_motion_knob;}
                             if(rig_on) publish_rig_buffers();
                             d2vr::RigMask::present();
                             if(rig_on) if(auto* rig_device=gpu_game_device.load()) {ComPtr<ID3D11DeviceContext> immediate;rig_device->GetImmediateContext(&immediate);fsr_taa.poll_rig_pixels(immediate.Get());}
@@ -17975,7 +18086,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                      << ",\"shot_aim\":{\"installed\":" << native_shot_aim_installed << ",\"calls\":" << native_shot_aim.calls()
                                      << ",\"routed\":" << native_shot_aim.routed() << ",\"rejected\":" << native_shot_aim.rejected() << ",\"last_reason\":" << native_shot_aim.last_reason() << '}'
                                      << ",\"blink_aim\":" << native_blink_aim.status_json() << ",\"power_cancel\":" << native_power_cancel.status_json() << ",\"power_grip\":{\"enabled\":" << (power_grip_cancel_enabled?"true":"false") << ",\"cancels\":" << power_grip_cancels.load() << ",\"aim_exempt_frames\":" << power_aim_exempt_frames.load() << ",\"aim_held\":" << (power_cancel_latch.aim_held()?"true":"false") << ",\"choke_power_trigger_frames\":" << choke_power_trigger_frames.load() << ",\"choke_lt\":[" << choke_lt[0].load() << ',' << choke_lt[1].load() << ',' << choke_lt[2].load() << ',' << choke_lt[3].load() << ',' << choke_lt_kills.load() << "],\"offer_lt\":[" << offer_lt[0].load() << ',' << offer_lt[1].load() << ',' << offer_lt_kills.load() << ',' << offer_lt_kinds.load() << ',' << offer_lt_free.load() << "]}" << ",\"powers\":" << d2vr::NativePowerObserver::status_json() << ",\"guard_target\":" << [&]{const auto npc=last_guard_target.load();unsigned char st{};
-                                         return std::string("{\"set\":")+(npc?"true":"false")+",\"state\":"+std::to_string(npc && read_self(npc+0xd1,&st,1)?static_cast<int>(st):-1)+"}";}() << ",\"void_strike_test\":" << d2vr::VoidStrikeTest::json() << ",\"possession\":" << native_turning.possession_json() << ",\"possession_host_camera_frames\":" << possession_host_camera_frames.load() << ",\"belt\":" << d2vr::NativeWeaponHands::belt_json() << ",\"belt_loot_undone\":" << belt_loot_undone.load() << ",\"belt_use_blocked\":" << belt_use_blocked.load() << ",\"belt_never_offered\":" << d2vr::NativeInteractionAim::never_offered_.load() << ",\"belt_why\":[" << belt_why[0].load() << "," << belt_why[1].load() << "," << belt_why[2].load() << "," << belt_why[3].load() << "," << belt_why[4].load() << "," << belt_why[5].load() << "," << belt_why[6].load() << "]" << ",\"belt_svc_why\":[" << d2vr::NativeWeaponHands::belt_svc_why[0].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[1].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[2].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[3].load() << "]" << ",\"belt_count\":[" << pouch_count[0].load() << "," << pouch_count[1].load() << "]" << ",\"put_back\":{\"left\":" << put_back_left.load() << ",\"stuck\":" << put_back_stuck.load() << "}" << ",\"gadget_hide\":[" << d2vr::NativeWeaponHands::gadget_hides.load() << "," << d2vr::NativeWeaponHands::gadget_shows.load() << "]" << ",\"voltaic_ammo\":" << d2vr::NativeWeaponHands::voltaic_ammo_json() << ",\"voltaic_place\":{\"exact_native\":[" << voltaic_exact_native[0].load() << "," << voltaic_exact_native[1].load() << "],\"copy_lead\":[" << voltaic_copy_lead[0].load() << "," << voltaic_copy_lead[1].load() << "],\"copy_child\":[" << voltaic_copy_child[0].load() << "," << voltaic_copy_child[1].load() << "],\"bolt_kids\":[" << voltaic_bolt_kids[0].load() << "," << voltaic_bolt_kids[1].load() << "],\"gun_kicks\":[" << gun_kicks[0].load() << "," << gun_kicks[1].load() << "],\"copy_child_by\":[[" << voltaic_child[0][0].load() << "," << voltaic_child[0][1].load() << "],[" << voltaic_child[1][0].load() << "," << voltaic_child[1][1].load() << "]],\"exact_refused\":[" << voltaic_exact_refused[0].load() << "," << voltaic_exact_refused[1].load() << "],\"child_targeted\":[" << voltaic_child_targeted[0].load() << "," << voltaic_child_targeted[1].load() << "],\"right_tag\":" << voltaic_right_json() << ",\"bolt_draw\":[" << voltaic_bolt_draw[0].load() << "," << voltaic_bolt_draw[1].load() << "," << voltaic_bolt_draw[2].load() << "," << voltaic_bolt_draw[3].load() << "]}" << ",\"foresight_card_frames\":" << foresight_card_frames.load() << ",\"displace_despawns\":" << displace_despawns.load() << ",\"flight_smooth_frames\":" << flight_smooth_frames.load() << ",\"foresight_buttons\":[" << foresight_marks.load() << "," << foresight_displaces.load() << "]" << ",\"voltaic_barrel_frames\":" << voltaic_barrel_frames.load() << ",\"voltaic_barrel\":{\"to_aim_deg10\":[" << voltaic_barrel_aim_deg[0].load() << "," << voltaic_barrel_aim_deg[1].load() << "],\"barrel_up_deg10\":[" << voltaic_barrel_up_deg[0].load() << "," << voltaic_barrel_up_deg[1].load() << "],\"aim_up_deg10\":[" << voltaic_aim_up_deg[0].load() << "," << voltaic_aim_up_deg[1].load() << "],\"axis_dot\":[[" << voltaic_axis_dot[0][0].load() << "," << voltaic_axis_dot[0][1].load() << "," << voltaic_axis_dot[0][2].load() << "],[" << voltaic_axis_dot[1][0].load() << "," << voltaic_axis_dot[1][1].load() << "," << voltaic_axis_dot[1][2].load() << "]]}" << ",\"calm_contacts_ungated\":" << calm_contacts_ungated.load() << ",\"copy_hip\":{\"parks\":" << copy_parks.load() << ",\"placed\":" << d2vr::NativeWeaponHands::parks_placed.load() << ",\"kept\":" << hip_kept_parks.load() << "}" << ",\"hip_draw\":{\"placed\":" << hip_draw_placed.load() << ",\"refused\":" << hip_draw_refused.load() << ",\"children\":" << body_draw_children.load() << "}" << ",\"holster_hint_layers\":" << (game_xr?game_xr->holster_hint_layers:0) << ",\"hint_chest_rebuilt\":" << hint_chest_rebuilt.load() << ",\"sw_weapon_why\":[" << sw_weapon_why[0].load() << "," << sw_weapon_why[1].load() << "," << sw_weapon_why[2].load() << "," << sw_weapon_why[3].load() << "," << sw_weapon_why[4].load() << "," << sw_weapon_why[5].load() << "," << sw_weapon_why[6].load() << "]" << ",\"hint_root\":[" << hint_root_shifts.load() << "," << hint_root_shift_max_mm.load() << "]" << hint_drawn_json() <<",\"weapon_steady\":{\"enabled\":" << (weapon_steady_enabled?"true":"false") << ",\"frames\":" << weapon_steady_frames.load() << ",\"resets\":[" << weapon_steady[0].resets() << "," << weapon_steady[1].resets() << "]}" << ",\"teleport_fade\":{\"enabled\":" << (teleport_fade_enabled?"true":"false") << ",\"fades\":" << [&]{std::lock_guard<std::mutex> l(teleport_fade_mutex);return teleport_fade.fades();}() << ",\"last_ms\":" << teleport_fade_last_ms.load() << ",\"alpha_now\":" << teleport_fade_alpha_now.load() << "}"
+                                         return std::string("{\"set\":")+(npc?"true":"false")+",\"state\":"+std::to_string(npc && read_self(npc+0xd1,&st,1)?static_cast<int>(st):-1)+"}";}() << ",\"void_strike_test\":" << d2vr::VoidStrikeTest::json() << ",\"possession\":" << native_turning.possession_json() << ",\"possession_host_camera_frames\":" << possession_host_camera_frames.load() << ",\"belt\":" << d2vr::NativeWeaponHands::belt_json() << ",\"belt_loot_undone\":" << belt_loot_undone.load() << ",\"belt_use_blocked\":" << belt_use_blocked.load() << ",\"belt_never_offered\":" << d2vr::NativeInteractionAim::never_offered_.load() << ",\"belt_why\":[" << belt_why[0].load() << "," << belt_why[1].load() << "," << belt_why[2].load() << "," << belt_why[3].load() << "," << belt_why[4].load() << "," << belt_why[5].load() << "," << belt_why[6].load() << "]" << ",\"belt_svc_why\":[" << d2vr::NativeWeaponHands::belt_svc_why[0].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[1].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[2].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[3].load() << "]" << ",\"belt_count\":[" << pouch_count[0].load() << "," << pouch_count[1].load() << "]" << ",\"put_back\":{\"left\":" << put_back_left.load() << ",\"stuck\":" << put_back_stuck.load() << "}" << ",\"gadget_hide\":[" << d2vr::NativeWeaponHands::gadget_hides.load() << "," << d2vr::NativeWeaponHands::gadget_shows.load() << "]" << ",\"voltaic_ammo\":" << d2vr::NativeWeaponHands::voltaic_ammo_json() << ",\"voltaic_place\":{\"exact_native\":[" << voltaic_exact_native[0].load() << "," << voltaic_exact_native[1].load() << "],\"copy_lead\":[" << voltaic_copy_lead[0].load() << "," << voltaic_copy_lead[1].load() << "],\"copy_child\":[" << voltaic_copy_child[0].load() << "," << voltaic_copy_child[1].load() << "],\"bolt_kids\":[" << voltaic_bolt_kids[0].load() << "," << voltaic_bolt_kids[1].load() << "],\"bolt_why\":[[" << voltaic_bolt_why[0][0].load() << "," << voltaic_bolt_why[0][1].load() << "," << voltaic_bolt_why[0][2].load() << "," << voltaic_bolt_why[0][3].load() << "," << voltaic_bolt_why[0][4].load() << "," << voltaic_bolt_why[0][5].load() << "],[" << voltaic_bolt_why[1][0].load() << "," << voltaic_bolt_why[1][1].load() << "," << voltaic_bolt_why[1][2].load() << "," << voltaic_bolt_why[1][3].load() << "," << voltaic_bolt_why[1][4].load() << "," << voltaic_bolt_why[1][5].load() << "]],\"native_bolt\":[" << voltaic_native_bolt_n[0].load() << "," << voltaic_native_bolt_n[1].load() << "," << voltaic_native_bolt_n[2].load() << "," << voltaic_native_bolt_n[3].load() << "," << voltaic_native_bolt_n[4].load() << "],\"gun_kicks\":[" << gun_kicks[0].load() << "," << gun_kicks[1].load() << "],\"copy_child_by\":[[" << voltaic_child[0][0].load() << "," << voltaic_child[0][1].load() << "],[" << voltaic_child[1][0].load() << "," << voltaic_child[1][1].load() << "]],\"exact_refused\":[" << voltaic_exact_refused[0].load() << "," << voltaic_exact_refused[1].load() << "],\"child_targeted\":[" << voltaic_child_targeted[0].load() << "," << voltaic_child_targeted[1].load() << "],\"right_tag\":" << voltaic_right_json() << ",\"bolt_draw\":[" << voltaic_bolt_draw[0].load() << "," << voltaic_bolt_draw[1].load() << "," << voltaic_bolt_draw[2].load() << "," << voltaic_bolt_draw[3].load() << "]}" << ",\"foresight_card_frames\":" << foresight_card_frames.load() << ",\"displace_despawns\":" << displace_despawns.load() << ",\"flight_smooth_frames\":" << flight_smooth_frames.load() << ",\"foresight_buttons\":[" << foresight_marks.load() << "," << foresight_displaces.load() << "]" << ",\"voltaic_barrel_frames\":" << voltaic_barrel_frames.load() << ",\"voltaic_barrel\":{\"to_aim_deg10\":[" << voltaic_barrel_aim_deg[0].load() << "," << voltaic_barrel_aim_deg[1].load() << "],\"barrel_up_deg10\":[" << voltaic_barrel_up_deg[0].load() << "," << voltaic_barrel_up_deg[1].load() << "],\"aim_up_deg10\":[" << voltaic_aim_up_deg[0].load() << "," << voltaic_aim_up_deg[1].load() << "],\"axis_dot\":[[" << voltaic_axis_dot[0][0].load() << "," << voltaic_axis_dot[0][1].load() << "," << voltaic_axis_dot[0][2].load() << "],[" << voltaic_axis_dot[1][0].load() << "," << voltaic_axis_dot[1][1].load() << "," << voltaic_axis_dot[1][2].load() << "]]}" << ",\"calm_contacts_ungated\":" << calm_contacts_ungated.load() << ",\"copy_hip\":{\"parks\":" << copy_parks.load() << ",\"placed\":" << d2vr::NativeWeaponHands::parks_placed.load() << ",\"kept\":" << hip_kept_parks.load() << "}" << ",\"hip_draw\":{\"placed\":" << hip_draw_placed.load() << ",\"refused\":" << hip_draw_refused.load() << ",\"children\":" << body_draw_children.load() << "}" << ",\"holster_hint_layers\":" << (game_xr?game_xr->holster_hint_layers:0) << ",\"hint_chest_rebuilt\":" << hint_chest_rebuilt.load() << ",\"sw_weapon_why\":[" << sw_weapon_why[0].load() << "," << sw_weapon_why[1].load() << "," << sw_weapon_why[2].load() << "," << sw_weapon_why[3].load() << "," << sw_weapon_why[4].load() << "," << sw_weapon_why[5].load() << "," << sw_weapon_why[6].load() << "]" << ",\"hint_root\":[" << hint_root_shifts.load() << "," << hint_root_shift_max_mm.load() << "]" << hint_drawn_json() <<",\"weapon_steady\":{\"enabled\":" << (weapon_steady_enabled?"true":"false") << ",\"frames\":" << weapon_steady_frames.load() << ",\"resets\":[" << weapon_steady[0].resets() << "," << weapon_steady[1].resets() << "]}" << ",\"teleport_fade\":{\"enabled\":" << (teleport_fade_enabled?"true":"false") << ",\"fades\":" << [&]{std::lock_guard<std::mutex> l(teleport_fade_mutex);return teleport_fade.fades();}() << ",\"last_ms\":" << teleport_fade_last_ms.load() << ",\"alpha_now\":" << teleport_fade_alpha_now.load() << "}"
                                      << ",\"native_left_aim\":{\"requested\":" << native_left_aim_requested << ",\"calls\":" << native_left_aim.calls()
                                      << ",\"candidates\":" << native_left_aim.candidates() << ",\"applied\":" << native_left_aim.applied()
                                      << ",\"rejected\":" << native_left_aim.rejected() << ",\"overlaps\":" << native_left_aim.overlap()
@@ -18197,6 +18308,19 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     // 2026-11-26 body holsters: the frames and each hand's place, once per frame; the shoulder sheath also takes the hand inside the
                                     // chest-relative shoulder sphere (the head-relative one moves with the head: looking down or turning it moved the holster)
                                     holster_frame_update(logic==2 && !x_wheel.wheel());
+                                    if constexpr(d2vr::game_traits::ranged_player_weapon_is_voltaic) if(d2vr::diag::on() && logic==2) {   // v1552: the bolt probe, automatic
+                                        // (diagnostics on): while the right forearm copy holds a bolt, 4 renders every 4 s into artifacts/bolt-probe.csv (appended; 400 lines)
+                                        static UINT64 next_tick{},last_save{};static unsigned saves{};const UINT64 now_t=GetTickCount64();
+                                        if(saves<100 && d2vr::NativeWeaponHands::voltaic_ammo_draw(1).valid && now_t>=next_tick) {
+                                            next_tick=now_t+4000;
+                                            if(last_save) {const auto text=d2vr::weapon_draw::Place::probe_take();
+                                                try {const auto path=output_directory.always()/L"bolt-probe.csv";const bool fresh=saves==0;
+                                                     std::ofstream o(path,fresh?std::ios::trunc:std::ios::app);
+                                                     if(fresh) o<<"kind,frame,eye,side,placed_or_h,e0,e1,e2,e3,e4,e5,e6,e7,e8,e9,e10,e11,e12,e13,e14,e15,p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,reflect,key\n";
+                                                     o<<text;++saves;} catch(...) {}}
+                                            d2vr::weapon_draw::Place::probe_start(4);last_save=now_t;
+                                        }
+                                    }
                                     {   // the belt gadgets' wants (NativeWeaponHands::service_belt), every control tick: v1516 one per pouch, each its own kind
                                         const auto now_b=GetTickCount64();
                                         const char* held_key=left_gadget.load()?slot1_gadget_key.load():nullptr;   // the gadget a hand holds now: only ITS pouch shows nothing
@@ -19067,7 +19191,12 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                 // (a body's Loot claim took the face-from-body press, power-trigger-trace.csv kills 128).
                                 const bool semblance_hand=d2vr::game_traits::power_mimic_vtable!=0 && left_power_item.load(std::memory_order_relaxed) &&
                                     []{std::lock_guard<std::mutex> l(hand_state_mutex);return std::string_view(left_equip_name)=="Mimic";}();
-                                const auto npc_holds=[&](unsigned h) {return extra_owns[h] || (h==rh?(gun_owns || hip_draw_reserved || left_gadget.load() || semblance_hand):sword_owns);};
+                                // v1560 (user, D2 headset: "picking up bodies on a held trigger and pickpocketing work almost flawlessly in DOTO; in D2 the
+                                // press/hold sometimes does not register"): in D2 a pistol or crossbow the wheel or the game had drawn stayed gun_owns until
+                                // squeezed once (GunGrip has no put-away for a gun the hand never took), and blocked that hand's trigger at every body and
+                                // pocket. DOTO never has gun_owns (v145735). Only a gun the hand GRIPS keeps its trigger now; build/npc-trigger-gun-owns = old.
+                                const bool gun_blocks=npc_trigger_gun_owns_knob?gun_owns:gun_grip.held();
+                                const auto npc_holds=[&](unsigned h) {return extra_owns[h] || (h==rh?(gun_blocks || hip_draw_reserved || left_gadget.load() || semblance_hand):sword_owns);};
                                 std::array<bool,2> npc_owns{};
                                 for(unsigned h=0;h<2;++h) {
                                     npc_owns[h]=npc_trigger_enabled && !npc_holds(h) && (talk_targets[h] || pickpocket_targets[h] || (npc_offers[h] && npc_action(h)!=d2vr::NpcAction::none));
@@ -19077,8 +19206,13 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     // trigger's 250 ms grace and the press went to the hand's weapon. A trigger held by a free hand the body tracker places at a
                                     // body takes that hand's query, as a grip press does (claims below).
                                     body_trigger_claims[h]=npc_trigger_enabled && !npc_holds(h) && body_tracker.body && body_tracker.side==static_cast<int>(h) && raw_trigger(h)>=.3f;
+                                    // v1560: the same for a standing NPC (pickpocket, talk) and any body: a free hand's trigger pulls the query to itself while the
+                                    // OTHER hand has the NPC's offer and is not pressing (the query served the other hand, the press found no offer in its grace)
+                                    {const unsigned o=h^1u;const bool other_offer=talk_targets[o] || pickpocket_targets[o] || (npc_offers[o] && npc_action(o)!=d2vr::NpcAction::none);
+                                     if(npc_trigger_claim_pull && npc_trigger_enabled && !npc_holds(h) && raw_trigger(h)>=.45f && raw_trigger(o)<.3f && other_offer) {body_trigger_claims[h]=true;++npc_trigger_pulls;}}
                                     const auto r=npc_trigger_owner[h].update(raw_trigger(h)>=.45f,logic==2 && controls_focus && !input.menu_modifier && !x_wheel.wheel() && !npc_holds(h),
                                         game_xr->pose_epoch(),controls_now,npc_target(h),npc_action(h));
+                                    if(r.owned && npc_trigger_claim_pull) body_trigger_claims[h]=true;   // v1560: a claim keeps the query on its hand until let go
                                     if(r.interact) {npc_trigger_interact[h]=true;++npc_trigger_uses;}
                                     if(r.interact && npc_action(h)==d2vr::NpcAction::carry) {native_interaction_aim.force_shoulder(npc_offers[h].owner,static_cast<int>(h),controls_now+150);++trigger_carry_presses;}   // v1392: the game's carry whatever way the body faces
                                     if(r.consume_trigger) npc_trigger_consume[h]=true;
@@ -21263,20 +21397,52 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
                 std::ifstream knob(root/L"build"/L"spacewarp");spacewarp_knob=static_cast<bool>(knob);std::string mode;
                 spacewarp_always_knob=spacewarp_knob && (knob>>mode) && mode=="always";
                 spacewarp_truth_knob=spacewarp_knob && fs::exists(root/L"build"/L"spacewarp-truth");
-                spacewarp_drawn_all_knob=!fs::exists(root/L"build"/L"spacewarp-controller-hands");   // 2026-11-29: on by default (truth runs)
-                spacewarp_loco_newest_knob=!fs::exists(root/L"build"/L"spacewarp-loco-average");
-                spacewarp_loco_clock_knob=!fs::exists(root/L"build"/L"spacewarp-loco-steps");   // 2026-11-29 game clock (game_clock.hpp)
+                // v1558 (user, headset v1557: no change near the hands, MORE sword-swing artifacts - the sims had it worse at the swing too): opt-in again
+                spacewarp_rig_mask_knob=fs::exists(root/L"build"/L"spacewarp-rig-mask");
+                // v1550 (user, headsets v1546-v1548: "the image trembles; bringing the hands to the body or taking a mine from the belt, the belt
+                // and everything around the hand shake, and the whole image trembles much more"; DOTO headset trace, head still, hand at the body:
+                // the drawn hand jumps against its controller by up to 4-5 mm a real frame there (arm collision, contact with the body), and every
+                // generated frame carried that jump on; the public v1457 moved every empty hand by its controller): the drawn step only for the hands
+                // drawn off their controller (weapon filter, recoil, clamp: drawn_bits, v1534) whose offset holds; build/spacewarp-drawn-all = every hand
+                spacewarp_drawn_all_knob=fs::exists(root/L"build"/L"spacewarp-drawn-all");
+                // v1553 (user, DOTO headset v145860: "fast hand / sword movements make artifacts and trembling, strong artifacts at the sword's tip
+                // and on swings"; that session's trace, contacts now held: the drawn step predicts the next real frame's drawn grip better than the
+                // controller's at every speed - 3-15 mm a frame: 0.5-0.7 vs 0.9-1.2 mm median - and the paired swing truth gave it 2.04 vs 2.36 %):
+                // weapon / filtered hands take their drawn step again (v1550's rule); empty hands keep the controller's; build/spacewarp-weapon-controller
+                spacewarp_drawn_filtered_knob=!fs::exists(root/L"build"/L"spacewarp-weapon-controller") || spacewarp_drawn_all_knob;
+                voltaic_bolt_target_b=fs::exists(root/L"build"/L"voltaic-bolt-target-b");
+                spacewarp_contact_moves_knob=!fs::exists(root/L"build"/L"spacewarp-contact-hold");   // v1552; v1559: opt-in (v1457 had no hold)
+                voltaic_bolt_kid_knob=!fs::exists(root/L"build"/L"voltaic-bolt-direct");   // v1556
+                voltaic_native_bolt_knob=!fs::exists(root/L"build"/L"no-voltaic-native-bolt");   // v1560
+                d2vr::weapon_draw::Place::strict_child_axes=fs::exists(root/L"build"/L"strict-child-axes");   // v1553
+                finger_put_out_instant=!fs::exists(root/L"build"/L"finger-put-out-eased");   // v1556
+                finger_body_shapes=!fs::exists(root/L"build"/L"no-finger-body");   // v1556
+                // v1559 (user, headsets v1546-v1558: "the image trembles standing and walking, back and forth, a few times as much frame to frame";
+                // spacewarp off: perfectly stable; trace v145865: game span between real frames 8-33 ms, so the game-clock share of the movers'
+                // motion vectors and of the play space's step jumped 0.33-1.33 frame to frame): back to v1457 - the play space's step averaged
+                // over three real frames and every share on DISPLAY time (steady ~0.5). build/spacewarp-loco-clock = the game clock (v1537-v1558),
+                // build/spacewarp-loco-newest = the newest-step switch (v1536-v1558).
+                spacewarp_loco_newest_knob=fs::exists(root/L"build"/L"spacewarp-loco-newest");
+                spacewarp_loco_clock_knob=fs::exists(root/L"build"/L"spacewarp-loco-clock");
                 spacewarp_loco_target_knob=fs::exists(root/L"build"/L"spacewarp-loco-ticks")?2:fs::exists(root/L"build"/L"spacewarp-loco-smooth")?1:0;
                 // v1548 (user, headset v1547: "the image still trembles, a light trembling that sometimes causes nausea"; Fable 5.2): the other eye's and the
                 // previous frame's pixels in the holes every moving head opens at every depth edge are a fringe the real frames do not have (v805: "never
                 // fill from the other eye: shading bands"), a 45 Hz shimmer the truth scorer's 24-level threshold never saw. Opt-in now, with near scenery.
                 spacewarp_stereo_fill_knob=fs::exists(root/L"build"/L"spacewarp-stereo-fill");
-                spacewarp_trace_knob=fs::exists(root/L"build"/L"spacewarp-trace") || d2vr::diag::on();   // v1548: the diagnostics switch records the per-frame trace too (headset v1547: no trace to read the trembling from)spacewarp_elbow_latest_knob=fs::exists(root/L"build"/L"spacewarp-elbow-latest");
+                spacewarp_trace_knob=fs::exists(root/L"build"/L"spacewarp-trace") || d2vr::diag::on();   // v1548: the diagnostics switch records the per-frame trace too (headset v1547: no trace to read the trembling from)
+                spacewarp_elbow_latest_knob=fs::exists(root/L"build"/L"spacewarp-elbow-latest");   // v1559: was swallowed by the comment above
                 {std::ifstream j(root/L"build"/L"spacewarp-depth-jitter");double m=1;spacewarp_depth_jitter_knob=!j?0.:(j>>m) && std::isfinite(m) && std::abs(m)<=2?m:1.;}
                 // default since the paired truth runs (pr2/pr2g: equal or better on every captured frame, worse on none; slow reach 0.036 -> 0.026 %)
-                spacewarp_edge_gather_knob=!fs::exists(root/L"build"/L"spacewarp-no-edge-gather");
-                spacewarp_carry_fix_knob=!fs::exists(root/L"build"/L"spacewarp-no-carry-fix");spacewarp_forearm_knob=!fs::exists(root/L"build"/L"spacewarp-no-forearm");
-                spacewarp_hand_blend_knob=!fs::exists(root/L"build"/L"spacewarp-no-hand-blend");spacewarp_hand_skeleton_knob=!fs::exists(root/L"build"/L"spacewarp-no-hand-skeleton");
+                // v1559 (user: v1457's spacewarp is stable, every later one trembles; spacewarp off: stable; code diff v1457 -> v1558): everything that
+                // changed WHERE a pixel lands since v1457 is opt-in again - edge gather (silhouettes chose their surface from the JITTERED source depth:
+                // up to a render texel of 45 Hz edge hop), the carry fix, the forearm capsule (6.5 cm around palm->elbow took belt/coat/wall with the IK
+                // elbow's noise), the hand skeleton (+ its 6 cm palm core: 6-12 cm texels flipped class frame to frame), the weapon hands' drawn step
+                // and the contact hold (every hand by its controller, as v1457). Files: spacewarp-edge-gather, spacewarp-carry-fix, spacewarp-forearm,
+                // spacewarp-hand-skeleton, spacewarp-drawn-step, spacewarp-contact-hold.
+                spacewarp_edge_gather_knob=fs::exists(root/L"build"/L"spacewarp-edge-gather");
+                spacewarp_carry_fix_knob=fs::exists(root/L"build"/L"spacewarp-carry-fix");spacewarp_forearm_knob=fs::exists(root/L"build"/L"spacewarp-forearm");
+                spacewarp_hand_blend_knob=fs::exists(root/L"build"/L"spacewarp-hand-blend");   // v1549: opt-in (Fable 5.2: its weight flipped 0.04 <-> 0.97 at the body)
+                spacewarp_hand_skeleton_knob=fs::exists(root/L"build"/L"spacewarp-hand-skeleton");   // v1559: opt-in
                 spacewarp_temporal_fill_knob=fs::exists(root/L"build"/L"spacewarp-temporal-fill");   // 2026-11-29
                 spacewarp_near_scenery_knob=fs::exists(root/L"build"/L"spacewarp-near-scenery");
                 spacewarp_legs_game_time_knob=fs::exists(root/L"build"/L"spacewarp-legs-game-time");   // 2026-11-29
@@ -21287,7 +21453,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
                 std::ifstream reach(root/L"build"/L"spacewarp-palm-reach");double metres=0;
                 spacewarp_palm_reach_knob=reach && (reach>>metres) && metres>=.02 && metres<=.5?metres:0;
                 spacewarp_no_held_far_knob=fs::exists(root/L"build"/L"spacewarp-no-held-far");
-                spacewarp_raw_hands_knob=fs::exists(root/L"build"/L"spacewarp-raw-hands");   // v1534
+                spacewarp_raw_hands_knob=!fs::exists(root/L"build"/L"spacewarp-drawn-step");   // v1534; v1559: every hand by its controller (v1457) unless this file
                 // 2026-11-29: the sim's poses at the located time (simulated_xr pose_at) and frames paced to its period; applied after
                 // simxr::configure, which starts from a fresh control (set here they were wiped: no truth run before ab1 had either)
                 sim_pose_time_knob=fs::exists(root/L"build"/L"sim-pose-time");sim_paced_knob=fs::exists(root/L"build"/L"sim-paced");
@@ -21986,6 +22152,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
         fsr_taa.fsr4_compute_timing_enabled=render_perf_requested.load() || fs::exists(root/L"build"/L"fsr4-compute-timing");
         fsr_taa.reactive_enabled=!fs::exists(root/L"build"/L"no-fsr-reactive");
         if(fs::exists(root/L"build"/L"fsr-depth-dump")) {fsr_taa.dump_path=(output/L"fsr-depth-left.r32").wstring();fsr_taa.dump_after=fsr_taa.replaced.load()+1500;}
+        {std::ifstream knob(root/L"build"/L"fsr-input-burst");unsigned n=0,after=1500;   // diagnostics: "<count> [after N replacements]"
+         if(knob>>n && n>0) {knob>>after;fsr_taa.dump_burst=std::min(n,64u);fsr_taa.dump_path=(output/L"fsr-burst").wstring();fsr_taa.dump_after=fsr_taa.replaced.load()+after;}}
         {   // FSR 3.1 replaces the native TAA per eye; TAA (and its jitter) must run for it.
             std::ifstream knob(root/L"build"/L"fsr");d2vr::FsrTaa::Config fc{};
             if(knob) fsr_taa.enabled=true;
@@ -22110,6 +22278,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
         wheel_step_realtime_enabled=!fs::exists(root/L"build"/L"wheel-slow-steps");
         dual_wield_enabled=fs::exists(root/L"build"/L"dual-wield");arm_set.reset();arms_plan_published={};arm_pack=d2vr::arm::pack_default;melee_hand=1;extra_kinds=0;extra_owns={};
         npc_trigger_enabled=!fs::exists(root/L"build"/L"no-npc-trigger");npc_trigger_consume={};
+        npc_trigger_gun_owns_knob=fs::exists(root/L"build"/L"npc-trigger-gun-owns");npc_trigger_claim_pull=!fs::exists(root/L"build"/L"no-npc-trigger-pull");   // v1560
         d2vr::NpcTriggerOwner::grace=!fs::exists(root/L"build"/L"no-npc-trigger-grace");body_prompt_part_anchor=fs::exists(root/L"build"/L"body-prompt-part-anchor"); // v963: NPC actions on the trigger (default on)
         d2vr::GlyphSwap::talk_on_trigger.store(npc_trigger_enabled,std::memory_order_relaxed); // the Talk prompt says Trig, or Y with the feature off
         d2vr::grab_carryables=dual_wield_enabled && fs::exists(root/L"build"/L"grab-bottles"); // v788 experiment, off: bottles stay the game's HoldObject (user: the pickup works)

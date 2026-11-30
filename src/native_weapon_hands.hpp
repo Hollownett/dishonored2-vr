@@ -1333,11 +1333,11 @@ private:
         if constexpr(!game_traits::ranged_player_weapon_is_voltaic) {(void)base;(void)read;return;}
         else {
             const std::uintptr_t want=fn_want_.load(std::memory_order_relaxed);
-            if(fn_hidden_ && fn_hidden_!=want) {   // no longer wanted hidden: shown again if it is still that entity
-                if(alive_entity(base,read,fn_hidden_,fn_hidden_id_) && (rig::value<std::uint8_t>(read,fn_hidden_+game_traits::entity_flags_offset).value_or(0)&1u) &&
-                   visible(base,read,fn_hidden_,true)) ++forearm_native_shows;
-                fn_hidden_=0;fn_hidden_id_=0;
-            }
+            // v1553 (user, DOTO headset v145860: "after taking a mine a second copy of the weapon appeared on the right hand"): no longer wanted hidden
+            // is NOT a show. The engine keeps this gun hidden by default; un-hiding it here left the UNEQUIPPED engine gun visible (never tracked as
+            // forced), and with slot 1 crossed to the right arm it was drawn on the right forearm beside the copy. forearm_native_show (below) shows it
+            // while its forearm carries it and hides it again when it leaves.
+            if(fn_hidden_ && fn_hidden_!=want) {fn_hidden_=0;fn_hidden_id_=0;}
             const auto show=fn_show_.load(std::memory_order_relaxed);
             if(fn_forced_ && fn_forced_!=show) {   // review 2026-11-24: no longer named (cutscene, menu, the arm gave it up): the engine's hidden state back
                 if(alive_entity(base,read,fn_forced_,fn_forced_id_) && !(rig::value<std::uint8_t>(read,fn_forced_+game_traits::entity_flags_offset).value_or(1)&1u) &&
@@ -2348,7 +2348,12 @@ private:
     // copy_ammo), else the engine gun's current ammo. The render thread keeps it on the drawn gun (voltaic_ammo_draw). build/no-voltaic-ammo-show.
     struct VoltaicAmmo {std::uintptr_t copy{},ammo{},def{};std::uint32_t copy_id{},ammo_id{};held_copy::Pose place{};};   // place: where it was bound
     struct VoltaicAmmoDraw {std::uintptr_t ammo{};std::uint32_t id{};held_copy::Pose place{};bool valid{};};
-    inline static std::array<VoltaicAmmo,2> voltaic_ammo_{};inline static std::optional<held_copy::Pose> voltaic_ammo_place_{};
+    inline static std::array<VoltaicAmmo,2> voltaic_ammo_{};
+    // v1549 (user, DOTO headset v145853: "when I chose the incendiary bolt for the right hand it did not appear"): a copy showed no bolt until the
+    // engine gun had been seen and measured. The engine binds every bolt at one joint of the gun: sim m5 and the headset session measured the same
+    // place to 0.01 mm (gun model frame), so it is the start value; a live measurement still replaces it
+    inline static std::optional<held_copy::Pose> voltaic_ammo_place_=game_traits::ranged_player_weapon_is_voltaic?std::optional<held_copy::Pose>(held_copy::Pose{
+        {.0541108,-.0402974,-.0320103},{Vec3{-.0800051,.996082,.0376864},Vec3{.953428,.0875001,-.288649},Vec3{-.290816,.0128378,-.956693}}}):std::nullopt;
     inline static std::array<VoltaicAmmoDraw,2> voltaic_ammo_draw_{};   // under m_
     inline static std::atomic<std::uint64_t> voltaic_ammo_spawns{},voltaic_ammo_hides{},voltaic_ammo_measures{},voltaic_ammo_drops{},voltaic_ammo_faults{};
     inline static std::atomic<int> voltaic_ammo_source{};   // 0 none, 1 the engine gun, 2 the copy's own default
@@ -2378,15 +2383,35 @@ public:
     inline static std::atomic<bool> voltaic_bind_place_rot{false};   // v145838: build/voltaic-bolt-place-rot binds with the measured axes too (dxgi_probe)
     inline static std::atomic<bool> voltaic_ammo_axes{false};   // v1519: build/voltaic-ammo-axes (engine bolt samples must also agree on their axes)
     static VoltaicAmmoDraw voltaic_ammo_draw(unsigned side) {std::lock_guard<std::mutex> l(m_);return voltaic_ammo_draw_[side&1u];}
+    // v1560 (user, DOTO headset v145867: "the bolt leaves the rail when I pick up a glass or a bottle" on the LEFT hand; bolt-probe: the left forearm
+    // carried the ENGINE's own gun, the hand's lead was the glass, the gun's loaded bolt drew 225-248 mm from the gun and turned): the engine gun's
+    // loaded bolt, read once a game tick, so the render thread stages it on the gun as drawn (dxgi_probe voltaic_native_bolt_kid)
+    inline static VoltaicAmmoDraw voltaic_native_ammo_{};   // under m_
+    static VoltaicAmmoDraw voltaic_native_ammo() {std::lock_guard<std::mutex> l(m_);return voltaic_native_ammo_;}
+    template<class Read> static void publish_native_voltaic_ammo(std::uintptr_t base,Read& read) {
+        VoltaicAmmoDraw d{};
+        if constexpr(game_traits::ranged_player_weapon_is_voltaic) {
+            const auto engine=native_equipment(base,read,held_copy::Kind::crossbow);
+            const auto la=engine?rig::value<std::uintptr_t>(read,engine+game_traits::voltaic_loaded_ammo):std::nullopt;
+            if(la && *la && voltaic_ammo_place_) {const std::uintptr_t ent=*la;   // ent: the port's idEntity base
+                d.ammo=ent;d.id=rig::value<std::uint32_t>(read,ent+0xa8).value_or(0);d.place=*voltaic_ammo_place_;d.valid=d.id!=0;}
+        } else {(void)base;(void)read;}
+        std::lock_guard<std::mutex> l(m_);voltaic_native_ammo_=d;
+    }
+    inline static std::atomic<std::uint64_t> voltaic_bolt_models{};   // v1549: copy bolts given the Gauss's own special-ammo model
     static std::string voltaic_ammo_json() {
         std::ostringstream o;
         o<<"{\"on\":"<<(voltaic_ammo_on.load()?"true":"false")<<",\"source\":"<<voltaic_ammo_source.load()<<",\"measures\":"<<voltaic_ammo_measures.load()
          <<",\"spawns\":"<<voltaic_ammo_spawns.load()<<",\"hides\":"<<voltaic_ammo_hides.load()<<",\"drops\":"<<voltaic_ammo_drops.load()<<",\"faults\":"<<voltaic_ammo_faults.load()
          <<",\"shown\":["<<(voltaic_ammo_[0].ammo?1:0)<<","<<(voltaic_ammo_[1].ammo?1:0)<<"],\"def_src\":["<<voltaic_ammo_src_[0].load()<<","<<voltaic_ammo_src_[1].load()
-         <<"],\"rebinds\":"<<voltaic_ammo_rebinds.load()<<",\"votes\":["<<voltaic_votes_[0].n<<","<<voltaic_votes_[1].n<<","<<voltaic_votes_[2].n<<","<<voltaic_votes_[3].n<<"]";
+         <<"],\"rebinds\":"<<voltaic_ammo_rebinds.load()<<",\"bolt_models\":"<<voltaic_bolt_models.load()<<",\"votes\":["<<voltaic_votes_[0].n<<","<<voltaic_votes_[1].n<<","<<voltaic_votes_[2].n<<","<<voltaic_votes_[3].n<<"]";
         o<<",\"steady\":[";   // v1519 diagnostics (game thread writes, a torn read here is harmless)
         for(unsigned k=0;k<3;++k) {const auto& s=voltaic_place_steady_[k];
             o<<(k?",":"")<<"["<<s.n<<","<<s.steady<<","<<(s.n?s.sum_mm/static_cast<double>(s.n):0.)<<","<<s.max_mm<<","<<s.max_deg<<"]";}
+        // v1549: the place the copies' bolts are bound at (the gun's model frame; mm, then the basis rows): a sim measures it for the default
+        if(const auto pl=voltaic_ammo_place_) {o<<"],\"place\":["<<pl->position.x*1000.<<","<<pl->position.y*1000.<<","<<pl->position.z*1000.;
+            for(const auto& r:pl->basis) o<<","<<r.x<<","<<r.y<<","<<r.z;}
+        else o<<"],\"place\":[";
         o<<"],\"last_mm\":[";
         for(unsigned k=0;k<6;++k) {const auto& v=voltaic_place_last_[(voltaic_place_last_n_+k)%6];o<<(k?",":"")<<"["<<v.x*1000.<<","<<v.y*1000.<<","<<v.z*1000.<<"]";}
         o<<"]}";
@@ -2501,25 +2526,29 @@ private:
             // default ammo is never on the rail (no skeleton for the bind's joint tag) and was the only place ever settled; a copy shows its bolt only at a
             // place measured on the engine gun (build/voltaic-bolt-copy-default = the old stand-in)
             else if(own_comp && voltaic_bolt_copy_default.load(std::memory_order_relaxed)) settle(voltaic_ammo_place_of(base,read,own_comp),2);
-            std::uintptr_t def=0;
+            std::uintptr_t def=0,shown_entry=0;
             if(copy) {
                 std::uintptr_t entry=NativeRangedFire::copy_ammo(side,1);int src=1;   // 1 its hand's choice, 2 the engine gun's current, 3 that taken as its own
                 if(!entry && engine) {
                     entry=rig::value<std::uintptr_t>(read,engine+game_traits::voltaic_ammo_entry).value_or(0);src=2;
                     if(entry && rig::pointer(entry) && voltaic_copy_own_ammo.load(std::memory_order_relaxed) && NativeRangedFire::adopt_copy_ammo(side,entry)) src=3;
                 }
-                if(entry && rig::pointer(entry)) def=rig::value<std::uintptr_t>(read,entry+8).value_or(0);
+                if(entry && rig::pointer(entry)) {def=rig::value<std::uintptr_t>(read,entry+8).value_or(0);shown_entry=entry;}
                 voltaic_ammo_src_[side&1u].store(def?src:0,std::memory_order_relaxed);
             } else voltaic_ammo_src_[side&1u].store(0,std::memory_order_relaxed);
             // 2026-11-29 (sim t7: spawns 13488 = one per game tick): since v145838 the bolt is bound along the gun's own axes (identity, below) while
             // the voted place keeps one phase of the engine bolt's spin, so comparing the axes said "moved" every tick and the bolt was removed and
             // spawned again each tick. The axes count only when they are bound (build/voltaic-bolt-place-rot).
             const bool bind_rot=voltaic_bind_place_rot.load(std::memory_order_relaxed);
-            const bool moved=a.ammo && voltaic_ammo_place_ && (length(a.place.position-voltaic_ammo_place_->position)>.003 || (bind_rot &&
-                (dot(a.place.basis[0],voltaic_ammo_place_->basis[0])<.9994 || dot(a.place.basis[2],voltaic_ammo_place_->basis[2])<.9994)));   // v145814: bound again at the place now shown
+            // v145838 / v1547: along the gun's barrel (the measured place's nearest axis snapped onto +Y) unless build/voltaic-bolt-place-rot. On the
+            // copy's own frame (v1549, sim m7: on the right gun's drawn rail; the e52 mirrored place put it beside the gun)
+            std::optional<held_copy::Pose> bind_pl=voltaic_ammo_place_;
+            if(bind_pl && !bind_rot) bind_pl=held_copy::with_axis_on(*bind_pl,Vec3{0,1,0});
+            const bool moved=a.ammo && bind_pl && (length(a.place.position-bind_pl->position)>.003 || (bind_rot &&
+                (dot(a.place.basis[0],bind_pl->basis[0])<.9994 || dot(a.place.basis[2],bind_pl->basis[2])<.9994)));   // v145814: bound again at the place now shown
             if(moved) ++voltaic_ammo_rebinds;
             if(a.ammo && (a.copy!=copy || a.copy_id!=copy_id || a.def!=def || moved || !alive_entity(base,read,a.ammo,a.ammo_id))) voltaic_ammo_drop(base,read,a);
-            if(copy && !a.ammo && def && rig::pointer(def) && voltaic_ammo_place_) {
+            if(copy && !a.ammo && def && rig::pointer(def) && bind_pl) {
                 const auto game=rig::value<std::uintptr_t>(read,base+0x39a5290);const auto at=entity_frame(read,copy);
                 if(game && *game && at) {
                     alignas(16) std::array<float,3> pos{float(at->position.x),float(at->position.y),float(at->position.z)};alignas(16) std::array<float,9> axis{};
@@ -2528,17 +2557,14 @@ private:
                     if(!ent) ++voltaic_ammo_faults;
                     else {
                         *reinterpret_cast<volatile std::uint8_t*>(ent+0xd4)|=0x10;   // not saved, as the game marks its own
-                        auto pl=*voltaic_ammo_place_;
-                        // v145838 (Fable 5.2): along the gun's own axes, as the render write draws it (dxgi_probe, voltaic_bolt_place_rot off): the
-                        // vote's axes are one phase of the engine bolt's spin, so every tick this bind won showed the bolt pointing elsewhere
-                        // v1547 (user, DOTO headset v145852: the copy's incendiary bolt "points straight up"): the gun's own axes put a bolt whose long axis is
-                        // its +X along the gun's top (+X; the barrel is +Y). The measured place's rotation, its nearest axis snapped onto the barrel, frozen
-                        // while bound (moved below compares positions only); build/voltaic-bolt-place-rot = the raw measured rotation
-                        if(!voltaic_bind_place_rot.load(std::memory_order_relaxed)) pl=held_copy::with_axis_on(pl,Vec3{0,1,0});
+                        // v145838 / v1547 / v1549: bind_pl above (the vote's axes are one phase of the engine bolt's spin; the barrel is the gun's +Y)
+                        const auto pl=*bind_pl;
                         alignas(16) std::array<float,3> o{float(pl.position.x),float(pl.position.y),float(pl.position.z)};alignas(16) std::array<float,9> m{};
                         for(unsigned r=0;r<3;++r) {m[r*3]=float(pl.basis[r].x);m[r*3+1]=float(pl.basis[r].y);m[r*3+2]=float(pl.basis[r].z);}
                         const auto ammo_id=rig::value<std::uint32_t>(read,ent+0xa8).value_or(0);
-                        if(voltaic_ammo_bind(base,copy,ent,o.data(),m.data())) {a={copy,ent,def,copy_id,ammo_id,pl};++voltaic_ammo_spawns;}
+                        if(voltaic_ammo_bind(base,copy,ent,o.data(),m.data())) {a={copy,ent,def,copy_id,ammo_id,pl};++voltaic_ammo_spawns;
+                            // v1549 (sim m5: the right copy showed the plain bolt where the engine gun shows the Voltaic's own): the special ammo's model
+                            if(const auto model=NativeRangedFire::voltaic_bolt_model(read,engine,shown_entry);!model.empty() && set_model(base,read,ent,model.c_str())) ++voltaic_bolt_models;}
                         else {++voltaic_ammo_faults;if(alive_entity(base,read,ent,ammo_id)) remove_entity(base,ent);}
                     }
                 }
@@ -2984,6 +3010,7 @@ private:
             for(const auto k:{held_copy::Kind::pistol,held_copy::Kind::crossbow}) {const auto c=native_equipment(base,read,k);const auto e=c?rig::value<std::uintptr_t>(read,c+0x10).value_or(0):0;
                 NativeRangedFire::note_native(static_cast<unsigned>(k),c,e);if(e && !nid && c && started_weapon(read,c)) nid=rig::value<std::uint32_t>(read,e+0xa8).value_or(0);}
             if(now_census) {handler_census_[4]=nid?handlers(base,read,0xc8,nid):-1;handler_census_[5]=nid?handlers(base,read,0xa9,nid):-1;}}
+        if constexpr(game_traits::ranged_player_weapon_is_voltaic) {CrashOperation operation("voltaic native ammo");try {publish_native_voltaic_ammo(base,read);} catch(...) {++voltaic_ammo_faults;}}   // v1560
         for(unsigned side=0;side<2;++side) {
             const auto& h=held_[side];std::uintptr_t ent=0;std::uint32_t id=0;held_copy::Kind kind=held_copy::Kind::other;
             if(h.pe>=0 && h.pe<static_cast<int>(pool_.size()) && h.shown && pool_[h.pe].ent && pool_[h.pe].def) {ent=pool_[h.pe].ent;id=pool_[h.pe].id;kind=held_copy::kind_of(pool_[h.pe].def);}

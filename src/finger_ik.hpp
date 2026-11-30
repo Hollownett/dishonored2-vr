@@ -133,8 +133,8 @@ struct FingerIkState {
     unsigned thumb_waited{};                 // calls the thumb has waited for a turn behind the fingers
     std::array<float,5> min_curl{};std::array<bool,5> blocked{},hyperextended{};std::array<unsigned,5> stuck{}; // G5, as FingerCurls has them (min_curl smoothed)
 };
-inline constexpr double finger_ik_close_tau=.03; // G8 (the reference mod's quick close): the tau the contact pose closes with when the controller asks for it
-inline constexpr double finger_ik_tau=.06; // s: fingers settle onto a shape in ~3 tau; opening (a shape arriving) is immediate unless eased (finger_contact ease_opening)
+inline constexpr double finger_ik_close_tau=.05;   // v1553 (user: "the fingers react to collision too sharply"): was .03 // G8 (the reference mod's quick close): the tau the contact pose closes with when the controller asks for it
+inline constexpr double finger_ik_tau=.08;   // v1553: was .06 // s: fingers settle onto a shape in ~3 tau; opening (a shape arriving) is immediate unless eased (finger_contact ease_opening)
 // A hand lying on a surface (research recommendation 10): the palm skin within resting_gap_far of one and slower than resting_speed_fast
 // raises the four fingers' wanted curl toward resting_curl (a contact still caps it). Full strength inside resting_gap_near / resting_speed_slow.
 inline constexpr float resting_curl=.35f;
@@ -1128,12 +1128,12 @@ inline std::array<float,5> grip_curls(const FingerCurls& contact,float squeeze,f
 // ease-out smoothing"; smooth_time = 2/omega), so a finger bends, wraps and lets go over a few frames with its speed continuous, as in native VR
 // games (user, headset v693: fingers on things jumped from pose to pose). Whatever the solve does between two frames (a contact arriving, the
 // memo, the fingers taking turns, the thumb rule) is never a jump. smooth_time 0: the solved pose verbatim.
-inline constexpr double finger_pose_smooth_time=.07;
+inline constexpr double finger_pose_smooth_time=.09;   // v1553: was .07
 // G8 (the reference mod: critically damped, tau .035 s into a bend, .07 s out, max 6 rad/s): step's close_time and max_rate. SIGN RULE: every joint's turn
 // is positive toward flexion (finger_limit_degrees are positive and finger_angles/finger_turn_at/finger_curl_at grow with the curl; the thumb's open pose,
 // finger_open_degrees, is NEGATIVE: opening is toward negative, closing across the palm toward positive; a finger's hyperextension is negative too). So a
 // joint moves INTO a bend exactly when target > current turn, for every finger and joint, and out of it when target < turn.
-inline constexpr double finger_pose_close_time=.035,finger_pose_open_time=.07,finger_pose_max_rate=6.;
+inline constexpr double finger_pose_close_time=.06,finger_pose_open_time=.09,finger_pose_max_rate=5.;   // v1553: was .035 / .07 / 6
 struct FingerPoseFilter {
     std::array<std::array<float,3>,5> turn{},speed{};bool valid{};
     // close_time>0: a joint moving into a bend (target > turn, the sign rule above) uses close_time instead of smooth_time. max_rate>0: the joint's speed is
