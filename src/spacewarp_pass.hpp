@@ -412,7 +412,7 @@ uint ClassOf(uint2 t,float3 P) {
     const float4 mo=(flags.w&1u)?motionTex[t]:0;
     const float d0=palm0.w>0?distance(P,palm0.xyz):1e9,d1=palm1.w>0?distance(P,palm1.xyz):1e9;
     const bool exact=(flags.w&2u)!=0u; const uint mk=exact?rigTex[t]:0u;
-    const bool held=mk==253u || mk==251u,arm=!exact || mk==254u || mk==252u,bodyOk=!exact || (flags.w&4u)==0u || mk==255u;
+    const bool held=mk==253u,arm=!exact || mk==254u || mk==252u,bodyOk=!exact || (flags.w&4u)==0u || mk==255u || mk==251u;   // v1569: 251 = a body-carried item (paired mask)
     int heldBy=!exact || held?WeaponHand(P):-1;
     if(heldBy>=0 && !exact && StillBesideHand(heldBy,P,heldBy==0?d0:d1,false)) heldBy=-1;  // v1438: scenery inside a weapon body stays
     if(heldBy<0 && (!exact || held || mk==0u)) heldBy=FarHand(P,d0,d1);

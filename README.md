@@ -175,15 +175,20 @@ Troubleshooting
 |---|---|
 | The game closes right after starting, or never opens (the game's old AMD file fails on newer systems) | Download [amd_ags_x64.dll](https://github.com/SCell555/amd-ags-stub/releases/tag/v1.1), put it in your game folder and overwrite. The game starts after that |
 | The game still does not start | Start the game as administrator: right-click `Dishonored2.exe` in the game folder > Properties > Compatibility > **Run this program as an administrator** |
-| Walking looks steppy or the game runs at half rate | Disable Synchronous Spacewarp in Virtual Desktop |
+| First start: slow, low frame rate or a very large window | Start the game once without VR and set its Display mode to **Windowed** and Resolution to **1280x720 or 1920x1080**, then launch VR |
+| A flat screen or two black screens for a few seconds when VR starts | Spacewarp is getting ready: wait, VR starts by itself |
+| Walking looks steppy or the game runs at half rate | Disable Synchronous Spacewarp in Virtual Desktop (and Meta's ASW, SteamVR's Motion Smoothing): only one frame generation at a time |
+| SteamVR freezes for a moment now and then | Set Spacewarp to **Off** in the launcher Settings |
+| Smearing or tearing around your hands while they move fast | That is Spacewarp's generated frames. Set Spacewarp to Off, or put an empty file `no-spacewarp-v2` in the mod's `build` folder for the previous generator |
+| The first grip press is ignored | Press again: the game sometimes misses the first one |
 | Nothing happens in the headset | Check the launcher's Play page: the OpenXR runtime (Virtual Desktop or SteamVR) must be active and SteamVR installed |
 | The headset disconnected | The mod reconnects by itself after a second or two |
 | Low frame rate | Lower Resolution in VR Settings, use DLSS Quality or FSR Quality, set the game's Shadow Quality to Low, or turn on performance mode in the launcher Settings (it can show some visual artifacts). Which setting does what: [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
-| The game starts flat | Press LAUNCH VR once; it reinstalls the loader next to `Dishonored2.exe` |
+| The game starts flat | Press LAUNCH VR once; it reinstalls the loader next to `Dishonored2.exe` (`Dishonored_DO.exe` for Death of the Outsider) |
 | I want to play flat again | Game closed: Tools > Uninstall proxy |
-| Reporting a bug | Turn on **Save diagnostic logs** under Features, reproduce it, and attach `%LOCALAPPDATA%\DishonoredVR\artifacts` (the Tools page opens it). Turn it off afterwards |
+| Reporting a bug | Turn on **Save diagnostic logs** under Features, reproduce it, and attach `%LOCALAPPDATA%\DishonoredVR\artifacts` (Death of the Outsider: `%LOCALAPPDATA%\DishonoredVR-DOTO\artifacts`; the Tools page opens it). Turn it off afterwards |
 
-Uninstall: close the game, choose **Tools > Uninstall proxy**, then delete the launcher and `%LOCALAPPDATA%\DishonoredVR`.
+Uninstall: close the game, choose **Tools > Uninstall proxy**, then delete the launcher, `%LOCALAPPDATA%\DishonoredVR` and `%LOCALAPPDATA%\DishonoredVR-DOTO`.
 Game settings the mod changes while VR is on (motion blur, depth of field, camera bob, HUD size) are restored when VR stops.
 
 Building from source

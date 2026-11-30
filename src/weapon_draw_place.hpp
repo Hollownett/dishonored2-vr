@@ -1424,8 +1424,16 @@ public:
     // staged -Z - while without the sword it only spins about X, 0-4 deg): a targeted child's draw keeps only its turn ABOUT its own X axis
     // relative to the frame it matched (the long axis stays the staged one, so target * inverse(staged) * draw lies along the rail); scales
     // and origin kept. build/strict-child-axes = the draw as it is.
+    // v1569 (user, D2 headset: "the weapon on the hip lags behind the frame (ghosting) while walking - pistol and crossbow, hands far away, also
+    // with the old spacewarp"; belt grenades and mines fine): the game thread teleports the hip gun every tick to where the hip will be after the
+    // tick's physics; a tick landing between our staging read (F) and its draw moved the draw, and target * inverse(F) * draw carried that tick's
+    // step into the placement - on some renders and not others, a walking tick's worth of offset back and forth. Mines are not teleported per
+    // tick. A targeted child (a body item, a forearm copy's part, its bolt) is now drawn exactly at its target: what the engine did to it after
+    // the staging read is not ours to show. build/targeted-kid-turn = v1558 (the draw's turn about its own X axis kept).
+    inline static std::atomic<bool> targeted_kid_turn{false};
     static Mat kid_axis(const Side& w,int h,const Mat& matched,const Mat& m) noexcept {
         if(h<2 || h>=hist0 || strict_child_axes.load(std::memory_order_relaxed) || !w.extra_tgt[static_cast<std::size_t>(h-2)]) return m;
+        if(!targeted_kid_turn.load(std::memory_order_relaxed)) return matched;   // v1569: exactly the staged frame (placed at its target)
         Mat inv{};if(!inverse(matched,inv)) return m;
         Mat r=mul(inv,m);double n[3]{};
         for(int c=0;c<3;++c) n[c]=std::sqrt(r[static_cast<std::size_t>(c)]*r[static_cast<std::size_t>(c)]+r[static_cast<std::size_t>(4+c)]*r[static_cast<std::size_t>(4+c)]+r[static_cast<std::size_t>(8+c)]*r[static_cast<std::size_t>(8+c)]);
@@ -1477,14 +1485,21 @@ public:
                     // draw never kept the axes of the frame staged at the publish. A child with its own target (the forearm copy's bolt) matches by
                     // its origin alone (4 mm) and is placed through target * inverse(staged) * the draw: the copy's correction on whatever pose the
                     // engine draws it at (the turn kept, the mirror applied). build/strict-child-axes = the axes test for them too.
-                    const bool loose=h>1 && !strict_child_axes.load(std::memory_order_relaxed) && w.extra_tgt[static_cast<std::size_t>(h-2)];
+                    const bool loose_kid=h>1 && h<hist0 && !strict_child_axes.load(std::memory_order_relaxed) && w.extra_tgt[static_cast<std::size_t>(h-2)];
+                    // v1569 (user, DOTO headset v1567: "Billie's railgun sometimes loses its mount and jumps on the arm when the sword or an object
+                    // comes into the hand"; bolt-probe renders 13165-13348: every draw of the right forearm copy unplaced - drawn at the engine's
+                    // unmirrored pose): the copy's engine frame is moved by the game tick, which can land between our staging read and its draw;
+                    // with a moving forearm that tick's turn exceeds the axes tolerance. A side whose lead is a forearm copy (lead_loose) matches
+                    // its lead frames by origin (3 cm), placed through B * inverse(F) * the draw like every part of it.
+                    const bool loose_lead=h!=1 && (h==0 || h>=hist0) && s<Sides::hands && lead_loose[s].load(std::memory_order_relaxed) && !strict_child_axes.load(std::memory_order_relaxed);
+                    const bool loose=loose_kid || loose_lead;
                     if(!loose && !same_orientation(cur_model[e],f,tol)) continue;
                     const double d=origin_distance(cur_model[e],f);
                     // v1556 (user, DOTO headset v145862: "the bolt flies off the rail when the sword is in the hand"; bolt-probe: with the sword held the
                     // forearm swings, and the bolt's frame staged at the publish was up to several cm from the one it was drawn with - publish_voltaic_copy
                     // writes it later in the same render): 50 mm. The copy's other parts sit at its own origin (75 mm from the bolt's), the nearest
                     // frame wins, and every part of the copy takes the same correction anyway.
-                    if(loose && !(d<=.05)) continue;
+                    if(loose && !(d<=(loose_lead?.03:.05))) continue;
                     side_oriented=true;
                     if(d<=reach_of(w) && (side_distance[s]<0 || d<side_distance[s])) {side_distance[s]=d;hit[s]=h;}
                 }
@@ -1700,7 +1715,8 @@ public:
         } catch(...) {}
     }
 public:
-    inline static std::atomic<bool> strict_child_axes{false};   // v1553 (place: a targeted child matched by origin alone)
+    inline static std::atomic<bool> strict_child_axes{false};
+    inline static std::array<std::atomic<bool>,2> lead_loose{};   // v1569: the hand side's lead is a forearm copy (dxgi_probe voltaic_forearm_place)   // v1553 (place: a targeted child matched by origin alone)
     static void probe_start(int renders) noexcept {std::lock_guard<std::mutex> lock(probe_m_);probe_.clear();probe_last_=0;probe_frames_=renders;}
     static std::string probe_take() {std::lock_guard<std::mutex> lock(probe_m_);std::string o;o.swap(probe_);return o;}
     static std::string take_trace() {std::lock_guard<std::mutex> lock(trace_m_);std::string o;o.swap(trace_);return o;}

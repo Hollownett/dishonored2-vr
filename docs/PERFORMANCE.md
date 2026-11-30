@@ -1,11 +1,18 @@
 # Performance guide
 
+This guide covers Dishonored 2 and Death of the Outsider: both games use the same settings.
+
 Your headset shows a new image every refresh: 90 times a second at 90 Hz. A frame the game cannot finish in time waits for
 the next refresh, so the frame rate drops to half: 45 fps at 90 Hz, 36 at 72 Hz. Spacewarp, on by default, fills that gap.
 Below it are the settings that make each frame cheaper.
 
 The mod's settings are on the launcher's **Settings** page and in game under pause menu > **VR Settings**. Performance mode is
 in the launcher only and applies after Stop, then Launch VR.
+
+## Before your first VR session
+
+Start the game once without VR (flat), and in its video options set **Display mode: Windowed** and **Resolution: 1280x720 or
+1920x1080**. A large or fullscreen desktop resolution costs GPU time while you play in VR and can make the first VR start slow.
 
 ## Quick list
 
@@ -26,9 +33,15 @@ Work down this list, one change at a time, until the motion looks smooth to you.
 
 ### Spacewarp (Off / Auto / Always)
 
-The game renders every second frame, and the mod draws the frame in between from the last real one. It uses that frame's depth,
-your head and controller motion, your walking and turning, and your hands, weapons, held objects, body and legs. The HUD,
-crosshair, prompts and markers are drawn again at the right place.
+The game renders every second frame, and the mod draws the frame in between from the last real one. Since v1570 a new generator
+does this. It moves each part of the image by its own motion:
+- the world by your head's motion and the frame's depth;
+- moving characters and objects by the game's own motion vectors;
+- your hands, arms and held weapons as whole pieces, by your controllers;
+- your body and legs, and what hangs on them, by the body the game draws.
+The place a hand or weapon uncovers is filled with what is behind it. The HUD, crosshair, prompts and markers are drawn again
+at the right place. It costs about 1.8 ms of GPU time per eye on an RX 9070 XT, about 15 % less than the previous generator.
+An empty file `no-spacewarp-v2` in the mod's `build` folder brings the previous generator back.
 
 - **Auto** (default): full rate while the game keeps up; half rate with generated frames in between as soon as frames start to
   run late. Once at half rate it stays there at least five seconds, so it does not flicker between the two.
@@ -45,16 +58,21 @@ Things to know:
 - **Only one frame generation at a time.** With Spacewarp on, switch off the others:
   - Virtual Desktop: Synchronous Spacewarp > Disabled (headset app > Settings > Streaming).
   - Meta Link: Asynchronous Spacewarp off (Oculus Debug Tool).
-  - NVIDIA Smooth Motion and Lossless Scaling: off for Dishonored 2.
+  - NVIDIA Smooth Motion and Lossless Scaling: off for the game.
   - SteamVR's Motion Smoothing is switched off for Dishonored 2 by the launcher, but only while SteamVR is closed: close SteamVR
     before Launch VR. The launcher puts it back when you turn Spacewarp off.
+- **The first seconds.** When VR starts with Spacewarp on, the headset can show a flat screen or two black screens for a few
+  seconds. Wait: VR starts by itself.
+- **SteamVR:** with Spacewarp on, SteamVR can freeze for a moment now and then. If that happens often, set Spacewarp to Off.
 - **What it cannot fix:** glass (bottles, drinking glasses) can look doubled while you move, because glass has no depth to warp.
+  Very fast hand motion right at your body can still show small artifacts.
 - **Runtimes:** smoothest with Virtual Desktop's own runtime (VDXR). On SteamVR (since v1457) the frames in between go out on
   time as well. Meta Link works.
 
-### Performance mode (Off / On)
+### Performance mode (Off / On built-in warp / On AFW)
 
-The game draws one eye per frame, alternating, and the mod rebuilds the other eye from its last image.
+The game draws one eye per frame, alternating, and the mod rebuilds the other eye from its last image. **Built-in warp** is the
+mod's own; **AFW** is VR Stereo Hub's open-source rebuild (added by Indurhra) and needs an FSR or DLSS anti-aliasing mode.
 
 - It saved about a third of the frame time in one headset test.
 - Moving hands and objects can shimmer or show doubled in one eye.

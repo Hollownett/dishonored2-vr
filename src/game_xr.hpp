@@ -16,6 +16,7 @@
 #include "refresh_rate_policy.hpp"
 #include "stale_eye_warp.hpp"
 #include "spacewarp_math.hpp"
+#include "spacewarp_v2.hpp"
 #include "warp_play_space.hpp"
 #include "afw_vsh.hpp"
 #include "vr_menu_imgui.hpp"
@@ -370,7 +371,7 @@ private:
     // Spacewarp state (see spacewarp_enabled): the generation pass, each eye's final image of this Present (the generated frame's
     // source, overlays included so nothing drawn into the eye flickers at half rate), each eye's play space of the last real frame (the
     // locomotion step), and the generated frame waiting for its slot (its layers: the generated projection and the real frame's quads).
-    std::unique_ptr<SpacewarpPass> sw_pass_;
+    std::unique_ptr<SpacewarpPass> sw_pass_;std::unique_ptr<SpacewarpV2> sw_v2_;   // v1562: spacewarp v2 (build/spacewarp-v2)
     std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_colour_;std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>,2> sw_colour_srv_;
     std::array<bool,2> sw_kept_{};bool sw_keep_{};
     std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_truth_target_;std::array<int,2> sw_truth_pending_{-1,-1};std::uint64_t sw_truth_frame_{};XrTime sw_truth_slot_{};bool sw_truth_missed_{};std::array<std::int64_t,2> sw_waits_{};std::int64_t sw_truth_gap_{};   // truth mode
@@ -2454,7 +2455,7 @@ public:
          <<",\"play_mismatch_mm\":"<<spacewarp_play_mismatch_mm<<",\"skip\":\""<<spacewarp_skip<<"\",\"not_kept\":"<<spacewarp_not_kept
          <<",\"not_kept_why\":\""<<spacewarp_not_kept_why<<"\",\"captures\":"<<spacewarp_captures_saved
          <<",\"presents\":"<<spacewarp_presents<<",\"gameplay_presents\":"<<spacewarp_gameplay_presents<<",\"gated\":"<<spacewarp_gated
-         <<",\"held_far_eyes\":"<<spacewarp_held_far_eyes<<",\"drawn_steps\":["<<spacewarp_drawn_steps[0]<<","<<spacewarp_drawn_steps[1]<<"]"<<",\"offset_gated\":["<<spacewarp_offset_gated[0]<<","<<spacewarp_offset_gated[1]<<"]"<<",\"contact_holds\":["<<spacewarp_contact_holds[0]<<","<<spacewarp_contact_holds[1]<<"]"<<",\"weapon_eyes\":"<<spacewarp_weapon_eyes<<",\"soft_edges\":"<<(spacewarp_soft_edges?"true":"false")<<",\"mover_eyes\":"<<spacewarp_mover_eyes<<",\"rig_mask_eyes\":"<<spacewarp_rig_eyes
+         <<",\"held_far_eyes\":"<<spacewarp_held_far_eyes<<",\"drawn_steps\":["<<spacewarp_drawn_steps[0]<<","<<spacewarp_drawn_steps[1]<<"]"<<",\"offset_gated\":["<<spacewarp_offset_gated[0]<<","<<spacewarp_offset_gated[1]<<"]"<<",\"contact_holds\":["<<spacewarp_contact_holds[0]<<","<<spacewarp_contact_holds[1]<<"]"<<",\"weapon_eyes\":"<<spacewarp_weapon_eyes<<",\"soft_edges\":"<<(spacewarp_soft_edges?"true":"false")<<",\"mover_eyes\":"<<spacewarp_mover_eyes<<",\"v2_eyes\":"<<spacewarp_v2_eyes<<",\"v2_no_mask\":"<<spacewarp_v2_no_mask<<",\"rig_mask_eyes\":"<<spacewarp_rig_eyes
          <<",\"body\":"<<(spacewarp_body?"true":"false")<<",\"body_eyes\":"<<spacewarp_body_eyes<<",\"resizes\":"<<spacewarp_resizes<<",\"generated_at_last_resize\":"<<spacewarp_resize_settled_at<<",\"leg_eyes\":"<<spacewarp_leg_eyes<<",\"leg_valid\":"<<spacewarp_leg_valid<<",\"leg_interpolated\":"<<spacewarp_leg_interpolated<<",\"leg_insane\":"<<spacewarp_leg_insane<<",\"leg_noshare\":"<<spacewarp_leg_noshare
          <<",\"leg_hip\":["<<spacewarp_leg_hip[0]<<','<<spacewarp_leg_hip[1]<<','<<spacewarp_leg_hip[2]<<"],\"leg_root\":["<<spacewarp_leg_root[0]<<','<<spacewarp_leg_root[1]<<','<<spacewarp_leg_root[2]<<"],\"leg_step_m\":"<<spacewarp_leg_step_m<<",\"leg_why\":\""<<spacewarp_leg_why<<"\""<<",\"legs\":"<<(spacewarp_leg_rule?"true":"false")<<",\"body_eye_height\":"<<spacewarp_body_eye_height
          <<",\"body_up_dot\":"<<spacewarp_body_up_dot
@@ -2785,6 +2786,7 @@ public:
     // v1555 (dxgi_probe): the paired-stereo rig mask (build/spacewarp-rig-mask) as the pass's exact ownership (SpacewarpInputs::rig); rig_body:
     // the avatar body's draws are in it (only its 255 texels are body); truth alt bit 2048 (`spacewarp alt mask`) flips the mask in the -alt pass
     bool spacewarp_rig_mask{},spacewarp_rig_body{};std::uint64_t spacewarp_rig_eyes{};
+    bool spacewarp_v2{};std::uint64_t spacewarp_v2_eyes{},spacewarp_v2_no_mask{};   // v1562: build/spacewarp-v2 (needs the paired rig mask; without it: v1)
     // 2026-11-29 truth mode: a second pass of the same source with these options flipped (1 gather, 2 carry fix, 4 forearm, 8 depth jitter),
     // saved as -alt beside -predicted: a paired A/B against the same truth
     unsigned spacewarp_truth_alt{};std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_truth_alt_target_;
@@ -3863,12 +3865,35 @@ loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
                 }
                 // v1555: the paired rig mask of this eye's render (exact ownership: arms 254/252, held 253/251, body 255, else world)
                 Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> rig_mask;
-                if((spacewarp_rig_mask || (spacewarp_truth && (spacewarp_truth_alt&2048u))) && stale_rig_live_[eye] && stale_rig_frame_[eye]==alternate_frame && stale_rig_[eye] &&
+                if((spacewarp_rig_mask || spacewarp_v2 || (spacewarp_truth && (spacewarp_truth_alt&(2048u|4096u)))) && stale_rig_live_[eye] && stale_rig_frame_[eye]==alternate_frame && stale_rig_[eye] &&
                    stale_rig_width_[eye]==stale_depth_width_[eye] && stale_rig_height_[eye]==stale_depth_height_[eye]) {
                     D3D11_SHADER_RESOURCE_VIEW_DESC v{};v.Format=DXGI_FORMAT_R8_UINT;v.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;v.Texture2D.MipLevels=1;
                     if(FAILED(device->CreateShaderResourceView(stale_rig_[eye].Get(),&v,&rig_mask))) rig_mask.Reset();
                     if(rig_mask && spacewarp_rig_mask) {in.rig=rig_mask.Get();in.rig_body=spacewarp_rig_body;++spacewarp_rig_eyes;}
                 }
+                // v1562 (user: "a spacewarp as good as Virtual Desktop's SSW plus the game's motion vectors"; research GFFE / ASW 2.0 / FSR 3): spacewarp
+                // v2 (spacewarp_v2.hpp) - one motion per layer, ownership from the rig mask only: the world by the camera (depth unprojected with its
+                // jitter), movers by their motion vectors at the display share, arms/held items by their side's rigid hand step, the body by the play
+                // space's step; forward splat with a depth test, holes from the background only. Same inputs as v1 (p, in); no mask: v1.
+                const auto run_v2=[&](ID3D11RenderTargetView* target_view,const SpacewarpParams& pp)->bool {
+                    if(!rig_mask) {++spacewarp_v2_no_mask;return false;}
+                    if(!sw_v2_) sw_v2_=std::make_unique<SpacewarpV2>(device.Get());
+                    SpacewarpV2Params q{};q.source_tan=pp.source_tan;q.target_tan=pp.target_tan;q.m10=pp.m10;q.m11=pp.m11;q.m=pp.m;q.c=pp.c;
+                    q.jitter={stale_depth_jitter_[eye][0],stale_depth_jitter_[eye][1]};
+                    q.colour_camera=pp.colour_camera;q.colour_m=pp.colour_m;q.colour_tan=pp.colour_tan;
+                    q.rest=pp.rest;q.hand=pp.hand;q.hand_on=pp.hand_on;
+                    for(unsigned side=0;side<2;++side) {q.palm[side]={pp.palm[side][0],pp.palm[side][1],pp.palm[side][2]};
+                        q.tip[side]={pp.weapon[side][3],pp.weapon[side][4],pp.weapon[side][5]};q.tip_on[side]=pp.weapon[side][6]>0;}
+                    for(unsigned side=0;side<2;++side) if((cam.elbow_bits&cam.hand_bits)>>side&1u) {   // the sleeve: hand step at the palm -> play space at the elbow
+                        const auto ec=Si.apply({cam.elbows[side].x,cam.elbows[side].y,cam.elbows[side].z});q.elbow_at[side]={ec[0],ec[1],ec[2],1};}
+                    q.body_on=pp.body_on;q.body_up=pp.body_up;q.body_axis=pp.body_axis;q.legs_on=pp.legs_on;q.leg_point=pp.leg_point;q.leg_step=pp.leg_step;
+                    q.leg_cap=pp.leg_cap;q.legs_local=pp.legs_local;q.torso_on=pp.torso_on;q.torso_step=pp.torso_step;q.torso_rho=pp.torso_rho;
+                    q.torso_pelvis_h=pp.torso_pelvis_h;q.torso_neck_h=pp.torso_neck_h;   // the body rule's steps (v1's fill_body), ownership by the mask
+                    q.world_to_source=pp.world_to_source;q.motion_share=pp.motion_share;q.mover_cap=pp.mover_cap;q.sharp=pp.sharp_resample;q.encode_srgb=pp.encode_srgb;
+                    const SpacewarpV2Inputs v{in.colour,in.depth,in.motion,rig_mask.Get(),in.width,in.height};
+                    if(!sw_v2_->run(context_.Get(),v,q,target_view,width_,height_)) return false;
+                    ++spacewarp_v2_eyes;return true;
+                };
                 if(spacewarp_truth) {   // truth mode: the same frame into an off-screen target, never submitted
                     if(images_[eye].empty() || !images_[eye].at(0).texture) return skip("truth: no eye image");
                     D3D11_TEXTURE2D_DESC td{};images_[eye].at(0).texture->GetDesc(&td);
@@ -3878,7 +3903,7 @@ loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
                     D3D11_RENDER_TARGET_VIEW_DESC rv{};rv.Format=sw_srgb_(td.Format);rv.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
                     p.encode_srgb=rv.Format==sw_typeless_(td.Format);if(p.encode_srgb) rv.Format=td.Format;
                     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
-                    if(FAILED(device->CreateRenderTargetView(sw_truth_target_[eye].Get(),&rv,&rtv)) || !sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_)) return skip("truth: pass refused");
+                    if(FAILED(device->CreateRenderTargetView(sw_truth_target_[eye].Get(),&rv,&rtv)) || !((spacewarp_v2 && run_v2(rtv.Get(),p)) || sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_))) return skip("truth: pass refused");
                     ++spacewarp_truth_frames;
                     if(spacewarp_capture_requested.load()>0 && !afw_capture_dir.empty() && sw_truth_pending_[eye]<0) {
                         wchar_t n[64];swprintf_s(n,L"sw-truth-%02d-e%u-",sw_capture_index_,eye);
@@ -3914,7 +3939,9 @@ loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
                         if(!sw_truth_alt_target_[eye]) {D3D11_TEXTURE2D_DESC k=td;k.Format=sw_typeless_(td.Format);k.Usage=D3D11_USAGE_DEFAULT;k.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
                             k.CPUAccessFlags=0;k.MiscFlags=0;k.MipLevels=1;k.ArraySize=1;if(FAILED(device->CreateTexture2D(&k,nullptr,&sw_truth_alt_target_[eye]))) sw_truth_alt_target_[eye].Reset();}
                         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> artv;
-                        if(sw_truth_alt_target_[eye] && SUCCEEDED(device->CreateRenderTargetView(sw_truth_alt_target_[eye].Get(),&rv,&artv)) && sw_pass_->run(context_.Get(),ina,pa,artv.Get(),width_,height_) &&
+                        const bool alt_v2=spacewarp_v2!=((spacewarp_truth_alt&4096u)!=0);   // v1562: truth alt bit 4096 = v2 on <-> off
+                        if(sw_truth_alt_target_[eye] && SUCCEEDED(device->CreateRenderTargetView(sw_truth_alt_target_[eye].Get(),&rv,&artv)) &&
+                           ((alt_v2 && run_v2(artv.Get(),pa)) || sw_pass_->run(context_.Get(),ina,pa,artv.Get(),width_,height_)) &&
                            sw_truth_pending_[eye]==sw_capture_index_ && sw_truth_frame_==alternate_frame) {
                             wchar_t n[64];swprintf_s(n,L"sw-truth-%02d-e%u-alt",sw_capture_index_,eye);afw_capture_save_(sw_truth_alt_target_[eye].Get(),n);}
                     }
@@ -3935,7 +3962,7 @@ loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
                     p.encode_srgb=rv.Format==td.Format && (td.Format==DXGI_FORMAT_R8G8B8A8_UNORM || td.Format==DXGI_FORMAT_B8G8R8A8_UNORM);  // typed UNORM: encode ourselves
                     if(p.encode_srgb) rv.Format=td.Format;
                     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
-                    if(SUCCEEDED(device->CreateRenderTargetView(target,&rv,&rtv))) drawn=sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_);
+                    if(SUCCEEDED(device->CreateRenderTargetView(target,&rv,&rtv))) drawn=(spacewarp_v2 && run_v2(rtv.Get(),p)) || sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_);
                     if(drawn && eye==0 && spacewarp_capture_requested.load()>0 && !afw_capture_dir.empty()) {  // `spacewarp capture`
                         wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-",sw_capture_index_);
                         afw_capture_save_(sw_colour_[0].Get(),std::wstring(n)+L"real");afw_capture_save_(target,std::wstring(n)+L"generated");

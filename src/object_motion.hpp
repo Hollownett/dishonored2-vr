@@ -1604,7 +1604,7 @@ private:
                     weapon_pass_side_[static_cast<unsigned>(r.side)][pass_index].fetch_add(1,std::memory_order_relaxed);
                     weapon_placed_side_[static_cast<unsigned>(r.side)].fetch_add(1,std::memory_order_relaxed);
                     if(r.alt) weapon_alt_side_[static_cast<unsigned>(r.side)].fetch_add(1,std::memory_order_relaxed);
-                    if(RigMask::paired.load(std::memory_order_relaxed) && !RigMask::draw_is_rig() && !RigMask::draw_is_held()) RigMask::mark_held();   // v1555: the paired mask's held class (253)
+                    if(RigMask::paired.load(std::memory_order_relaxed) && !RigMask::draw_is_rig() && !RigMask::draw_is_held()) {if(r.body) RigMask::mark_body_item();else RigMask::mark_held();}   // v1555: the paired mask's held class (253); v1567: a body item is the body's (255)
                     if(!bind_pool(c,s,*sh,placed,placed_prev,&r)) return false;
                     count(r.eye?fixed_r:fixed_l);
                     return true;

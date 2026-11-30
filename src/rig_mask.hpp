@@ -170,6 +170,14 @@ public:
     // for the one-view (tl_unmapped_c_) joins when the depth it writes is the scene depth this mask is made for. Outcome per mark (status
     // held_marks): [0] replayed (one-view pass), [1] replayed (other pass, v1295), [2] no depth write, [3] another depth target, [4] a rig draw,
     // [5] no one-view scope (no mask this frame / a nested draw).
+    // v1567 (user, headset v1566 spacewarp v2: "hand bubbles tear the body and the mines / grenades / pistol on the belt"): an item the body
+    // carries (a belt or holster item placed on the body side) was marked held (253) and v2 moved it with the nearest hand. In paired mode it
+    // is the body's (255) now: it moves with the body. Status body_items.
+    // v1569 (user, D2 headset: "the weapon on the hip ghosts while walking - only with spacewarp, old and new, not in native stereo"; belt
+    // mines fine): as 255 the body rule gave a holster hanging along the thigh the leg's step. In paired mode a body-carried item is its own
+    // class, 251 (spacewarp v2 layer ITEM: the torso rule, no legs); the RT fallback replay keeps it 255.
+    static void mark_body_item() noexcept {mark_held();if(tl_held_) {tl_held_body_=true;body_items_.fetch_add(1,std::memory_order_relaxed);}}
+    inline static std::atomic<std::uint64_t> body_items_{};inline static thread_local bool tl_held_body_{};
     static void mark_held() noexcept {
         if(tl_rig_) {held_marks_[4].fetch_add(1,std::memory_order_relaxed);return;}
         unsigned outcome=tl_depth_?0u:tl_scoped_?2u:5u;
@@ -523,7 +531,7 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
          <<",\"uploads\":"<<uploads_.load()<<",\"no_upload_yet\":"<<no_upload_.load()<<",\"layout_refused\":"<<layout_refused_.load()
          <<",\"fingerprint\":["<<fp_[0].load()<<','<<fp_[1].load()<<','<<fp_[2].load()<<','<<fp_[3].load()<<','<<static_cast<long long>(fp_first_diff_.load())<<']'
          <<",\"repeats\":"<<ring_repeats_.load()<<",\"late\":"<<ring_late_.load()<<",\"young\":"<<ring_young_.load()<<",\"run\":["<<ring_[0].run.load()<<','<<ring_[1].run.load()<<','<<ring_[2].run.load()<<"]}},\"buffers\":"<<published_buffers_.load()<<",\"rig_draws_last_present\":"<<rig_draws_last_.load()
-         <<",\"held_draws\":"<<held_draws_.load()<<",\"held_marks\":["<<held_marks_[0].load()<<','<<held_marks_[1].load()<<','<<held_marks_[2].load()<<','<<held_marks_[3].load()<<','<<held_marks_[4].load()<<','<<held_marks_[5].load()<<']'<<",\"target\":{\"on\":"<<(target_on.load()?"true":"false")<<",\"draws\":"<<target_draws_.load()
+         <<",\"held_draws\":"<<held_draws_.load()<<",\"body_items\":"<<body_items_.load()<<",\"held_marks\":["<<held_marks_[0].load()<<','<<held_marks_[1].load()<<','<<held_marks_[2].load()<<','<<held_marks_[3].load()<<','<<held_marks_[4].load()<<','<<held_marks_[5].load()<<']'<<",\"target\":{\"on\":"<<(target_on.load()?"true":"false")<<",\"draws\":"<<target_draws_.load()
          <<",\"misses\":"<<target_misses_.load()<<",\"slice_misses\":["<<target_slice_misses_[0].load()<<','<<target_slice_misses_[1].load()<<"],\"zero_draw_renders\":{\"lent\":"<<target_lent_.load()<<",\"empty\":"<<target_empty_.load()<<'}'<<",\"valid_renders\":"<<target_valid_.load()<<",\"invalid_renders\":"<<target_invalid_.load()<<",\"no_retarget\":["<<no_retarget_[0].load()<<','<<no_retarget_[1].load()<<"],\"invalid_by_no_retarget\":"<<invalid_no_retarget_.load()<<",\"no_retarget_draws\":"<<no_retarget_json()<<",\"instanced_not_rig\":"<<not_rig_.load()<<",\"draws_last_render\":"<<target_draws_last_.load()<<'}'<<",\"rig_draws\":"<<rig_draws_.load()<<",\"replays_last_present\":"<<replays_last_.load()<<",\"replays\":"<<replays_.load()
          <<",\"skipped\":{\"no_depth_view\":"<<no_dsv_.load()<<",\"msaa\":"<<msaa_.load()<<"},\"failures\":"<<failures_.load();
         o<<",\"paired\":{\"on\":"<<(paired.load()?"true":"false")<<",\"eye_replays\":["<<eye_replays_total_[0].load()<<','<<eye_replays_total_[1].load()<<"],\"body_published\":"<<(body_published()?"true":"false")<<'}'; // v1555
@@ -557,7 +565,7 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
             nested_=tl_scope_depth_++>0;
             if(nested_) {nested_scopes_.fetch_add(1,std::memory_order_relaxed);return;}
             tl_probe_display_=~0ull;
-            tl_rig_=false;tl_own_=false;tl_held_=false;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_pass_=pass;tl_unmapped_c_=nullptr;tl_scoped_=false;
+            tl_rig_=false;tl_own_=false;tl_held_=false;tl_held_body_=false;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_pass_=pass;tl_unmapped_c_=nullptr;tl_scoped_=false;
             tl_eye_=-1;tl_body_=false;
             if(!c || !enabled.load(std::memory_order_relaxed)) return;
             const std::uintptr_t one_view=view.load(std::memory_order_relaxed);
@@ -589,7 +597,7 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
             }
             c_=nullptr;
         }
-        ~Scope() {--tl_scope_depth_;if(nested_) return;tl_eye_=-1;tl_body_=false;restore_t0();tl_held_view_.Reset();tl_rig_=false;tl_held_=false;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_prepass_=false;tl_unmapped_c_=nullptr;tl_scoped_=false;if(tl_current_) {tl_current_->Release();tl_current_=nullptr;}}
+        ~Scope() {--tl_scope_depth_;if(nested_) return;tl_eye_=-1;tl_body_=false;restore_t0();tl_held_view_.Reset();tl_rig_=false;tl_held_=false;tl_held_body_=false;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_prepass_=false;tl_unmapped_c_=nullptr;tl_scoped_=false;if(tl_current_) {tl_current_->Release();tl_current_=nullptr;}}
         void restore_t0() noexcept {
             if(!tl_saved_set_ || !c_) return;
             c_->VSSetShaderResources(tl_saved_slot_,1,&tl_saved_t0_);if(tl_saved_t0_) tl_saved_t0_->Release();
@@ -1096,7 +1104,7 @@ private:
                 if(device && device_!=device) new_device(device);
                 ready=device && uav_ready(device);
                 if(ready && dd.SampleDesc.Count==1 && dd.Width && prepare(device,depth,dd,created) && target_.keys) {
-                    mask_uav=target_.mask_uav;key_uav=target_.key_uav;ps=uav_.mask[tl_held_?(tl_no_target_?3:2):(tl_own_ || (tl_body_ && paired.load(std::memory_order_relaxed)))?1:0];slice_ps=uav_.slice[tl_held_?1:0];   // v1555: class 1 (255) = body in paired mode
+                    mask_uav=target_.mask_uav;key_uav=target_.key_uav;ps=uav_.mask[paired.load(std::memory_order_relaxed)?(tl_held_body_?3:tl_held_?2:(tl_own_ || tl_body_)?1:0):(tl_held_?(tl_no_target_?3:2):tl_own_?1:0)];slice_ps=uav_.slice[tl_held_?1:0];   // v1569: paired: 251 = a body-carried item, 253 = every held thing;   // v1555: class 1 (255) = body in paired mode
                     equal=equal_;off=uav_.off;none=uav_.none;
                 }
             } catch(...) {}
@@ -1166,7 +1174,7 @@ private:
                 ID3D11Device* device{};c->GetDevice(&device);bool created=false;
                 try {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if(device && dd.Width && prepare(device,depth,dd,created)) {rig=target_.rtv.Get();rig->AddRef();ps=tl_held_?ps_held_:(tl_own_ || (tl_body_ && paired.load(std::memory_order_relaxed)))?ps_own_:ps_;equal=equal_;opaque=blend_;   // v1555: own (255) = body in paired mode
+                    if(device && dd.Width && prepare(device,depth,dd,created)) {rig=target_.rtv.Get();rig->AddRef();ps=tl_held_body_?ps_own_:tl_held_?ps_held_:(tl_own_ || (tl_body_ && paired.load(std::memory_order_relaxed)))?ps_own_:ps_;equal=equal_;opaque=blend_;   // v1555: own (255) = body in paired mode
                         trg_rtv=target_.trg_rtv;trg_dsv=target_.trg_dsv;trg_ps=tl_held_?ps_target_held_:ps_target_rig_;nearest=nearest_;}
                 } catch(...) {}
                 if(device) device->Release();
