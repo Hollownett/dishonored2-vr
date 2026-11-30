@@ -14,7 +14,7 @@ One launcher file installs it next to your Steam copy of the game; nothing from 
   <a href="#controls">Controls</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
   <a href="docs/PERFORMANCE.md">Performance</a> ·
-  <a href="docs/VR-v1123-RELEASE.md">What's new</a>
+  <a href="docs/VR-v1570-RELEASE.md">What's new</a>
 </p>
 
 <p align="center">
@@ -76,19 +76,20 @@ Features
   <img src="docs/images/readme/sword-guard-charge.jpg" alt="A guard charges while the sword is held up" width="32%">
 </p>
 
-Death of the Outsider (in development)
---------------------------------------
+Death of the Outsider (preview)
+-------------------------------
 
-The same mod is being ported to **Dishonored: Death of the Outsider** from this repository: a generator translates the
-Dishonored 2 build to the Outsider's executable, and the launcher has an **OUTSIDER** tab. It is one mod: both games share
-the same sources and features, and another game build can be added as a new port target. Stereo gameplay with head
-tracking, hand aim, Billie's tracked hands and her full body run in simulation; it is not in a release yet and has not
-been tried in a headset. Design, plan and status: [docs/DOTO-VR.md](docs/DOTO-VR.md).
+The mod also runs **Dishonored: Death of the Outsider**, as a preview since release v1570: the launcher's **OUTSIDER** tab
+installs and starts it. It is one mod: a generator translates the Dishonored 2 build to the Outsider's executable, so both
+games share the same sources and features. It has been played in a headset: Billie's tracked hands and body, her powers
+(Displace, Foresight, Semblance, Void Strike), the Voltaic Gun on both forearms and the Hook Mine. Not every mission and
+side quest has been played through in VR yet. Design, plan and status: [docs/DOTO-VR.md](docs/DOTO-VR.md).
 
 What you need
 -------------
 
-- **Windows 10 or 11**, 64-bit, and **Dishonored 2 on Steam**, installed and updated.
+- **Windows 10 or 11**, 64-bit, and **Dishonored 2 on Steam**, installed and updated (and/or **Dishonored: Death of the
+  Outsider** on Steam for the preview).
 - A **PC VR headset with an OpenXR runtime**. Played and tuned on Meta Quest 3 through **Virtual Desktop** (VDXR); SteamVR
   and Steam Link work too. Any OpenXR headset should; the mod reads its views and sizes from the runtime.
 - **SteamVR installed**, even with Virtual Desktop: the mod loads the OpenXR loader from SteamVR's folder.
@@ -214,7 +215,7 @@ use the game's own rules rather than scripted stand-ins. Everything else goes th
 
 **Read more:** [development history](docs/DEVELOPMENT.md) ·
 [playing notes](docs/PLAYING.md) · [controls design](docs/VR-CONTROLS-DESIGN.md) ·
-[performance plan](docs/ENGINE-PERF-PLAN.md) · [release notes](docs/VR-v1123-RELEASE.md)
+[performance plan](docs/ENGINE-PERF-PLAN.md) · [release notes](docs/VR-v1570-RELEASE.md)
 
 Contributing
 ------------
