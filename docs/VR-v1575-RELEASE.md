@@ -51,7 +51,6 @@ Dishonored 2 **v1575** and Death of the Outsider **v145880**. Everything below i
   - On SteamVR it can cause short freezes now and then. If it does, set Spacewarp to Off, or try Performance mode (AFW) instead.
   - When VR starts, you may see a flat screen or two black screens for a few seconds. Wait: VR starts by itself.
   - Turn off other frame generation: Virtual Desktop's Synchronous Spacewarp, Meta's ASW, SteamVR's Motion Smoothing.
-- **A crash was reported in the Dishonored 2 tutorial** after the chain climb. If it happens to you, turn on **Save diagnostic logs** in the launcher, play to the crash and send the log zip.
 - **Grip and trigger:** sometimes the game ignores the first grip press. Press again.
 - **Voltaic Gun (Death of the Outsider):** the gun or its bolt can sometimes be drawn in the wrong place, or show the wrong bolt type.
 - Glass objects can look doubled while you move with Spacewarp on.
