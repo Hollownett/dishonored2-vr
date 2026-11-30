@@ -287,6 +287,7 @@ class OfferedChokeGrip {
     // refused_: the victim offered when this squeeze became `other`; pressed_npc_: the NPC that press was on (0: not on an NPC); choked_: the victim this
     // owner last chose (a running game choke it may take back on a new press)
     std::uint32_t victim_{},refused_{},pressed_npc_{},choked_{};
+    bool pressed_free_{};   // v1573: the press had no Use target and no NPC (a hand closing on the way to the neck)
     std::uint64_t epoch_{};
 public:
     struct Result {bool consume_use{},rb{};};
@@ -309,17 +310,21 @@ public:
     //  3. Combat, click then press again: the click started the game's choke and let go; the game offers nobody already in its choke, so the new press
     //     found no offer. A ready press takes the running choke (active_victim, same spawn ids as the offer) only if this owner chose that victim before.
     // occupied blocks every case; a finished or dropped choke (drain) never restarts on the same squeeze.
+    // v1573 (user, headset v1572: "even when I have the game indicator to choke, it is not applying my grip ... it should be applied from my
+    // intention"): a hand that closes while reaching for the neck, before the game offers the choke, pressed on nothing (press_free: no Use
+    // target, no NPC). Such a still-held squeeze now takes the offer that appears; a crank, door, lever or loot press (a Use target) and a
+    // weapon's squeeze (occupied / refused) still never become a choke.
     Result update(bool use,bool started,bool held,bool allowed,std::uint64_t epoch,
-        std::uint32_t offered_victim,std::uint32_t active_victim,bool occupied,bool trigger_held=false,std::uint32_t press_npc=0) noexcept {
+        std::uint32_t offered_victim,std::uint32_t active_victim,bool occupied,bool trigger_held=false,std::uint32_t press_npc=0,bool press_free=false) noexcept {
         if(epoch_!=epoch || !allowed || !epoch) {role_=Role::drain;victim_=0;}
         if(epoch_!=epoch || !epoch) choked_=0;
         epoch_=epoch;
-        if(!use && !held && !trigger_held) {role_=Role::ready;victim_=refused_=pressed_npc_=0;return {};}
+        if(!use && !held && !trigger_held) {role_=Role::ready;victim_=refused_=pressed_npc_=0;pressed_free_=false;return {};}
         const std::uint32_t entry=role_==Role::ready?(offered_victim?offered_victim:active_victim && active_victim==choked_?active_victim:0u):
-            role_==Role::other && offered_victim && offered_victim!=refused_ && offered_victim==pressed_npc_?offered_victim:0u;
+            role_==Role::other && offered_victim && offered_victim!=refused_ && (offered_victim==pressed_npc_ || pressed_free_)?offered_victim:0u;
         if((role_==Role::ready || entry) && use && started) {
             if(allowed && epoch && held && !occupied && entry) {role_=Role::choke;victim_=choked_=entry;}
-            else if(role_==Role::ready) {role_=Role::other;refused_=offered_victim;pressed_npc_=press_npc;}
+            else if(role_==Role::ready) {role_=Role::other;refused_=offered_victim;pressed_npc_=press_npc;pressed_free_=press_free && !press_npc && !occupied;}
         }
         if(role_!=Role::choke) return {role_==Role::drain,false};
         if(!held || !use || occupied || (offered_victim!=victim_ && active_victim!=victim_)) {
@@ -330,6 +335,15 @@ public:
 };
 // Which hand's grip is the choke (v639: the free one): the sword's own hand, or its other one while the sword holds the first and no gun the other.
 inline constexpr unsigned choke_hand(unsigned sword_hand,bool sword_owns,bool gun_owns) noexcept {return sword_owns && !gun_owns?sword_hand^1u:sword_hand;}
+// v1574 (user, headset v1573: "grip still ignored for some hand ... ignored for right, not for left"): only choke_hand's grip was ever read, so the
+// other free hand's squeeze did nothing. Now a free hand (no sword in the sword hand, no gun in the other) that is squeezed while the default choke
+// hand is not becomes the choke hand; both or neither squeezed keeps the default. The caller never switches under a running choke press.
+inline constexpr unsigned choke_hand_squeezed(unsigned sword_hand,bool sword_owns,bool gun_owns,bool squeezed0,bool squeezed1) noexcept {
+    const unsigned d=choke_hand(sword_hand,sword_owns,gun_owns),o=d^1u;
+    const bool o_free=o==sword_hand?!sword_owns:!gun_owns;
+    const bool sq[2]{squeezed0,squeezed1};
+    return o_free && sq[o] && !sq[d]?o:d;
+}
 // A squeeze that holds a weapon (the sword's hold-to-hold fist, the gun hand's gun or gadget, a mod-owned copy) or that another gesture took (holster,
 // temple, shoulder dock) is spoken for: a choke offer that appears while it is squeezed is no press. v698/v793 let a squeezed choke-hand grip take
 // every offer; with a gun in the other hand the sword hand is the choke hand (above), so the blade's own squeeze chose each unaware guard before the

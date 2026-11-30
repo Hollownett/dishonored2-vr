@@ -69,10 +69,12 @@ Things to know:
 - **Runtimes:** smoothest with Virtual Desktop's own runtime (VDXR). On SteamVR (since v1457) the frames in between go out on
   time as well. Meta Link works.
 
-### Performance mode (Off / On built-in warp / On AFW)
+### Performance mode (Off / On AFW)
 
-The game draws one eye per frame, alternating, and the mod rebuilds the other eye from its last image. **Built-in warp** is the
-mod's own; **AFW** is VR Stereo Hub's open-source rebuild (added by Indurhra) and needs an FSR or DLSS anti-aliasing mode.
+An alternative to Spacewarp. The game draws one eye per frame, alternating, and the other eye is rebuilt with **AFW**
+(alternate frame warping), VR Stereo Hub's open-source warp, added by Indurhra. It rebuilds that eye from the fresh eye and its
+own last image, so arms and hands stay steady in motion; the image is slightly softer. Since v1575 it is the launcher's only
+performance mode: the mod's older built-in warp is no longer offered, and a saved built-in setting opens as AFW.
 
 - It saved about a third of the frame time in one headset test.
 - Moving hands and objects can shimmer or show doubled in one eye.

@@ -14,7 +14,7 @@ One launcher file installs it next to your Steam copy of the game; nothing from 
   <a href="#controls">Controls</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
   <a href="docs/PERFORMANCE.md">Performance</a> ·
-  <a href="docs/VR-v1570-RELEASE.md">What's new</a>
+  <a href="docs/VR-v1575-RELEASE.md">What's new</a>
 </p>
 
 <p align="center">
@@ -116,7 +116,8 @@ Install and play
 - **Settings**: resolution and render scale, anti-aliasing and upscaler, sharpening, HUD size, turning, monitor view,
   cutscene mode. The same page is in the game: pause menu > **VR Settings**.
 - **Features**: optional switches such as Quest button labels and **Save diagnostic logs**. **Performance mode** (one eye
-  per frame for more fps; it can show some visual artifacts) is in the main **Settings**, next to anti-aliasing.
+  per frame, the other rebuilt with AFW: an alternative to Spacewarp; it can show some visual artifacts) is in the main
+  **Settings**, next to anti-aliasing.
   Logging is **off by default**; nothing is written to disk while you play unless you turn it on for a bug report.
 - **Stop VR** ends the session; quitting the game does too.
 
@@ -215,7 +216,7 @@ use the game's own rules rather than scripted stand-ins. Everything else goes th
 
 **Read more:** [development history](docs/DEVELOPMENT.md) ·
 [playing notes](docs/PLAYING.md) · [controls design](docs/VR-CONTROLS-DESIGN.md) ·
-[performance plan](docs/ENGINE-PERF-PLAN.md) · [release notes](docs/VR-v1570-RELEASE.md)
+[performance plan](docs/ENGINE-PERF-PLAN.md) · [release notes](docs/VR-v1575-RELEASE.md)
 
 Contributing
 ------------

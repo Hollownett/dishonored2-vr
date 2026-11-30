@@ -61,6 +61,21 @@ class NativeTurning {
     std::mutex log_mutex_;
     std::ofstream log_;
     static double angle_error(double a,double b) {return std::abs(std::remainder(a-b,6.283185307179586));}
+    // 2026-11-30 (user: with spacewarp the smooth turn is not smooth): the game advances in whole 1/120 s ticks, so at 45 fps its dt is
+    // 2 or 3 ticks (16.7 / 25 ms) for frames shown every 22.2 ms; turning by that dt made the turn speed pulse per frame, and spacewarp
+    // extrapolated the uneven steps. The turn now advances by the real time since the previous step call (the same total), falling back
+    // to the game's dt after a pause or hitch (> 0.1 s). Knob build/turn-game-time = old.
+    LARGE_INTEGER turn_qpc_{};
+    double turn_seconds(float game_dt) noexcept {
+        LARGE_INTEGER now{},freq{};QueryPerformanceCounter(&now);QueryPerformanceFrequency(&freq);
+        const double gap=turn_qpc_.QuadPart?double(now.QuadPart-turn_qpc_.QuadPart)/double(freq.QuadPart):-1;
+        turn_qpc_=now;
+        if(turn_game_time || !(gap>=0 && gap<=.1)) return game_dt;
+        return std::max(gap,1e-6);
+    }
+public:
+    inline static bool turn_game_time{};
+private:
     bool ready(const NativePlayerCamera& s) const {
         return !s.authored_view() &&
             std::abs(s.look[1])<.001f && std::abs(s.physics_yaw_velocity)<.001f && std::abs(s.physics_yaw_impulse)<.001f;
@@ -96,7 +111,7 @@ class NativeTurning {
         log_.flush();
     }
     void invoke(void* delegate,std::uint32_t dt_bits,std::uint32_t body_id,void* a,void* b,void* c,UINT64 call) {
-        float dt{};std::memcpy(&dt,&dt_bits,4);
+        float dt{};std::memcpy(&dt,&dt_bits,4);const double step_s=turn_seconds(dt);
         std::optional<TurnControl::Request> request;
         std::optional<NativePlayerCamera> before;
         std::unique_lock<std::mutex> feedback_lock;
@@ -117,10 +132,10 @@ class NativeTurning {
                     ready_tick_.store(usable?now:0,std::memory_order_release);
                     // Carry only skipped simulation time, never replay a delta.
                     if(feedback_.pending()) {
-                        if(usable) deferred_dt_+=dt;
+                        if(usable) deferred_dt_+=step_s;
                         else {feedback_.cancel();deferred_dt_=0;control_.suspend();}
                     } else {
-                        turn_dt=double(dt)+deferred_dt_;deferred_dt_=0;
+                        turn_dt=step_s+deferred_dt_;deferred_dt_=0;
                         request=control_.consume(turn_dt,usable,now,epoch_.load(std::memory_order_acquire),call);
                         physical_delta=head_follow_.delta(dt,usable,now);
                         if(physical_delta) {

@@ -2488,7 +2488,7 @@ public:
     std::string spacewarp_brief_json() const {
         std::ostringstream o;
         o<<"{\"enabled\":"<<(spacewarp_enabled?"true":"false")<<",\"always\":"<<(spacewarp_always?"true":"false")<<",\"k\":"<<pacer_.k
-         <<",\"truth\":{\"on\":"<<(spacewarp_truth?"true":"false")<<",\"frames\":"<<spacewarp_truth_frames<<",\"saved\":"<<spacewarp_truth_saved<<",\"missed\":"<<spacewarp_truth_missed<<",\"irregular\":"<<spacewarp_truth_irregular<<"}"<<",\"loco_newest\":"<<spacewarp_loco_newest_n<<",\"elbow_eyes\":["<<spacewarp_elbow_eyes[0]<<","<<spacewarp_elbow_eyes[1]<<"]"
+         <<",\"truth\":{\"on\":"<<(spacewarp_truth?"true":"false")<<",\"frames\":"<<spacewarp_truth_frames<<",\"saved\":"<<spacewarp_truth_saved<<",\"missed\":"<<spacewarp_truth_missed<<",\"irregular\":"<<spacewarp_truth_irregular<<"}"<<",\"loco_newest\":"<<spacewarp_loco_newest_n<<",\"turn_display\":"<<spacewarp_turn_display_n<<",\"elbow_eyes\":["<<spacewarp_elbow_eyes[0]<<","<<spacewarp_elbow_eyes[1]<<"]"
          <<",\"work_ms_p50\":"<<(static_cast<double>(pacer_.work_median())/1e6)<<",\"locks\":"<<pacer_.locks<<",\"unlocks\":"<<pacer_.unlocks
          <<",\"generated\":"<<spacewarp_generated<<",\"submitted\":"<<spacewarp_submitted<<",\"late\":"<<spacewarp_late
          <<",\"unusable\":"<<spacewarp_unusable<<",\"failures\":"<<spacewarp_failures<<",\"skip\":\""<<spacewarp_skip
@@ -2659,7 +2659,8 @@ public:
     // the arm and hand: the drawn hand trails its controller through the IK and smoothing, and generated frames moved it by the controller's
     // step): every tracked hand takes its drawn grip's own step since the previous real frame (build/spacewarp-drawn-all; A/B in the truth runs)
     bool spacewarp_arm_segments{};std::array<std::uint64_t,2> spacewarp_elbow_eyes{};   // 2026-11-29 (arm segments): opt-in, build/spacewarp-arm-segments (truth t4: no gain)
-    bool spacewarp_loco_newest{false};std::uint64_t spacewarp_loco_newest_n{};   // 2026-11-29 (locomotion); build/spacewarp-loco-average = off
+    bool spacewarp_loco_newest{false};std::uint64_t spacewarp_loco_newest_n{};
+    bool spacewarp_turn_display{true};std::uint64_t spacewarp_turn_display_n{};   // v1573: turn share by display time (build/turn-game-time = off)   // 2026-11-29 (locomotion); build/spacewarp-loco-average = off
     // 2026-11-29 (game clock, game_clock.hpp): locomotion, movers and legs step in GAME time; target 0 auto (truth mode: the next real frame's
     // whole ticks, else the smooth timeline), 1 smooth, 2 whole ticks. spacewarp_trace: sw-trace.csv, one row a real frame (eye 0).
     // 2026-11-29 (Fable 5.2; per-frame traces: the drawn hand's next step is predicted better by the controller's located step in DOTO
@@ -3449,7 +3450,10 @@ public:
                 const SwPlay* old=nullptr;SwRigid newer=O;bool cut=false;
                 for(unsigned k=0;k<3 && hist[k].valid && hist[k].frame+1+k==alternate_frame;++k) {
                     const auto step=newer*hist[k].O.inverse();
-                    if(step.step()>=.5 || step.angle()>=25*3.14159265358979/180) {cut=true;spacewarp_cut_m=step.step();spacewarp_cut_deg=step.angle()*180/3.14159265358979;break;}
+                    // v1575 (user, v1574: smooth turn "still not as smooth as head turn"): the jump is measured at the camera, not at the world
+                    // origin; before, a smooth-turn step far from the map origin (3 degrees at 30 m = 1.6 m) was a cut on nearly every frame, so
+                    // generated frames got no locomotion or turn at all (the turn shown at the real frame rate).
+                    if(step.step_at(S.t)>=.5 || step.angle()>=25*3.14159265358979/180) {cut=true;spacewarp_cut_m=step.step_at(S.t);spacewarp_cut_deg=step.angle()*180/3.14159265358979;break;}
                     newer=hist[k].O;old=&hist[k];
                 }
                 if(cut) {++spacewarp_cuts;for(auto& h:hist) h={};old=nullptr;}
@@ -3461,7 +3465,7 @@ public:
                 if(spacewarp_loco_newest && old && old!=&hist[0] && hist[0].valid && hist[0].frame+1==alternate_frame && display>hist[0].time && display>old->time) {
                     const double dt0=static_cast<double>(display-hist[0].time),dta=static_cast<double>(display-old->time);
                     const SwRigid s0=O*hist[0].O.inverse(),sa=O*old->O.inverse();
-                    const double v0=s0.step()/dt0,va=sa.step()/dta,w0=s0.angle()/dt0,wa=sa.angle()/dta;
+                    const double v0=s0.step_at(S.t)/dt0,va=sa.step_at(S.t)/dta,w0=s0.angle()/dt0,wa=sa.angle()/dta;
                     if(std::abs(v0-va)>.3*std::max(va,1e-9) || std::abs(w0-wa)>.3*std::max(wa,1e-9)) {
                         locomotion=s0.power(std::clamp(static_cast<double>(slot_time-display)/dt0,0.,1.));++spacewarp_loco_newest_n;}
                 }
@@ -3498,6 +3502,16 @@ public:
                     if(whole_ticks && spacewarp_clock_now.valid && spacewarp_clock_now.game>cam.clock.game+1e-6 && spacewarp_clock_now.game-cam.clock.game<.11)
                         {game_ahead=spacewarp_clock_now.game-cam.clock.game;++spacewarp_clock_ahead_n;}
 loco_clock=loco_clock.power(std::clamp(game_ahead/game_span,0.,2.));}
+                // 2026-11-30 v1573 (user, v1572 headset: smooth turn "still jagged, should be smooth at 90 Hz"): since v1571 the stick turn
+                // advances by REAL time (native_turning.hpp turn_seconds), so its share of a generated slot is the display lead over this eye's
+                // newest real step, not game_ahead / game_span (16.7 or 25 ms of game time per 22.2 ms frame put the in-between yaw 0.67-1.33 of
+                // the way: a 45 Hz wobble). The play-space step is split at the camera (the turn's pivot to within the body offset): its rotation
+                // from the newest step x the display share, the rest (walking) stays on the game clock. build/turn-game-time: both as before.
+                if(clock_ok && spacewarp_turn_display && hist[0].valid && hist[0].frame+1==alternate_frame && display>hist[0].time) {
+                    const SwRigid s0=O*hist[0].O.inverse();
+                    const double a=std::clamp(static_cast<double>(slot_time-display)/static_cast<double>(display-hist[0].time),0.,1.);
+                    loco_clock=sw_turn_split(loco_clock,s0.power(a),S.t);++spacewarp_turn_display_n;
+                }
                 const bool clock_used=clock_ok && spacewarp_loco_clock;
                 if(clock_used) {locomotion=loco_clock;++spacewarp_loco_clock_n;spacewarp_loco_ahead_ms=game_ahead*1000;spacewarp_loco_span_ms=game_span*1000;spacewarp_loco_ticks=cam.clock.ticks;}
                 for(unsigned k=3;k>0;--k) hist[k]=hist[k-1];

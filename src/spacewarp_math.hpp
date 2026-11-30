@@ -36,6 +36,9 @@ struct SwRigid {  // P' = r * P + t (r row-major)
     }
     double angle() const {return std::acos(std::clamp((r[0]+r[4]+r[8]-1)/2,-1.,1.));}
     double step() const {return std::sqrt(t[0]*t[0]+t[1]*t[1]+t[2]*t[2]);}
+    // v1575: how far this motion moves the point c (a world-side step's translation alone is its move of the WORLD ORIGIN: a 3 degree
+    // turn 30 m from the origin read as a 1.6 m jump)
+    double step_at(const std::array<double,3>& c) const {const auto p=apply(c);return std::sqrt((p[0]-c[0])*(p[0]-c[0])+(p[1]-c[1])*(p[1]-c[1])+(p[2]-c[2])*(p[2]-c[2]));}
     // a share of this motion: the rotation's angle times a about the same axis, the translation times a (small steps: within a few mm of
     // the screw motion)
     SwRigid power(double a) const {
@@ -71,6 +74,13 @@ inline XrPosef sw_to_pose(const SwRigid& m) {
 inline SwRigid sw_from_world_camera(const std::array<double,3>& position,const std::array<std::array<double,3>,3>& rows) {
     SwRigid r;const auto& f=rows[0];const auto& l=rows[1];const auto& u=rows[2];
     r.r={-l[0],u[0],-f[0], -l[1],u[1],-f[1], -l[2],u[2],-f[2]};r.t=position;return r;
+}
+// v1573: `walk`'s rotation replaced by `turn`'s, both taken about the pivot c (world): the result turns as `turn` about c and keeps the
+// translation `walk` has beyond its own rotation about c (the walking part, at walk's share).
+inline SwRigid sw_turn_split(const SwRigid& walk,const SwRigid& turn,const std::array<double,3>& c) {
+    SwRigid o=turn;
+    for(int i=0;i<3;++i) {o.t[i]=walk.t[i];for(int k=0;k<3;++k) o.t[i]+=(walk.r[i*3+k]-turn.r[i*3+k])*c[k];}
+    return o;
 }
 struct SpacewarpEyeMotion {SwRigid target;SwRigid hand[2];SwRigid rest;};
 // S: the source camera (world-from-camera); V: its tracked view; dO_share: the play space's motion to apply (world); dV, dG[2]: the

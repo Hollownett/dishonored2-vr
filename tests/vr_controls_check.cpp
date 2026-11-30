@@ -204,6 +204,18 @@ int main() {
         require(!update(true,true,true,0,123,true).rb,"press again: occupied still blocks");
         {d2vr::OfferedChokeGrip fresh;fresh.update(false,false,false,true,1,0,0,false);
          require(!fresh.update(true,true,true,true,1,0,77,false).rb,"a running choke this owner never chose is not taken");}
+        // v1574: either free hand chokes
+        require(d2vr::choke_hand_squeezed(1,false,false,true,false)==0,"empty hands: the left squeeze is the choke hand");
+        require(d2vr::choke_hand_squeezed(1,false,false,false,true)==1 && d2vr::choke_hand_squeezed(1,false,false,true,true)==1,"right squeeze or both: right");
+        require(d2vr::choke_hand_squeezed(1,true,false,false,true)==0,"sword in the right: the right squeeze holds the sword, the left stays the choke hand");
+        require(d2vr::choke_hand_squeezed(1,false,true,true,false)==1,"gun in the left: the left squeeze is no choke hand");
+        // v1573: the hand closed on nothing while reaching (no Use target, no NPC); the offer that appears takes the still-held squeeze
+        {d2vr::OfferedChokeGrip reach;reach.update(false,false,false,true,1,0,0,false);
+         require(!reach.update(true,true,true,true,1,0,0,false,false,0,true).rb,"closing in the air: no offer yet, no RB");
+         require(reach.update(true,true,true,true,1,123,0,false,false,0,true).rb,"closing in the air: the later offer chokes");
+         reach.update(false,false,false,true,1,0,0,false);
+         require(!reach.update(true,true,true,true,1,0,0,true,false,0,true).rb && !reach.update(true,true,true,true,1,123,0,false,false,0,true).rb,
+             "a weapon's squeeze (occupied at the press) never chokes");}
     }
     {   // The choke goes to the free hand, and a squeeze that holds a weapon is no choke press (user, headset v891: "when I tried a stealth kill from behind
         // with the sword, I often got a choke instead"). With a crossbow in the left hand the sword hand is the choke hand, and v698/v793 let any squeezed
