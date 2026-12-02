@@ -220,8 +220,8 @@ public static class FrameGen
         var aaOk = aa is null or (>= 2 and <= 8);
         var rt = runtime ?? "";
         var vd = rt.Contains("vdxr", StringComparison.OrdinalIgnoreCase) || rt.Contains("VirtualDesktop", StringComparison.OrdinalIgnoreCase) || rt.Contains("Virtual Desktop", StringComparison.OrdinalIgnoreCase);
-        var off90 = lastHz is double hz && Math.Abs(hz - 90) > 2;
-        var fix = (off90 ? $"Your last VR session ran at {lastHz:0} Hz. " : "") + RefreshAdvice + " " +
+        var off90 = always && lastHz is double hz && Math.Abs(hz - 90) > 2;   // v1588: Auto (adaptive) works at any refresh rate
+        var fix = (off90 ? $"Your last VR session ran at {lastHz:0} Hz. " : "") + (always ? RefreshAdvice + " " : "") +
                   (vd ? "Virtual Desktop: set Synchronous Spacewarp to Disabled (headset app > Settings > Streaming). " : "") +
                   "Only one frame generation may run: also keep Virtual Desktop's SSW, Meta ASW, NVIDIA Smooth Motion and Lossless Scaling off " +
                   "(the launcher turns SteamVR's Motion Smoothing off for Dishonored 2 itself). Spacewarp works only with an FSR or DLSS anti-aliasing mode.";
@@ -250,7 +250,7 @@ public static class FrameGen
 
     /// <summary>v1439: why 90 Hz, and where each runtime sets it.</summary>
     public const string RefreshAdvice =
-        "Set the headset to 90 Hz: Spacewarp renders every second frame, so the game needs 45 fps at 90 Hz (60 at 120 Hz; 72 Hz leaves " +
+        "With Spacewarp Always (half rate) set the headset to 90 Hz: the game renders every second frame, so it needs 45 fps at 90 Hz (60 at 120 Hz; 72 Hz leaves " +
         "longer gaps to fill). Virtual Desktop: Settings > Streaming > Frame rate. Meta Link: Meta Quest Link app > Devices > Graphics " +
         "Preferences > Refresh rate. SteamVR: Settings > Video > Refresh rate.";
 

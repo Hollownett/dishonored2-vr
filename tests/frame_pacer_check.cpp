@@ -93,6 +93,22 @@ FlipFlop run_flipflop(double heavy_ms,double light_ms,double half_s,double total
 } // namespace
 
 int main() {
+    {   // v1584: one short period (SteamVR's start-up switch) does not become the base; 16 in a row do; a wrong first period is left
+        d2vr::FramePacer p;std::int64_t t=1'000'000'000;
+        const auto feed=[&](std::int64_t period,int n) {for(int i=0;i<n;++i) {t+=period;p.update(t,0,t+period,period,true);}};
+        feed(11'111'111,5);feed(8'333'333,1);feed(11'111'111,20);
+        if(p.base!=11'111'111) {std::printf("FAIL one short period became the base: %lld\n",static_cast<long long>(p.base));return 1;}
+        feed(8'333'333,16);if(p.base!=8'333'333) {std::printf("FAIL 16 periods in a row of a new rate: base %lld\n",static_cast<long long>(p.base));return 1;}
+        d2vr::FramePacer q;t=1'000'000'000;std::swap(p,q);feed(8'333'333,1);feed(11'111'111,16);
+        if(p.base!=11'111'111) {std::printf("FAIL a wrong first period stays: base %lld\n",static_cast<long long>(p.base));return 1;}
+        // v1585: SteamVR's throttled periods are no rate switch (90 Hz: 33.3 ms in a menu; 120 Hz: 16.7 ms); a throttled first period is left
+        feed(33'333'333,40);if(p.base!=11'111'111) {std::printf("FAIL a throttled 33 ms became the base: %lld\n",static_cast<long long>(p.base));return 1;}
+        feed(8'333'333,16);feed(16'666'667,40);feed(11'111'111,16);feed(16'666'667,40);if(p.base!=11'111'111) {std::printf("FAIL 16.7 ms at 90 Hz became the base: %lld\n",static_cast<long long>(p.base));return 1;}feed(8'333'333,16);if(p.base!=8'333'333) {std::printf("FAIL 2x of 120 Hz became the base: %lld\n",static_cast<long long>(p.base));return 1;}
+        feed(13'888'889,16);if(p.base!=13'888'889) {std::printf("FAIL 120 -> 72 Hz switch: base %lld\n",static_cast<long long>(p.base));return 1;}
+        d2vr::FramePacer z;std::swap(p,z);t=1'000'000'000;feed(22'222'222,1);feed(11'111'111,16);
+        if(p.base!=11'111'111) {std::printf("FAIL a throttled first period stays: base %lld\n",static_cast<long long>(p.base));return 1;}
+    }
+
     const auto free=run(18,3,3'700'000,false);
     std::printf("free-running 18+-3 ms: steps 1/2/3 = %.2f/%.2f/%.2f\n",free.s1,free.s2,free.s3);
     for(std::int64_t phase=0;phase<11'111'111;phase+=1'111'111) {

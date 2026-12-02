@@ -205,10 +205,23 @@ uint HandSide(float3 P) {
     if(on1) return HAND1;
     return BODY;
 }
+// 2026-12-02 (user, VD: "a thin white line" with a sword close to the hand): the rig mask's depth-epsilon test misses silhouette texels; such a
+// rim stayed with the world while the arm or held thing moved: a thin line of it left behind. A texel the mask left out takes the value of a
+// neighbour (8) that is a hand, arm or held texel at its depth (5 % + 1 cm): the rig's own rim, never a surface behind it.
+uint RigAt(uint2 t) {
+    const uint k=rigTex[t]; if(k!=0u || depthTex[t]<=1e-7) return k;
+    const float a=Ahead(depthTex[t]); uint best=0u;
+    [unroll] for(int i=0;i<8;++i) {
+        const int2 n=int2(t)+DIRS[i]; if(any(n<0) || any(n>=int2(grid.xy))) continue;
+        const uint kn=rigTex[uint2(n)]; if(kn<252u || kn==255u) continue;
+        const float an=Ahead(depthTex[uint2(n)]); if(abs(an-a)<=.05*an+.01) best=max(best,kn);
+    }
+    return best;
+}
 uint ClassifyLayer(uint2 t) {
     if(depthTex[t]<=1e-7) return SKY;
     if(flags.z!=0u) {
-        const uint k=rigTex[t]; if(k==255u) return BODY;
+        const uint k=RigAt(t); if(k==255u) return BODY;
         if(k==251u) return ITEM;   // round 7: an item the body carries (belt, holster): the torso's step, never a hand's
         if(k>=252u) {
             const uint s=HandSide(SourcePoint(t));   // an arm texel of a hand with a drawn elbow: the palm-to-elbow blend
@@ -328,7 +341,7 @@ bool Land(uint2 t,out uint2 cell,out uint bits) {
     if(L==SKY) {q=MulMT(Ray(srcTan,TexelUv(t))); bits=1u;}
     else {   // round 6 (headset: hand "bubbles" in the body): within ~1-3 % of depth a hand or arm wins over a held part, that over the body,
              // that over the world (a priority as a depth bias on the splat key; a hand pressed on the coat stays whole)
-        float pr=1; if(flags.z!=0u) {const uint k=rigTex[t]; pr=k==254u || k==252u?1.03:k==253u?1.02:k==255u || k==251u?1.01:1;}
+        float pr=1; if(flags.z!=0u) {const uint k=RigAt(t); pr=k==254u || k==252u?1.03:k==253u?1.02:k==255u || k==251u?1.01:1;}
         q=MulMT(Forward(L,t,SourcePoint(t))-C.xyz); bits=asuint(pr/max(-q.z,1e-6));
     }
     float2 o; if(!ToImage(dstTan,q,o)) return false;
@@ -350,6 +363,9 @@ bool Land(uint2 t,out uint2 cell,out uint bits) {
 // takes the nearer of those two when they are one surface: the same layer, depths within 5 % + 1 cm, source texels at most 2 apart
 // (neighbours in the source, and at 2 apart the texel between them that surface too; a gap between two parts, such as between fingers,
 // or a corner something moved away from, stays open). Runs between Splat and Fill.
+// 2026-12-02 (user, VD: "a thin white line" where a hand comes near a held sword or prop): the rig's layers count as one surface here. A held
+// thing split between the two palms (the side is the nearer palm) took two steps and opened a crack that Fill never seeds from the rig.
+bool OneSurface(uint a,uint b) {return a==b || (IsHand(a) && IsHand(b));}
 [numthreads(8,8,1)] void Crack(uint3 id : SV_DispatchThreadID) {
     const int2 p=int2(id.xy),g=int2(grid.xy); if(any(p>=g)) return;
     const uint pd=depthIn[p],pi=indexIn[p]; const float zp=pi==EMPTY?1e30:Z(pd);
@@ -363,10 +379,10 @@ bool Land(uint2 t,out uint2 cell,out uint bits) {
             if(ib==EMPTY && all(b>=0) && all(b<g)) {const uint i=indexIn[b]; if(i!=EMPTY && Z(depthIn[b])<.95*zp-.01) {ib=i; db=depthIn[b];}}
         }
         if(ia==EMPTY || ib==EMPTY) continue;
-        const uint2 ta=Unpack(ia),tb=Unpack(ib); if(LayerOf(ta)!=LayerOf(tb) || any(abs(int2(ta)-int2(tb))>2)) continue;
+        const uint2 ta=Unpack(ia),tb=Unpack(ib); if(!OneSurface(LayerOf(ta),LayerOf(tb)) || any(abs(int2(ta)-int2(tb))>2)) continue;
         const float za=Z(da),zb=Z(db); if(abs(za-zb)>.05*min(za,zb)+.01) continue;
         // 2 apart: the source texel between them is that surface too (else the gap is something that moved away: disoccluded)
-        const uint2 tm=(ta+tb)/2; if(any(abs(int2(ta)-int2(tb))==2) && (LayerOf(tm)!=LayerOf(ta) || abs(Ahead(depthTex[tm])-Ahead(depthTex[ta]))>.05*Ahead(depthTex[ta])+.01)) continue;
+        const uint2 tm=(ta+tb)/2; if(any(abs(int2(ta)-int2(tb))==2) && (!OneSurface(LayerOf(tm),LayerOf(ta)) || abs(Ahead(depthTex[tm])-Ahead(depthTex[ta]))>.05*Ahead(depthTex[ta])+.01)) continue;
         const bool takeA=da>db || (da==db && (ia&INDEX)<(ib&INDEX)); const uint d=takeA?da:db,i=takeA?ia:ib;
         if(ci==EMPTY || d>cd || (d==cd && (i&INDEX)<(ci&INDEX))) {cd=d; ci=i;}
     }
@@ -715,6 +731,16 @@ struct Ref {
     float depth(int x,int y) const {return in.depth[static_cast<std::size_t>(y*W+x)];}
     std::array<float,4> mo(int x,int y) const {return in.motion.empty()?std::array<float,4>{}:in.motion[static_cast<std::size_t>(y*W+x)];}
     unsigned rig(int x,int y) const {return in.rig.empty()?0u:in.rig[static_cast<std::size_t>(y*W+x)];}
+    unsigned rig_at(int x,int y) const {   // RigAt (the shader's comment)
+        const unsigned m=rig(x,y);if(m!=0u || depth(x,y)<=1e-7f) return m;
+        const float a=ahead(depth(x,y));unsigned best=0u;const int dx[8]={1,-1,0,0,1,1,-1,-1},dy[8]={0,0,1,-1,1,-1,1,-1};
+        for(int i=0;i<8;++i) {
+            const int nx=x+dx[i],ny=y+dy[i];if(nx<0 || ny<0 || nx>=W || ny>=H) continue;
+            const unsigned kn=rig(nx,ny);if(kn<252u || kn==255u) continue;
+            const float an=ahead(depth(nx,ny));if(std::abs(an-a)<=.05f*an+.01f) best=std::max(best,kn);
+        }
+        return best;
+    }
     float ahead(float d) const {return k.terms[1]/(d+k.terms[0]);}
     static F3 ray(const float* t,F2 uv) {return {t[0]+uv.x*(t[1]-t[0]),t[2]+uv.y*(t[3]-t[2]),-1};}
     F3 mulM(F3 v) const {return {dot(xyz(k.M[0]),v),dot(xyz(k.M[1]),v),dot(xyz(k.M[2]),v)};}
@@ -744,7 +770,7 @@ struct Ref {
     unsigned classify_layer(int x,int y) const {
         if(depth(x,y)<=1e-7f) return SKY;
         if(k.flags[2]) {
-            const unsigned m=rig(x,y);if(m==255u) return BODY;
+            const unsigned m=rig_at(x,y);if(m==255u) return BODY;
             if(m==251u) return ITEM;
             if(m>=252u) {
                 const unsigned s=hand_side(source_point(x,y));
@@ -815,7 +841,7 @@ struct Ref {
         cx=cy=0;b=0;const unsigned L=layer(x,y);F3 q;
         if(L==SKY) {q=mulMT(ray(k.src_tan,texel_uv(x,y)));b=1u;}
         else {
-            float pr=1;if(k.flags[2]) {const unsigned m=rig(x,y);pr=m==254u || m==252u?1.03f:m==253u?1.02f:m==255u || m==251u?1.01f:1.f;}
+            float pr=1;if(k.flags[2]) {const unsigned m=rig_at(x,y);pr=m==254u || m==252u?1.03f:m==253u?1.02f:m==255u || m==251u?1.01f:1.f;}
             q=mulMT(forward(L,x,y,source_point(x,y))-xyz(k.C));b=bits_of(pr/std::max(-q.z,1e-6f));
         }
         F2 o;if(!to_image(k.dst_tan,q,o)) return false;
@@ -853,6 +879,7 @@ struct Ref {
         return bi==EMPTY || r>br || (r==br && (d<bd || (d==bd && (i&INDEX)<(bi&INDEX))));
     }
     // round 6: Crack (the shader's comment)
+    static bool one_surface(unsigned a,unsigned b) {return a==b || (is_hand(a) && is_hand(b));}
     void crack() {
         std::vector<std::uint32_t> d2=dg,i2=ig;const int ax[4]={1,0,1,1},ay[4]={0,1,1,-1};
         for(int y=0;y<H;++y) for(int x=0;x<W;++x) {
@@ -867,10 +894,10 @@ struct Ref {
                 }
                 if(ia==EMPTY || ib==EMPTY) continue;
                 int tax,tay,tbx,tby;unpack(ia,tax,tay);unpack(ib,tbx,tby);
-                if(layer(tax,tay)!=layer(tbx,tby) || std::abs(tax-tbx)>2 || std::abs(tay-tby)>2) continue;
+                if(!one_surface(layer(tax,tay),layer(tbx,tby)) || std::abs(tax-tbx)>2 || std::abs(tay-tby)>2) continue;
                 const float za=zof(da),zb=zof(db);if(std::abs(za-zb)>.05f*std::min(za,zb)+.01f) continue;
                 const int tmx=(tax+tbx)/2,tmy=(tay+tby)/2;const float aa=ahead(depth(tax,tay));
-                if((std::abs(tax-tbx)==2 || std::abs(tay-tby)==2) && (layer(tmx,tmy)!=layer(tax,tay) || std::abs(ahead(depth(tmx,tmy))-aa)>.05f*aa+.01f)) continue;
+                if((std::abs(tax-tbx)==2 || std::abs(tay-tby)==2) && (!one_surface(layer(tmx,tmy),layer(tax,tay)) || std::abs(ahead(depth(tmx,tmy))-aa)>.05f*aa+.01f)) continue;
                 const bool take_a=da>db || (da==db && (ia&INDEX)<(ib&INDEX));const std::uint32_t d=take_a?da:db,i=take_a?ia:ib;
                 if(ci==EMPTY || d>cd || (d==cd && (i&INDEX)<(ci&INDEX))) {cd=d;ci=i;}
             }

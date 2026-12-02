@@ -37,6 +37,13 @@ int main() {
         check(std::abs(Pr[0]-Xr[0])+std::abs(Pr[1]-Xr[1])+std::abs(Pr[2]-Xr[2])<1e-9,"rest of the rig follows the play space");
     }
     {   // a share of a motion
+        {   // 2026-12-01: a turn about a player 100 m from the origin, any share of it, keeps the player in place (power() moved it decimetres)
+            const std::array<double,3> c{100,-40,1.6};SwRigid turn=make(7.5,0,{0,0,0});const auto moved=turn.apply(c);for(int i=0;i<3;++i) turn.t[i]=c[i]-moved[i];
+            for(const double a:{-2.,-.16,0.,.22,.5,1.,2.}) check(turn.power_at(a,c).step_at(c)<1e-3,"power_at: the pivot stays");
+            check(turn.power(.22).step_at(c)>.02,"power() about the origin moves it");
+            SwRigid walk=turn;walk.t[0]+=.04;const auto w=walk.power_at(.5,c).apply(c);check(std::abs(w[0]-c[0]-.02)<1e-9 && std::abs(w[1]-c[1])<1e-9,"power_at: half of the walk");
+            const auto whole=walk.power_at(1,c);check(diff(whole,walk)<1e-6,"power_at(1) is the motion");
+        }
         const SwRigid r=make(20,0,{2,0,0});const auto h=r.power(.5);
         check(std::abs(h.angle()-10*3.14159265358979/180)<1e-9 && std::abs(h.t[0]-1)<1e-12,"power(0.5): half the angle, half the step");
         check(diff(h*h,SwRigid{r.r,{0,0,0}}*SwRigid{})<1e-9 || std::abs((h*h).angle()-r.angle())<1e-9,"power(0.5) twice turns as far as the whole");

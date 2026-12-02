@@ -42,6 +42,7 @@ struct FramePacer {
     int k{1};
     std::int64_t target{},prev_ret{},prev_display{},shifted_at{},changed_at{}; // changed_at: ret of the last cadence change (0: none)
     int score{};bool active{},miss_lock{};
+    bool variable{};  // spacewarp_variable.hpp: k still says whether frames are generated, but no wake is paced and poses are predicted one slot ahead
     // Work samples (ns) of the last 32 frames. Work, not the interval, is what a scene costs: while pacing, the interval is the
     // locked two periods and says nothing about how much headroom there is.
     static constexpr unsigned work_window=32;
@@ -52,9 +53,9 @@ struct FramePacer {
     static constexpr std::int64_t tenths=10,default_lock_tenths=14,default_unlock_tenths=11;
     std::int64_t lock_tenths{default_lock_tenths},unlock_tenths{default_unlock_tenths};
     // Before xrWaitFrame: the time to sleep until (0: none).
-    std::int64_t wake(std::int64_t now) const noexcept {return active && k>1 && target>now && target-now<=k*base?target:0;}
+    std::int64_t wake(std::int64_t now) const noexcept {return active && k>1 && !variable && target>now && target-now<=k*base?target:0;}
     // The display period poses are predicted with: the locked cadence while pacing, else the runtime's.
-    std::int64_t period(std::int64_t runtime_period) const noexcept {return active && base?k*base:runtime_period;}
+    std::int64_t period(std::int64_t runtime_period) const noexcept {return active && base?(variable?1:k)*base:runtime_period;}
     void add_work(std::int64_t ns) noexcept {work_[work_next_]=ns;work_next_=(work_next_+1)%work_window;if(work_count_<work_window) ++work_count_;}
     // Median of the samples collected so far (0 when none). A copy of at most 32 numbers: once per frame.
     std::int64_t work_median() const noexcept {return work_percentile(50);}
@@ -74,15 +75,35 @@ struct FramePacer {
     // new rate's (0: the next runtime period), the work window and the cadence; the status counters stay. A runtime period more than
     // 5 % shorter than the new rate's is a frame predicted before the switch and is ignored from then on.
     std::int64_t min_period{};
+    std::int64_t candidate{};int candidate_run{};unsigned period_changes{};   // v1584: a new period's run (above)
+    // v1585 (headset v1584: the journal menu made the pacer take SteamVR's throttled 33.3 ms for the refresh period; its half rate then kept SteamVR
+    // throttling: 15 fps until the session ended): a rate switched to mid-session is 70-150 Hz (SteamVR's throttled 16.7 ms at 120 Hz must not pass), and SteamVR's throttling reports 2, 3 or 4 of the
+    // current one. Neither is a rate switch. ponytail: a switch between 60 and 120 Hz looks like throttling; Steam Link offers 72/80/90/120.
+    static bool refresh_like(std::int64_t period,std::int64_t base) noexcept {
+        if(period<6'600'000 || period>14'300'000) return false;   // a switch mid-session: 70-150 Hz (a 60 Hz headset keeps its first period)
+        if(base>=6'600'000 && base<=16'800'000) for(std::int64_t m=2;m<=4;++m) if(std::llabs(period-m*base)*25<=m*base) return false;
+        return true;
+    }
     void rebase(std::int64_t period=0) noexcept {
         base=period>0?period:0;min_period=period>0?period-period/20:0;k=1;
         target=prev_ret=prev_display=shifted_at=changed_at=0;score=0;work_next_=work_count_=0;
     }
     // After xrWaitFrame: ret = its return time; idle = this frame's pacing sleep + xrWaitFrame wait.
     void update(std::int64_t ret,std::int64_t idle,std::int64_t display,std::int64_t runtime_period,bool enabled) noexcept {
-        if(runtime_period>0 && runtime_period>min_period && (!base || runtime_period<base)) base=runtime_period;
-        if(!enabled || !base) {const auto b=base;const auto hold=min_hold_ns,lock_hold=lock_hold_ns;const auto floor=min_period;const auto lt=lock_tenths,ut=unlock_tenths;const auto dp=decide_percent;const bool fl=fast_lock;
-            *this=FramePacer{};base=b;min_hold_ns=hold;lock_hold_ns=lock_hold;min_period=floor;lock_tenths=lt;unlock_tenths=ut;decide_percent=dp;fast_lock=fl;return;}
+        // v1584 (SteamVR 2026-12-02: one 8.33 ms period at its 72 -> 90 Hz start-up switch made a 90 Hz session run as 120 Hz: pacing, pose
+        // prediction and spacewarp's slots all a third short): a period more than 5 % off the base counts only after 16 frames in a row agree
+        // on it (either way: a wrong first period is left too); small differences (rounding) keep the shortest, as before.
+        // The user switching the headset's rate in the middle of a session (SteamVR sends no rate event): the cadence restarts at the new rate.
+        if(runtime_period>0) {
+            if(!base) {if(runtime_period>min_period) base=runtime_period;}
+            else if(std::llabs(runtime_period-base)*20>base) {
+                if(!refresh_like(runtime_period,base)) {candidate=0;candidate_run=0;}   // v1585: SteamVR throttling the app, not a new refresh rate
+                else if(candidate && std::llabs(runtime_period-candidate)*50<=candidate) ++candidate_run;else {candidate=runtime_period;candidate_run=1;}
+                if(candidate_run>=16) {const auto now=candidate;candidate=0;candidate_run=0;++period_changes;rebase(now);return;}
+            } else {candidate=0;candidate_run=0;if(runtime_period<base && runtime_period>min_period) base=runtime_period;}
+        }
+        if(!enabled || !base) {const auto b=base;const auto hold=min_hold_ns,lock_hold=lock_hold_ns;const auto floor=min_period;const auto lt=lock_tenths,ut=unlock_tenths;const auto dp=decide_percent;const bool fl=fast_lock,va=variable;
+            *this=FramePacer{};base=b;min_hold_ns=hold;lock_hold_ns=lock_hold;min_period=floor;lock_tenths=lt;unlock_tenths=ut;decide_percent=dp;fast_lock=fl;variable=va;return;}
         active=true;++frames;
         const bool held_unlock=changed_at && ret-changed_at<min_hold_ns;
         const bool held_lock=changed_at && ret-changed_at<(lock_hold_ns>=0?lock_hold_ns:min_hold_ns);

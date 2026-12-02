@@ -48,6 +48,7 @@
 #include "native_headphone_mode.hpp"
 #include "camera_comfort.hpp"
 #include "crash_observer.hpp"
+#include "exit_recorder.hpp"
 #include "diagnostics.hpp"
 #include "native_camera_trace.hpp"
 #include "native_gameplay_aim_trace.hpp"
@@ -455,6 +456,7 @@ static void flush_frame_timing(bool final=false) noexcept {
     } catch(...) {frame_timing_write_failed=true;}
 }
 static d2vr::CrashObserver crash_observer;
+static std::atomic<unsigned> exit_logic_mask{0};static unsigned exit_mask() noexcept {return exit_logic_mask.load(std::memory_order_relaxed);}  // exit_recorder.hpp: the mask of the last second
 static d2vr::NativeCameraTrace native_camera_trace;
 static d2vr::NativeGameplayAimTrace native_gameplay_aim_trace;
 static d2vr::NativeGameplayAim native_left_aim;
@@ -2988,6 +2990,7 @@ static std::atomic<bool> spacewarp_v2_knob{true};   // v1562: spacewarp v2; v156
 static std::atomic<bool> spacewarp_rig_mask_knob{false};  // v1555: build/spacewarp-rig-mask (and `spacewarp mask on|off`): the exact rig mask in paired stereo
 static bool spacewarp_knob=false,spacewarp_truth_knob=false,spacewarp_drawn_all_knob=false,spacewarp_loco_newest_knob=false,spacewarp_arm_segments_knob=false;static std::atomic<bool> spacewarp_always_knob{false};  // v1424: also the dev command `spacewarp always|auto`
 static double spacewarp_palm_reach_knob=0;static bool spacewarp_no_held_far_knob=false,spacewarp_tint_held_knob=false; // v1418 diagnostics (GameXr fields)
+static std::atomic<bool> spacewarp_variable_knob{false};static std::atomic<double> spacewarp_variable_grace_knob{0.};static bool spacewarp_retarget_knob=true;  // spacewarp_variable.hpp: build/spacewarp-variable [grace ms]
 static bool spacewarp_raw_hands_knob=true;   // v1534 build/spacewarp-raw-hands: every hand moves by its controller in generated frames
 static std::atomic<bool> spacewarp_legacy_edges_knob{false};   // v1424: build/spacewarp-legacy-edges, or the dev command `spacewarp edges off`
 // v1426 (spacewarp movers, true stereo): the paired render's receipt for its motion texture: this eye's view object's current and previous
@@ -3027,6 +3030,7 @@ static std::optional<d2vr::alternate_taa::Receipt> paired_pass_receipt(int eye) 
         return r;
     } catch(...) {return std::nullopt;}
 }
+static bool spacewarp_no_one_thread_knob=false; // v1583: build/no-xr-frame-thread = SteamVR keeps the inline path (v1582)
 static bool spacewarp_no_thread_knob=false; // v1420: build/spacewarp-no-thread = submit generated frames at the next Present (v1419)
 static std::array<std::atomic<UINT64>,7> sw_weapon_why{};   // v1548: held, no hand, not armed, sword, gun, gun without a drawn frame, armed but no weapon (power, gadget)
 static std::array<d2vr::SpacewarpWeaponLocal,2> spacewarp_weapons{};static std::mutex spacewarp_weapons_mutex; // v1419: Setup writes, Present hands to GameXr
@@ -4581,6 +4585,7 @@ static void publish_rig_buffers() noexcept {
             if(d2vr::rig::native_skin_buffers(reader,m,i<2?69u:20u)) for(unsigned w=0;w<2;++w)
                 if(const auto b=d2vr::rig::value<std::uintptr_t>(reader,m+0x2008+w*0x38ull);b && d2vr::rig::pointer(*b)) buffers[i*2+w]=*b;
     } catch(...) {buffers={};}
+    (std::any_of(buffers.begin(),buffers.end(),[](std::uintptr_t b) {return b!=0;})?d2vr::GameXr::rig_buffers_found:d2vr::GameXr::rig_buffers_none).fetch_add(1,std::memory_order_relaxed);   // v1586 status
     d2vr::RigMask::publish(buffers);
 }
 // Each hand's held weapon render model (inventory body+0x60, hand slots +0x68 right / +0x70 left, item+8 entity id, entity table
@@ -8809,6 +8814,7 @@ static std::string run_test_command(const std::string& line) {
             std::string at;int k=-1;if((in>>at) && at=="at") in>>k;if(k>=0) game_xr->spacewarp_capture_from(k);   // 2026-11-29: `capture N at K`
             game_xr->spacewarp_capture_requested=std::clamp(n,1,32);
         } else if(v=="edges") {std::string m;in>>m;if(m=="on" || m=="off") spacewarp_legacy_edges_knob=m=="off";}  // v1424 A/B: spacewarp edges on|off
+        else if(v=="variable") {std::string m;double g=0;in>>m;spacewarp_variable_knob=m=="on";if(in>>g) spacewarp_variable_grace_knob=std::clamp(g,0.,10.);}  // `spacewarp variable on|off [grace ms]`
         else if(v=="always") spacewarp_always_knob=true;else if(v=="auto") spacewarp_always_knob=false;  // v1424 sim A/B (the knob file is untouched)
         else if(v=="altmovers" && game_xr) game_xr->spacewarp_capture_alt=1;else if(v=="altedges" && game_xr) game_xr->spacewarp_capture_alt=0;  // v1426
         else if(v=="altsharp" && game_xr) game_xr->spacewarp_capture_alt=2;  // v1429
@@ -16717,7 +16723,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                         if((alternate_on() || layer_pose_sync_on()) && pair_ready && alt_slot && game_xr) // the promoted views are this Present's rendered views: the layer of each refreshed eye carries them
                             for(UINT slot_eye=0;slot_eye<2;++slot_eye) if(alt_slot->mask&(1u<<slot_eye))
                                 game_xr->record_rendered_view(slot_eye,alt_slot->view[slot_eye],alt_slot->display_time[slot_eye],alt_slot->locate_cpu_time[slot_eye]);
-                        if(game_xr) {game_xr->spacewarp_enabled=spacewarp_knob && !alternate_on();game_xr->spacewarp_always=spacewarp_always_knob;game_xr->spacewarp_truth=spacewarp_truth_knob;game_xr->spacewarp_drawn_all=spacewarp_drawn_all_knob;game_xr->spacewarp_drawn_filtered=spacewarp_drawn_filtered_knob;game_xr->spacewarp_contact_moves=spacewarp_contact_moves_knob;game_xr->spacewarp_loco_newest=spacewarp_loco_newest_knob;game_xr->spacewarp_turn_display=!d2vr::NativeTurning::turn_game_time;game_xr->spacewarp_arm_segments=spacewarp_arm_segments_knob;game_xr->spacewarp_depth_jitter=spacewarp_depth_jitter_knob;game_xr->spacewarp_edge_gather=spacewarp_edge_gather_knob;game_xr->spacewarp_carry_fix=spacewarp_carry_fix_knob;game_xr->spacewarp_forearm=spacewarp_forearm_knob;game_xr->spacewarp_rig_mask=spacewarp_rig_mask_knob.load();game_xr->spacewarp_v2=spacewarp_v2_knob.load();
+                        if(game_xr) {game_xr->spacewarp_enabled=spacewarp_knob && !alternate_on();game_xr->spacewarp_always=spacewarp_always_knob;game_xr->spacewarp_variable=spacewarp_variable_knob;game_xr->spacewarp_retarget=spacewarp_retarget_knob;game_xr->spacewarp_variable_grace_ns=static_cast<std::int64_t>(spacewarp_variable_grace_knob.load()*1e6);game_xr->spacewarp_truth=spacewarp_truth_knob;game_xr->spacewarp_drawn_all=spacewarp_drawn_all_knob;game_xr->spacewarp_drawn_filtered=spacewarp_drawn_filtered_knob;game_xr->spacewarp_contact_moves=spacewarp_contact_moves_knob;game_xr->spacewarp_loco_newest=spacewarp_loco_newest_knob;game_xr->spacewarp_turn_display=!d2vr::NativeTurning::turn_game_time;game_xr->spacewarp_arm_segments=spacewarp_arm_segments_knob;game_xr->spacewarp_depth_jitter=spacewarp_depth_jitter_knob;game_xr->spacewarp_edge_gather=spacewarp_edge_gather_knob;game_xr->spacewarp_carry_fix=spacewarp_carry_fix_knob;game_xr->spacewarp_forearm=spacewarp_forearm_knob;game_xr->spacewarp_rig_mask=spacewarp_rig_mask_knob.load();game_xr->spacewarp_v2=spacewarp_v2_knob.load();
                             game_xr->spacewarp_hand_blend=spacewarp_hand_blend_knob;game_xr->spacewarp_hand_skeleton=spacewarp_hand_skeleton_knob;game_xr->spacewarp_temporal_fill=spacewarp_temporal_fill_knob;game_xr->spacewarp_near_scenery=spacewarp_near_scenery_knob;game_xr->spacewarp_legs_game_time=spacewarp_legs_game_time_knob;game_xr->spacewarp_weapon_blend=spacewarp_weapon_blend_knob;game_xr->spacewarp_palm_core=spacewarp_palm_core_knob;game_xr->spacewarp_stereo_fill=spacewarp_stereo_fill_knob;game_xr->spacewarp_loco_clock=spacewarp_loco_clock_knob;game_xr->spacewarp_loco_target=spacewarp_loco_target_knob;   // 2026-11-29 game clock
                             if(spacewarp_trace_knob && !game_xr->spacewarp_trace) {if(game_xr->afw_capture_dir.empty()) game_xr->afw_capture_dir=output_directory.always().wstring();game_xr->spacewarp_trace=true;}
                             game_xr->spacewarp_image_elbows=spacewarp_image_elbows;game_xr->spacewarp_image_elbow_misses=spacewarp_image_elbow_misses;
@@ -16728,7 +16734,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                             game_xr->spacewarp_palm_reach=spacewarp_palm_reach_knob;game_xr->spacewarp_drawn_step=!spacewarp_raw_hands_knob;game_xr->spacewarp_held_far=!spacewarp_no_held_far_knob;game_xr->spacewarp_tint_held=spacewarp_tint_held_knob;game_xr->spacewarp_soft_edges=!spacewarp_legacy_edges_knob;game_xr->spacewarp_sharp=!spacewarp_bilinear_knob;game_xr->spacewarp_body=!spacewarp_no_body_knob;game_xr->spacewarp_overlays=!spacewarp_baked_overlays_knob;game_xr->spacewarp_tint_classes=spacewarp_tint_classes_knob;
                             if(spacewarp_knob) {std::lock_guard<std::mutex> l(spacewarp_weapons_mutex);game_xr->spacewarp_weapon=spacewarp_weapons;}
                             game_xr->spacewarp_body_root=spacewarp_knob && !spacewarp_no_body_knob?render_player_root():std::nullopt;  // v1432: the player's body cylinder
-                            game_xr->spacewarp_thread=!spacewarp_no_thread_knob;game_xr->spacewarp_inline=spacewarp_inline_knob;game_xr->spacewarp_force_inline=spacewarp_force_inline_knob;  // v1440
+                            game_xr->spacewarp_thread=!spacewarp_no_thread_knob;game_xr->spacewarp_one_thread=!spacewarp_no_one_thread_knob;game_xr->spacewarp_inline=spacewarp_inline_knob;game_xr->spacewarp_force_inline=spacewarp_force_inline_knob;  // v1440
                             // v1445: NO submit from the main thread's job waits. v1444 did (job_wake idle points) and froze the user's game twice on
                             // SteamVR (2026-11-20 23:45 and 23:50): the main thread sat in SteamVR's xrEndFrame -> d3d11 -> nvwgf2umx while an engine
                             // render-graph worker waited on d3d11's lock (render-side waits overlap the workers' immediate-context use:
@@ -17957,6 +17963,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                             xr_pose_epoch=game_xr->pose_epoch();xr_reference_epoch=game_xr->reference_epoch();xr_state_events=game_xr->state_events;xr_reference_events=game_xr->reference_events;
                             if(GetTickCount64()-xr_live_status_tick>=1000 || (xr_transfer_mask==3 && transfer_before!=3)) {
                                 xr_live_status_tick=GetTickCount64();
+                                exit_logic_mask.store(game_logic_mask(),std::memory_order_relaxed);
                                 crash_observer.reassert(); // the game may have installed its own unhandled-exception filter since: take the top slot again
                                 const auto status_write_t0=std::chrono::steady_clock::now();
                                 // Text is built here (the values are Present-thread owned); one background thread does the file I/O.
@@ -20985,6 +20992,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
         // rotated); now each of these becomes <name>.previous<ext> (the old .previous is replaced), once per process.
         {
             static bool rotated=false;
+            if(!rotated && !d2vr::diag::on()) {std::error_code ec;const fs::path ring=output.always()/L"native-exception-context-last.txt";   // the always-on fault ring (2026-12-01)
+                if(fs::exists(ring,ec)) MoveFileExW(ring.c_str(),(output.always()/L"native-exception-context-last.previous.txt").c_str(),MOVEFILE_REPLACE_EXISTING);rotated=true;}
             if(!rotated && d2vr::diag::on()) {
                 rotated=true;
                 for(const wchar_t* name:{L"native-exception-context.txt",L"native-exception-context-last.txt",L"native-exception-context.dmp",L"native-exception-context-fatal.dmp",
@@ -21006,7 +21015,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
         const auto own_base=reinterpret_cast<std::uintptr_t>(module);
         const auto own_dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
         const auto own_pe=reinterpret_cast<const IMAGE_NT_HEADERS64*>(own_base+own_dos->e_lfanew);
-        crash_observer.install(output/L"native-exception-context.txt",own_base,own_pe->OptionalHeader.SizeOfImage);
+        crash_observer.install(output.always()/L"native-exception-context.txt",own_base,own_pe->OptionalHeader.SizeOfImage,!d2vr::diag::on());  // diagnostics off: the fault ring only
         std::ifstream config(root/L"build"/L"dxgi-probe.cfg");
         DWORD expected_pid{};
         if(!(config>>expected_pid>>camera_address) || expected_pid!=GetCurrentProcessId())
@@ -21426,7 +21435,11 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
                  }}}
             { // spacewarp (plan section 10): the file's text "always" holds half rate; empty or "auto" switches with the frame's work
                 std::ifstream knob(root/L"build"/L"spacewarp");spacewarp_knob=static_cast<bool>(knob);std::string mode;
+                {std::ifstream vk(root/L"build"/L"spacewarp-variable");double g=0;spacewarp_variable_knob=vk.good();spacewarp_retarget_knob=!fs::exists(root/L"build"/L"no-spacewarp-retarget");if(vk>>g) spacewarp_variable_grace_knob=std::clamp(g,0.,10.);}
                 spacewarp_always_knob=spacewarp_knob && (knob>>mode) && mode=="always";
+                // v1588 (user 2026-12-02): the launcher's Auto IS adaptive Spacewarp (spacewarp_variable.hpp); Always (half rate) the fixed half rate.
+                // build/spacewarp-variable only carries an optional grace time now.
+                spacewarp_variable_knob=spacewarp_knob && !spacewarp_always_knob;
                 spacewarp_truth_knob=spacewarp_knob && fs::exists(root/L"build"/L"spacewarp-truth");
                 // v1558 (user, headset v1557: no change near the hands, MORE sword-swing artifacts - the sims had it worse at the swing too): opt-in again
                 spacewarp_rig_mask_knob=fs::exists(root/L"build"/L"spacewarp-rig-mask");
@@ -21521,7 +21534,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
                         try {std::thread([] {SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);d2vr::StaleEyeWarp::warm_cache();d2vr::SpacewarpPass::warm_cache();d2vr::Afw2Pass::warm_cache();d2vr::afw::warm_cache();}).detach();} catch(...) {}
                     });
                 }
-                spacewarp_no_thread_knob=fs::exists(root/L"build"/L"spacewarp-no-thread");
+                spacewarp_no_thread_knob=fs::exists(root/L"build"/L"spacewarp-no-thread");spacewarp_no_one_thread_knob=fs::exists(root/L"build"/L"no-xr-frame-thread");
             }
             d2vr::alternate_parity_flip=fs::exists(root/L"build"/L"alt-parity-flip"); // v790 diagnostic: the right eye on even frames
             stale_eye_warp_knob=!fs::exists(root/L"build"/L"no-stale-eye-warp"); // v792: warp the stale eye to the fresh eye's head pose
@@ -21629,6 +21642,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
         if(!original_present) {
             auto initialized=MH_Initialize();
             if(initialized!=MH_OK && initialized!=MH_ERROR_ALREADY_INITIALIZED) throw std::runtime_error("MinHook initialization failed");
+            if(!fs::exists(root/L"build"/L"no-exit-recorder")) d2vr::ExitRecorder::install(output.always().c_str(),&exit_mask,fs::path(module_path(module)).filename().string().c_str());
             if(!read_self(reinterpret_cast<std::uintptr_t>(target),disabled_target_bytes.data(),disabled_target_bytes.size()))
                 throw std::runtime_error("Cannot verify Present code before hook installation");
             status=MH_CreateHook(target,reinterpret_cast<void*>(&present_hook),reinterpret_cast<void**>(&original_present));

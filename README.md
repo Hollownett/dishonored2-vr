@@ -14,7 +14,7 @@ One launcher file installs it next to your Steam copy of the game; nothing from 
   <a href="#controls">Controls</a> ·
   <a href="#troubleshooting">Troubleshooting</a> ·
   <a href="docs/PERFORMANCE.md">Performance</a> ·
-  <a href="docs/VR-v1575-RELEASE.md">What's new</a>
+  <a href="docs/VR-v1589-RELEASE.md">What's new</a>
 </p>
 
 <p align="center">
@@ -216,7 +216,7 @@ use the game's own rules rather than scripted stand-ins. Everything else goes th
 
 **Read more:** [development history](docs/DEVELOPMENT.md) ·
 [playing notes](docs/PLAYING.md) · [controls design](docs/VR-CONTROLS-DESIGN.md) ·
-[performance plan](docs/ENGINE-PERF-PLAN.md) · [release notes](docs/VR-v1575-RELEASE.md)
+[performance plan](docs/ENGINE-PERF-PLAN.md) · [release notes](docs/VR-v1589-RELEASE.md)
 
 Contributing
 ------------

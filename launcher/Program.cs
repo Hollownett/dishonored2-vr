@@ -153,7 +153,7 @@ sealed class MainForm : Form
     static readonly (string text, object val) AaSmaa = ("SMAA - edge anti-aliasing", 9);
     static readonly (string text, object val) AaSmaaSsaa = ("SSAA 125% - MSAA-equivalent clarity", 10);
     static readonly (string text, object val) AaSmaaSsaa150 = ("SSAA 200% + SMAA - maximum clarity", 11);
-    const string SpacewarpHelp = "When the game cannot hold the headset's frame rate, it runs at half rate and the mod generates every frame in between from the last real one (its depth, your head and controller motion, your walking and turning). Auto switches when a frame takes longer than one display period; Always holds half rate. On by default (Auto). Set the headset to 90 Hz: Spacewarp renders every second frame, so the game needs 45 fps at 90 Hz (60 at 120 Hz; 72 Hz leaves longer gaps). Works only with an FSR or DLSS anti-aliasing mode. Only one frame generation runs at a time: with Spacewarp on, performance mode stays off and the launcher switches SteamVR's Motion Smoothing off for Dishonored 2 (put back when Spacewarp is Off). Switch the rest off yourself: Virtual Desktop's Synchronous Spacewarp (headset app > Settings > Streaming), Meta ASW, NVIDIA Smooth Motion, Lossless Scaling. Setup checks, Save and Launch list them. Not together with performance mode: turning Spacewarp on turns performance mode off, and while it is on the anti-aliasing list offers only FSR and DLSS.";
+    const string SpacewarpHelp = "When the game cannot hold the headset's frame rate, it runs at half rate and the mod generates every frame in between from the last real one (its depth, your head and controller motion, your walking and turning). Auto (default) adapts to the game: it runs at its own rate when it can and generated frames fill only the slots it misses, every frame placed at the moment it is shown. Always holds a fixed half rate (45 fps at 90 Hz, 60 at 120 Hz) with a generated frame in every other slot. Works only with an FSR or DLSS anti-aliasing mode. Only one frame generation runs at a time: with Spacewarp on, performance mode stays off and the launcher switches SteamVR's Motion Smoothing off for Dishonored 2 (put back when Spacewarp is Off). Switch the rest off yourself: Virtual Desktop's Synchronous Spacewarp (headset app > Settings > Streaming), Meta ASW, NVIDIA Smooth Motion, Lossless Scaling. Setup checks, Save and Launch list them. Not together with performance mode: turning Spacewarp on turns performance mode off, and while it is on the anti-aliasing list offers only FSR and DLSS.";
     const string PerfHelp = "An alternative to Spacewarp for a higher frame rate: draws one eye per frame and rebuilds the other with AFW (alternate frame warping, "
         + "VR Stereo Hub's open-source warp): it rebuilds that eye from the fresh eye and its own last image, with steady arms and hands in motion and a slightly softer image. "
         + "Note: it can show some visual artifacts, mostly around moving hands and objects. "
@@ -956,7 +956,8 @@ sealed class MainForm : Form
             var swOn = File.Exists(env.P("build", "spacewarp"));
             var (changed, manual) = await Task.Run(() => FrameGen.Prepare(swOn, env.P("build", FrameGen.StateFileName), Env.OpenXrRuntime(), Env.FindGameDir()));
             foreach (var line in changed) Append(log, line, Ui.Text);
-            if (swOn && FrameGen.LastRefreshHz(env.P("artifacts", "xr-live-status.json")) is double hz && Math.Abs(hz - 90) > 2)  // v1439: 90 Hz for Spacewarp
+            var swAlways = swOn && File.ReadAllText(env.P("build", "spacewarp")).Trim() == "always";   // v1588: Auto (adaptive) works at any refresh rate
+            if (swAlways && FrameGen.LastRefreshHz(env.P("artifacts", "xr-live-status.json")) is double hz && Math.Abs(hz - 90) > 2)  // v1439: 90 Hz for Spacewarp
                 Append(log, $"Your last VR session ran at {hz:0} Hz. " + FrameGen.RefreshAdvice, Ui.Gold);
             if (manual.Count > 0) Append(log, "Spacewarp is on, so no other frame generation may run. Switch these off yourself:", Ui.Gold);
             foreach (var line in manual) Append(log, "  " + line, Ui.Gold);
@@ -1440,7 +1441,7 @@ sealed class MainForm : Form
             {   // one frame generation at a time (launcher/FrameGen.cs)
                 var (changed, manual) = FrameGen.Prepare(swChoice >= 1, env.P("build", FrameGen.StateFileName), Env.OpenXrRuntime(), Env.FindGameDir());
                 foreach (var line in changed) note += " " + line;
-                if (swChoice >= 1) note += " Set the headset to 90 Hz: Spacewarp renders every second frame, so the game needs 45 fps.";  // v1439
+                if (swChoice == 2) note += " Set the headset to 90 Hz: Spacewarp Always renders every second frame, so the game needs 45 fps.";  // v1439 (v1588: Always only)
                 if (manual.Count > 0) note += " Only one frame generation may run; switch these off yourself: " + string.Join(" ", manual);
             }
             loadedPerf = perfChoice; loadedSpacewarp = swChoice;

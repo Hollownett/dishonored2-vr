@@ -231,13 +231,14 @@ public:
     void observe_native_faults(bool enabled) noexcept {native_faults_=enabled;}
     // v1046: an EMPTY path = diagnostics off. The observer has no duty beyond records (its handler only logs and always continues the search;
     // the unhandled filter only logs, dumps and chains to the game's), so off installs nothing: no handler, no mapped ring, no dump.
-    void install(const std::filesystem::path& file_path,std::uintptr_t module_begin,std::size_t module_size) {
+    // light (2026-12-01, diagnostics off): the last-faults ring only (an 18 KB mapped file, so a crash costs no I/O); no record file, no minidump.
+    void install(const std::filesystem::path& file_path,std::uintptr_t module_begin,std::size_t module_size,bool light=false) {
         if(file_path.empty()) return;
         const wchar_t* path=file_path.c_str();
         if(handler_ || !module_begin || !module_size || module_begin+module_size<module_begin)
             throw std::runtime_error("Invalid crash observer installation");
-        file_=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-        if(file_==INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open diagnostic exception record");
+        if(!light) file_=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(!light && file_==INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot open diagnostic exception record");
         module_begin_=module_begin;module_end_=module_begin+module_size;records_=0;native_faults_=false;
         dump_path_=path;if(const auto dot=dump_path_.rfind(L'.');dot!=std::wstring::npos) dump_path_.resize(dot);dump_path_+=L".dmp";
         CrashObserver* empty=nullptr;
@@ -245,7 +246,8 @@ public:
         handler_=AddVectoredExceptionHandler(1,&observe);
         if(!handler_) {current_=nullptr;CloseHandle(file_);file_=INVALID_HANDLE_VALUE;throw std::runtime_error("Cannot register diagnostic exception observer");}
         std::wstring base=dump_path_;if(base.size()>4) base.resize(base.size()-4); // "<name>.dmp" -> "<name>"
-        fatal_dump_path_=base+L"-fatal.dmp";ring_open(base+L"-last.txt");
+        if(!light) fatal_dump_path_=base+L"-fatal.dmp";
+        ring_open(base+L"-last.txt");
         previous_filter_=SetUnhandledExceptionFilter(&unhandled);
     }
     // The game may install its own unhandled-exception filter after ours: call this about once a second to take the top slot again

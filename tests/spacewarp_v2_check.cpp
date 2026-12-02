@@ -510,6 +510,50 @@ int main() {
             check(n3>8 && wb<.1,"held bar (253) follows its hand: max "+fmt(wb)+" px over "+std::to_string(n3)+" pixels");
             agree(o,s,p,"body-carried item");
         }
+        {   // 14. 2026-12-02 (user, Virtual Desktop: "a thin white line" where a hand comes near a held sword or prop): one held thing (253)
+            // reaching from one palm to the other over a bright wall, no weapon tips. The side of each texel comes from the nearer palm, so the
+            // two halves take the two hands' steps (apart by 1-2 cm) and the splat opens a crack along the middle. Inside each row's run of
+            // the held thing no pixel may show the wall.
+            const Box bar{I9,{0,-.3,-.9},{.2,.04,.03},100.f,253};
+            const std::vector<Box> sc{wall,bar};const Source s=render_source(sc,JX,JY);
+            for(const double d:{.01,.02}) {
+                auto p=base(JX,JY);p.hand_on={true,true};p.palm[0]={-.18,-.3,-.9};p.palm[1]={.18,-.3,-.9};p.hand[0].t={-d,0,0};p.hand[1].t={d,0,0};
+                const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);
+                std::size_t cracks=0,px=0;
+                for(int y=0;y<N;++y) {
+                    int first=-1,last=-1;for(int x=0;x<N;++x) if(std::abs(o[static_cast<std::size_t>(y*N+x)][2]-100.f)<1e-3f) {if(first<0) first=x;last=x;++px;}
+                    for(int x=first+1;first>=0 && x<last;++x) cracks+=std::abs(o[static_cast<std::size_t>(y*N+x)][2]-100.f)>=1e-3f;
+                }
+                check(px>80 && cracks==0,"held thing across both palms (hands "+std::to_string(static_cast<int>(d*200))+" cm apart): "+std::to_string(cracks)+" crack pixels inside it over "+std::to_string(px)+" held pixels (want 0)");
+                agree(o,s,p,"held thing across both palms");
+            }
+        }
+        {   // 15. 2026-12-02 (user, v1585 VD: "a thin white line" with a sword close to the hand, after test 14's fix): the rig mask misses a 1 px
+            // rim of a held thing (its depth-epsilon test at the silhouette). The rim then stays as world while the thing moves with the hand: a thin
+            // line of its colour left behind. Outside the moved thing's footprint (1 px band aside) no pixel may show it.
+            const Box blade{rot({0,0,1},20),{.05,-.25,-.9},{.16,.035,.01},100.f,253};
+            const std::vector<Box> sc{wall,blade};Source s=render_source(sc,JX,JY);
+            {   // erode the held mask by 1 px (a miss at every silhouette texel)
+                auto r=s.cpu.rig;
+                for(int y=0;y<N;++y) for(int x=0;x<N;++x) {
+                    const std::size_t i=static_cast<std::size_t>(y*N+x);if(s.cpu.rig[i]!=253) continue;
+                    const int dx[4]={1,-1,0,0},dy[4]={0,0,1,-1};
+                    for(int k=0;k<4;++k) {const int xx=x+dx[k],yy=y+dy[k];if(xx<0 || yy<0 || xx>=N || yy>=N || s.cpu.rig[static_cast<std::size_t>(yy*N+xx)]!=253) {r[i]=0;break;}}
+                }
+                s.cpu.rig=r;
+            }
+            auto p=base(JX,JY);p.hand_on={true,false};p.palm[0]=blade.t;p.hand[0].t={.04,.02,0};
+            const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);
+            const auto fb=footprint(blade,p);auto still=p;still.hand[0]={};const auto f0=footprint(blade,still);
+            std::size_t trail=0,blade_px=0,spread=0;
+            for(int y=0;y<N;++y) for(int x=0;x<N;++x) {
+                const std::size_t i=static_cast<std::size_t>(y*N+x);const bool isb=std::abs(o[i][2]-100.f)<1e-3f;blade_px+=isb;
+                if(isb && !near_in(fb,x,y,1,true)) {if(near_in(f0,x,y,0,true)) ++trail;else ++spread;}   // left at the old place / elsewhere
+            }
+            if(spread) std::printf("   (held blade: %zu blade pixels outside both footprints: splat rounding)\n",spread);
+            check(blade_px>40 && trail<=1,"held blade with a 1 px mask rim missing: "+std::to_string(trail)+" blade pixels left at its old place (want <= 1: 4 without the 1 px widening; the tip, whose rim touches no core, stays)");
+            agree(o,s,p,"held blade, rim missing");
+        }
         std::printf("%s: %llu passes\n",failures?"FAILED":"all passed",static_cast<unsigned long long>(pass.passes));
         return failures?1:0;
     } catch(const std::exception& e) {std::cerr<<"error: "<<e.what()<<"\n";return 2;}

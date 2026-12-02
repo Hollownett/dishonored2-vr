@@ -39,6 +39,14 @@ struct SwRigid {  // P' = r * P + t (r row-major)
     // v1575: how far this motion moves the point c (a world-side step's translation alone is its move of the WORLD ORIGIN: a 3 degree
     // turn 30 m from the origin read as a 1.6 m jump)
     double step_at(const std::array<double,3>& c) const {const auto p=apply(c);return std::sqrt((p[0]-c[0])*(p[0]-c[0])+(p[1]-c[1])*(p[1]-c[1])+(p[2]-c[2])*(p[2]-c[2]));}
+    // 2026-12-01 (review): a share of this motion as seen at the point c: the rotation's angle times a, and c moves a times as far as the whole
+    // moves it. A world-side step (play space to play space) must use this at the camera: power() scales about the MAP'S ORIGIN, and a turn of
+    // theta about a player |p| from it put the generated frame's camera a(1-a)/2 theta^2 |p| aside (7 cm at 50 m and 7.5 degrees).
+    SwRigid power_at(double a,const std::array<double,3>& c) const {
+        SwRigid o=power(a);const auto whole=apply(c);o.t={};const auto turned=o.apply(c);
+        for(int i=0;i<3;++i) o.t[i]=c[i]+a*(whole[i]-c[i])-turned[i];
+        return o;
+    }
     // a share of this motion: the rotation's angle times a about the same axis, the translation times a (small steps: within a few mm of
     // the screw motion)
     SwRigid power(double a) const {
