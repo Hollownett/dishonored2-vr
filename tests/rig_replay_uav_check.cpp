@@ -151,9 +151,9 @@ static Result run(bool legacy,int cfg,bool d24,bool want_debug,int variant=0) {
         CHECK(!mask_keys==legacy && !mask_srv==!legacy);
         if(!take) {res.colour=read_back(dev.Get(),c.Get(),colour[0].Get(),4);
             ComPtr<ID3D11Resource> mask_res;if(mask_keys) mask_keys->GetResource(&mask_res);else mask_srv->GetResource(&mask_res);
-            if(!mask_keys) res.mask=read_back(dev.Get(),c.Get(),mask_res.Get(),8);
+            if(!mask_keys) {res.mask=read_back(dev.Get(),c.Get(),mask_res.Get(),8);for(UINT i=0;i<N*N;++i) res.mask[i*8]&=0xfeu;}   // 2026-12-03: the key drops the depth's lowest bit: compared without it
             else {const auto k=read_back(dev.Get(),c.Get(),mask_res.Get(),4);res.mask.resize(N*N*8); // v1288: key -> the v1285 (depth, class)
-                for(UINT i=0;i<N*N;++i) {std::uint32_t key;std::memcpy(&key,&k[i*4],4);const std::uint32_t bits=key>>2;float v[2];std::memcpy(&v[0],&bits,4);v[1]=float(key&3u);std::memcpy(&res.mask[i*8],v,8);}}}
+                for(UINT i=0;i<N*N;++i) {std::uint32_t key;std::memcpy(&key,&k[i*4],4);const std::uint32_t bits=(key>>3)<<1;float v[2];std::memcpy(&v[0],&bits,4);v[1]=float(key&7u);std::memcpy(&res.mask[i*8],v,8);}}}
         if(mask_keys) {const UINT zero[4]{};c->ClearUnorderedAccessViewUint(mask_keys.Get(),zero);} // the copy zeroes the keys
         else c->ClearRenderTargetView(mask_rtv.Get(),clear); // FsrTaa clears the mask after its copy
         D3D11_TEXTURE2D_DESC td{};CHECK(d2vr::RigMask::target_desc(depth.Get(),td));

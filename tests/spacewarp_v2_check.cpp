@@ -32,11 +32,12 @@ static M9 rot(V3 axis,double deg) {
     return {c+x*x*C,x*y*C-z*s,x*z*C+y*s, y*x*C+z*s,c+y*y*C,y*z*C-x*s, z*x*C-y*s,z*y*C+x*s,c+z*z*C};
 }
 
-struct Box {M9 r;V3 t;V3 half;float id;unsigned char mask;V3 motion{};float motion_px{};};
+struct Box {M9 r;V3 t;V3 half;float id;unsigned char mask;V3 motion{};float motion_px{};bool glass{};unsigned char side{};};   // glass: drawn (colour), writes no depth
 struct Hit {int box{-1};double s{};V3 local{};int face{};};
-static Hit cast(const std::vector<Box>& scene,V3 o,V3 d) {
+static Hit cast(const std::vector<Box>& scene,V3 o,V3 d,bool skip_glass=false) {
     Hit best;
     for(std::size_t b=0;b<scene.size();++b) {
+        if(skip_glass && scene[b].glass) continue;
         const Box& x=scene[b];const V3 lo=mul_t(x.r,sub(o,x.t)),ld=mul_t(x.r,d);
         double tn=-1e30,tf=1e30;int face=0;bool miss=false;
         for(int i=0;i<3 && !miss;++i) {
@@ -61,12 +62,19 @@ struct Source {d2vr::SpacewarpV2Cpu cpu;std::vector<int> box;};   // box: the bo
 static Source render_source(const std::vector<Box>& scene,double jx,double jy) {
     Source s;auto& c=s.cpu;c.width=c.height=c.colour_width=c.colour_height=N;
     const std::size_t n=N*N;c.depth.resize(n);c.motion.assign(n,{});c.rig.assign(n,0);c.colour.resize(n);s.box.resize(n);
-    const Cam src;
+    const Cam src;bool any_glass=false;for(const auto& b:scene) any_glass=any_glass || b.glass;
+    if(any_glass) c.glass.assign(n,0.f);
+    for(const auto& b:scene) if(b.side) {c.side.assign(n,0);break;}   // side: the hand + 1 its draw was placed in (the mask copy's u5)
     for(int y=0;y<N;++y) for(int x=0;x<N;++x) {
         const std::size_t i=static_cast<std::size_t>(y*N+x);
-        const V3 dj=ray(src,(x+.5-jx)/N,(y+.5-jy)/N);const Hit hj=cast(scene,src.c,dj);
+        const V3 dj=ray(src,(x+.5-jx)/N,(y+.5-jy)/N);const Hit hj=cast(scene,src.c,dj,true);   // depth, mask, motion: the opaque scene
+        if(any_glass) {   // the glass layer: the nearest glass in front of the opaque hit; a held glass marks the mask where it is 0 (FsrTaa's copy)
+            const Hit hg=cast(scene,src.c,dj);
+            if(hg.box>=0 && scene[static_cast<std::size_t>(hg.box)].glass) {c.glass[i]=static_cast<float>(1/hg.s);
+                if(hj.box<0 || !scene[static_cast<std::size_t>(hj.box)].mask) c.rig[i]=scene[static_cast<std::size_t>(hg.box)].mask;}
+        }
         c.depth[i]=hj.box<0?0.f:static_cast<float>(1/hj.s);
-        if(hj.box>=0) {const Box& b=scene[static_cast<std::size_t>(hj.box)];c.rig[i]=b.mask;
+        if(hj.box>=0) {const Box& b=scene[static_cast<std::size_t>(hj.box)];if(b.mask) c.rig[i]=b.mask;if(!c.side.empty()) c.side[i]=b.side;
             if(b.motion_px>0) c.motion[i]={static_cast<float>(b.motion[0]),static_cast<float>(b.motion[1]),static_cast<float>(b.motion[2]),b.motion_px};}
         const V3 dc=ray(src,(x+.5)/N,(y+.5)/N);const Hit hc=cast(scene,src.c,dc);c.colour[i]=shade(scene,hc,dc);s.box[i]=hc.box;
     }
@@ -125,10 +133,12 @@ static std::vector<Px> gpu_run(ID3D11Device* dev,ID3D11DeviceContext* ctx,d2vr::
     const auto ct=texture(DXGI_FORMAT_R32G32B32A32_FLOAT,in.colour.data(),16,D3D11_BIND_SHADER_RESOURCE),dt=texture(DXGI_FORMAT_R32_FLOAT,in.depth.data(),4,D3D11_BIND_SHADER_RESOURCE);
     const auto out=texture(DXGI_FORMAT_R32G32B32A32_FLOAT,nullptr,16,D3D11_BIND_RENDER_TARGET);
     ComPtr<ID3D11RenderTargetView> rtv;require(SUCCEEDED(dev->CreateRenderTargetView(out.Get(),nullptr,&rtv)),"RTV");
-    const auto cs=srv(ct.Get()),ds=srv(dt.Get());ComPtr<ID3D11ShaderResourceView> ms,rs;
+    const auto cs=srv(ct.Get()),ds=srv(dt.Get());ComPtr<ID3D11ShaderResourceView> ms,rs,gs,ss;
+    if(!in.side.empty()) ss=srv(texture(DXGI_FORMAT_R8_UINT,in.side.data(),1,D3D11_BIND_SHADER_RESOURCE).Get());
+    if(!in.glass.empty()) gs=srv(texture(DXGI_FORMAT_R32_FLOAT,in.glass.data(),4,D3D11_BIND_SHADER_RESOURCE).Get());
     if(!in.motion.empty()) ms=srv(texture(DXGI_FORMAT_R32G32B32A32_FLOAT,in.motion.data(),16,D3D11_BIND_SHADER_RESOURCE).Get());
     if(!in.rig.empty()) rs=srv(texture(DXGI_FORMAT_R8_UINT,in.rig.data(),1,D3D11_BIND_SHADER_RESOURCE).Get());
-    require(pass.run(ctx,{cs.Get(),ds.Get(),ms.Get(),rs.Get(),N,N},p,rtv.Get(),N,N),"pass.run");
+    require(pass.run(ctx,{cs.Get(),ds.Get(),ms.Get(),rs.Get(),N,N,gs.Get(),ss.Get()},p,rtv.Get(),N,N),"pass.run");
     D3D11_TEXTURE2D_DESC d{};out->GetDesc(&d);d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
     ComPtr<ID3D11Texture2D> rb;require(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&rb)),"readback");ctx->CopyResource(rb.Get(),out.Get());
     D3D11_MAPPED_SUBRESOURCE m{};require(SUCCEEDED(ctx->Map(rb.Get(),0,D3D11_MAP_READ,0,&m)),"map");
@@ -553,6 +563,187 @@ int main() {
             if(spread) std::printf("   (held blade: %zu blade pixels outside both footprints: splat rounding)\n",spread);
             check(blade_px>40 && trail<=1,"held blade with a 1 px mask rim missing: "+std::to_string(trail)+" blade pixels left at its old place (want <= 1: 4 without the 1 px widening; the tip, whose rim touches no core, stays)");
             agree(o,s,p,"held blade, rim missing");
+        }
+        {   // 16. 2026-12-02 (user, headset: "a thin bright line next to hands and held weapons when one is near the other hand"): a held bar
+            // (253) in front of the other hand (254, or a thing held on palm 1) moves right: its trailing strip uncovers the other hand, a true
+            // disocclusion at another depth (the cracks refuse, Fill never seeds from the rig). Inside the other's footprint (1 px eroded), off
+            // the bar (1 px grown), no pixel may be anything but the other; 16b: its edge behind the bar must not grow (<= 7 px per row)
+            const auto run16=[&](const char* what,float oid,unsigned char omask,double ox,bool over) {
+                const Box other{I9,{ox,-.3,-.90},{.20,.12,.02},60.f,omask},bar{I9,{0,-.3,-.80},{.03,.16,.01},100.f,253};
+                const std::vector<Box> sc{wall,other,bar};const Source s=render_source(sc,JX,JY);(void)oid;
+                for(const double d:{.01,.02,.04}) {
+                    auto p=base(JX,JY);p.hand_on={true,true};p.palm[0]=bar.t;p.palm[1]={0,-.3,-.90};p.hand[0].t={d,0,0};
+                    const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);
+                    auto still=p;still.hand[0]={};const auto fo=footprint(other,still),fb=footprint(bar,p);
+                    std::size_t bad=0,tot=0,barx=0,rowmax=0;
+                    for(int y=0;y<N;++y) {
+                        std::size_t row=0;
+                        for(int x=0;x<N;++x) {
+                            const std::size_t i=static_cast<std::size_t>(y*N+x);
+                            if(!near_in(fb,x,y,1,true)) {
+                                if(over && !near_in(fo,x,y,1,false)) {++tot;bad+=std::abs(o[i][2]-60.f)>1e-3f;}
+                                if(!over && std::abs(o[i][2]-60.f)<1e-3f && !near_in(fo,x,y,1,true)) ++row;
+                            }
+                            if(std::abs(o[i][2]-100.f)<1e-3f && !near_in(fb,x,y,1,true)) ++barx;
+                        }
+                        rowmax=std::max(rowmax,row);
+                    }
+                    const std::string tag=std::string(what)+" (bar "+std::to_string(static_cast<int>(d*100))+" cm)";
+                    if(over) check(tot>100 && bad==0 && barx==0,tag+": "+std::to_string(bad)+" of "+std::to_string(tot)+" pixels inside the other not the other, "+std::to_string(barx)+" bar pixels outside the bar (want 0)");
+                    else check(rowmax<=7,tag+": other's colour "+std::to_string(rowmax)+" px per row outside its footprint (want <= 7)");
+                    agree(o,s,p,tag.c_str());
+                }
+            };
+            run16("rig over rig (hand 254)",60.f,254,0.0,true);
+            run16("rig over rig (held 253 on palm 1)",60.f,253,0.0,true);
+            run16("rig over rig, edge behind the bar",60.f,254,-.20,false);
+        }
+        {   // 16d. 2026-12-03 (user, headset v1597: the line on the fingers when a hand meets the other hand): the left hand (254, elbow -> palm,
+            // fingers 9 cm past the palm) reaches to the right palm 3 cm beyond its fingertips; the right hand moves away. Sided by palm -> elbow,
+            // the fingertips were nearer the right palm: they left with the right hand and tore. Inside the left hand's footprint (1 px eroded),
+            // off the right hand (1 px grown, both places), no pixel may be anything but the left hand.
+            const Box left{I9,{-.17,-.3,-.6},{.23,.05,.03},60.f,254},right{I9,{.255,-.3,-.6},{.2,.05,.03},100.f,254};
+            const std::vector<Box> sc{wall,left,right};const Source s=render_source(sc,JX,JY);
+            for(const double d:{.02,.04,.06}) {
+                auto p=base(JX,JY);p.hand_on={true,true};p.palm[0]={-.05,-.3,-.6};p.elbow_at[0]={-.4,-.3,-.6,1};
+                p.palm[1]={.055,-.3,-.6};p.elbow_at[1]={.455,-.3,-.6,1};p.hand[1].t={d,0,0};
+                const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);
+                auto still=p;still.hand[1]={};Box rm=right;rm.t[0]+=d;   // (the right box placed by hand: its far end blends to rest, the near end moves d)
+                const auto fl=footprint(left,still),fr=footprint(rm,still),fr0=footprint(right,still);
+                std::size_t bad=0,tot=0;
+                for(int y=0;y<N;++y) for(int x=0;x<N;++x) {
+                    if(near_in(fr,x,y,1,true) || near_in(fr0,x,y,1,true) || near_in(fl,x,y,1,false)) continue;
+                    ++tot;bad+=std::abs(o[static_cast<std::size_t>(y*N+x)][2]-60.f)>1e-3f;
+                }
+                check(tot>100 && bad==0,"left fingers at the right palm (right hand "+std::to_string(static_cast<int>(d*100))+" cm): "+std::to_string(bad)+" of "+std::to_string(tot)+" left-hand pixels not the left hand (want 0)");
+                agree(o,s,p,"fingers at the other palm");
+            }
+        }
+        {   // 16c. 2026-12-03 (user, headset: the line still shows "pointing the sword into my sleeve"): a blade held by the right hand (253, palm 1
+            // at its top, tip 1 at its bottom) lies across the LEFT forearm (254, palm 0 -> elbow 0), 10 cm in front; the right hand moves. The arm
+            // texels were sided by the nearer palm -> weapon segment: the blade's, so the sleeve under it moved with the sword and tore. Inside the
+            // arm's footprint (1 px eroded), off the blade (1 px grown, both places), no pixel may be anything but the arm.
+            const Box arm{I9,{-.2,-.3,-.6},{.2,.06,.03},60.f,254},blade{I9,{-.2,-.3,-.5},{.015,.2,.01},100.f,253};
+            const std::vector<Box> sc{wall,arm,blade};const Source s=render_source(sc,JX,JY);
+            for(const double d:{.01,.02,.04}) {
+                auto p=base(JX,JY);p.hand_on={true,true};p.palm[0]={0,-.3,-.6};p.elbow_at[0]={-.4,-.3,-.6,1};
+                p.palm[1]={-.2,-.1,-.5};p.tip[1]={-.2,-.5,-.5};p.tip_on={false,true};p.hand[1].t={d,0,0};
+                const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);
+                auto still=p;still.hand[1]={};Box bm=blade;bm.t[0]+=d;   // (the fixture sides held boxes by palm only: the moved blade placed by hand)
+                const auto fa=footprint(arm,still),fb=footprint(bm,still),fb0=footprint(blade,still);
+                std::size_t bad=0,tot=0;
+                for(int y=0;y<N;++y) for(int x=0;x<N;++x) {
+                    if(near_in(fb,x,y,1,true) || near_in(fb0,x,y,1,true) || near_in(fa,x,y,1,false)) continue;   // (near_in false: off the 1 px eroded inside)
+                    ++tot;{const float v=o[static_cast<std::size_t>(y*N+x)][2];if(std::abs(v-60.f)>1e-3f) {++bad;if(std::getenv("DBG16C")) std::printf("   bad %d,%d v=%g\n",x,y,v);}}
+                }
+                check(tot>100 && bad==0,"right-hand blade across the left sleeve (blade "+std::to_string(static_cast<int>(d*100))+" cm): "+std::to_string(bad)+" of "+std::to_string(tot)+" sleeve pixels not the sleeve (want 0)");
+                agree(o,s,p,"blade across the other sleeve");
+            }
+        }
+        {   // 16e. 2026-12-03 (user, headset: a sword crossing the other hand's weapon tears, a thin background line): a pistol-like box held by
+            // hand 0 (253, palm 0 at its grip end, tip 0 at its muzzle) and a blade held by hand 1 (253) crossing 3 cm in front of it; the blade's
+            // hand moves. By geometry (the nearer palm-to-tip segment) the pistol's texels beside the blade are nearer the blade's segment: they
+            // left with the sword and tore. With the side texture (each held draw's own hand) every pistol pixel stays: inside the pistol's
+            // footprint (1 px eroded), off the blade (1 px grown, both places), no pixel may be anything but the pistol at rest (its own point within
+            // 4 mm: a strip that left with the blade lands on the pistol again, shifted).
+            Box pistol{I9,{0,-.3,-.6},{.12,.09,.02},60.f,253},blade{I9,{0,-.3,-.55},{.012,.2,.01},100.f,253};pistol.side=1;blade.side=2;
+            const std::vector<Box> sc{wall,pistol,blade};const Source s=render_source(sc,JX,JY);Source bare=s;bare.cpu.side.clear();
+            for(const double d:{.01,.02,.04}) {
+                auto p=base(JX,JY);p.hand_on={true,true};p.palm[0]={-.12,-.3,-.6};p.tip[0]={.12,-.3,-.6};
+                p.palm[1]={0,-.1,-.55};p.tip[1]={0,-.5,-.55};p.tip_on={true,true};p.hand[1].t={d,0,0};
+                auto still=p;still.hand[1]={};Box bm=blade;bm.t[0]+=d;   // (the fixture sides held boxes by palm only: the moved blade placed by hand)
+                const auto fp=footprint(pistol,still),fb=footprint(bm,still),fb0=footprint(blade,still);
+                const auto count=[&](const std::vector<Px>& o,std::size_t& tot) {
+                    std::size_t bad=0;tot=0;
+                    for(int y=0;y<N;++y) for(int x=0;x<N;++x) {
+                        if(near_in(fb,x,y,1,true) || near_in(fb0,x,y,1,true) || near_in(fp,x,y,1,false)) continue;
+                        const std::size_t i=static_cast<std::size_t>(y*N+x);const Px& v=o[i];const Px& w=s.cpu.colour[i];   // the camera rests: a still pistol pixel shows its source texel
+                        ++tot;bad+=std::abs(v[2]-60.f)>1e-3f || std::abs(v[0]-w[0])>.004f || std::abs(v[1]-w[1])>.004f;
+                    }
+                    return bad;
+                };
+                const std::string tag="blade of hand 1 across the pistol of hand 0 (blade "+std::to_string(static_cast<int>(d*100))+" cm)";
+                std::size_t tot=0;const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);const std::size_t bad=count(o,tot);
+                check(tot>100 && bad==0,tag+": "+std::to_string(bad)+" of "+std::to_string(tot)+" pistol pixels not the pistol at rest (want 0)");
+                agree(o,s,p,tag);
+                const auto ob=gpu_run(device.Get(),context.Get(),pass,bare.cpu,p);const std::size_t badb=count(ob,tot);
+                check(badb>0,tag+" without the side texture, for comparison: "+std::to_string(badb)+" of "+std::to_string(tot)+" pistol pixels not the pistol at rest (the tear the check above sees)");
+                agree(ob,bare,p,tag+", sides unknown");
+            }
+        }
+        {   // 17. (measure only) the same bar over a near WORLD crate (mask 0): wall-coloured pixels inside the crate's footprint near its edge
+            const Box crate2{I9,{0,-.3,-.90},{.20,.12,.02},.25f,0},bar{I9,{0,-.3,-.80},{.03,.16,.01},100.f,253};
+            const std::vector<Box> sc{wall,crate2,bar};const Source s=render_source(sc,JX,JY);
+            for(const double d:{.01,.02,.04}) {
+                auto p=base(JX,JY);p.hand_on={true,false};p.palm[0]=bar.t;p.hand[0].t={d,0,0};
+                const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);const auto fc=footprint(crate2,p),fb=footprint(bar,p);
+                std::size_t wallpx=0;
+                for(int y=0;y<N;++y) for(int x=0;x<N;++x) if(!near_in(fb,x,y,1,true) && !near_in(fc,x,y,1,false) && near_in(fc,x,y,4,false) && o[static_cast<std::size_t>(y*N+x)][2]<.05f) ++wallpx;
+                std::printf("   (17 measure: near crate, bar %d cm: %zu wall-coloured pixels inside the crate near its edge)\n",static_cast<int>(d*100),wallpx);
+            }
+        }
+        {   // 18. (measure only) a mover behind the bar: wall-coloured pixels inside the mover's footprint, off the bar
+            const Box mv{I9,{0,-.3,-1.0},{.20,.12,.05},10.f,0,{.3,-.12,0},10.f},bar{I9,{0,-.3,-.80},{.03,.16,.01},100.f,253};
+            const std::vector<Box> sc{wall,mv,bar};const Source s=render_source(sc,JX,JY);
+            for(const double d:{.01,.02,.04}) {
+                auto p=base(JX,JY);p.motion_share=.5;p.hand_on={true,false};p.palm[0]=bar.t;p.hand[0].t={d,0,0};
+                const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);const auto fm=footprint(mv,p),fb=footprint(bar,p);
+                std::size_t wallpx=0;
+                for(int y=0;y<N;++y) for(int x=0;x<N;++x) if(!near_in(fb,x,y,1,true) && !near_in(fm,x,y,1,false) && o[static_cast<std::size_t>(y*N+x)][2]<.05f) ++wallpx;
+                std::printf("   (18 measure: mover behind the bar, bar %d cm: %zu wall-coloured pixels inside the mover)\n",static_cast<int>(d*100),wallpx);
+            }
+        }
+        {   // 19. 2026-12-03 (user: "glass objects look doubled while you move with Spacewarp on"): glass writes no depth, so its texels were
+            // moved with the depth of the opaque surface behind them. A glass pane 1 m ahead before the wall at 4 m, the camera 12 cm right
+            // (5.8 px of the pane, 1.4 of the wall): with the glass layer the pane lands where the pane drawn solid would; without, on the wall
+            Box pane{I9,{0,0,-1},{.3,.3,.005},50.f,0};pane.glass=true;
+            const auto measure=[&](const std::vector<Px>& o,const Truth& t,const Source& src,double& w,std::size_t& n,std::size_t& mism,std::size_t& stray) {
+                w=worst(o,t,[&](std::size_t i) {return t.seen[i] && t.box[i]==1;},n,mism);stray=0;
+                for(int y=0;y<N;++y) for(int x=0;x<N;++x) {
+                    bool was=false;for(int v=-2;v<=2 && !was;++v) for(int u=-2;u<=2;++u) {const int xx=x+u,yy=y+v;was=was || (xx>=0 && yy>=0 && xx<N && yy<N && src.box[static_cast<std::size_t>(yy*N+xx)]==1);}
+                    if(!was && !box_near(t,x,y,1,2) && o[static_cast<std::size_t>(y*N+x)][2]>.9f) ++stray;   // (its old place: the uncovered strip's blend, as for a solid pane)
+                }
+            };
+            {
+                const std::vector<Box> sc{wall,pane};const Source s=render_source(sc,JX,JY);
+                auto p=base(JX,JY);p.c={.12,0,0};const Truth t=render_truth(sc,p,s);
+                double w;std::size_t n,mism,stray;
+                const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);measure(o,t,s,w,n,mism,stray);
+                {Box solid=pane;solid.glass=false;const std::vector<Box> ss{wall,solid};const Source s2=render_source(ss,JX,JY);
+                 const auto os=gpu_run(device.Get(),context.Get(),pass,s2.cpu,p);
+                 check(std::memcmp(os.data(),o.data(),o.size()*sizeof(Px))==0,"glass_pane = the same pane drawn solid (writing depth), bit for bit");}
+                check(n>300 && mism==0 && w<.5 && stray==0,"glass_pane: max "+fmt(w)+" px over "+std::to_string(n)+" pane pixels, "+std::to_string(mism)+" other surfaces, "+std::to_string(stray)+" pane-coloured pixels > 2 px outside it and its old place (want < 0.5, 0, 0)");
+                agree(o,s,p,"glass_pane");
+                Source bare=s;bare.cpu.glass.clear();
+                const auto o0=gpu_run(device.Get(),context.Get(),pass,bare.cpu,p);measure(o0,t,s,w,n,mism,stray);
+                check(mism>0 || w>=2,"glass_pane without the glass layer, for comparison: max "+fmt(w)+" px, "+std::to_string(mism)+" of "+std::to_string(n)+" other surfaces, "+std::to_string(stray)+" stray (the doubling the check above sees)");
+            }
+            {   // a mover behind the pane: its motion vector lies under the pane's texels; the pane stays (a glass texel is never a mover)
+                const Box mv{I9,{0,0,-2},{.5,.5,.1},10.f,0,{.3,-.12,0},10.f};
+                const std::vector<Box> sc{wall,pane,mv};const Source s=render_source(sc,JX,JY);
+                auto p=base(JX,JY);p.c={.12,0,0};p.motion_share=.5;const Truth t=render_truth(sc,p,s);
+                double w;std::size_t n,mism,stray;
+                const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);measure(o,t,s,w,n,mism,stray);
+                check(n>300 && mism==0 && w<.5 && stray==0,"glass_pane over a mover: max "+fmt(w)+" px over "+std::to_string(n)+" pane pixels, "+std::to_string(mism)+" other surfaces, "+std::to_string(stray)+" stray");
+                agree(o,s,p,"glass_pane over a mover");
+            }
+        }
+        {   // 20. glass_held: a held glass (mask 253 on its texels, from the glass layer) moves with its hand at its own depth
+            Box pane{I9,{.35,-.3,-.8},{.12,.1,.005},50.f,253};pane.glass=true;
+            const std::vector<Box> sc{wall,pane};const Source s=render_source(sc,JX,JY);
+            auto p=base(JX,JY);p.hand_on={true,false};p.palm[0]=pane.t;p.hand[0].t={.02,0,0};const Truth t=render_truth(sc,p,s);
+            const auto o=gpu_run(device.Get(),context.Get(),pass,s.cpu,p);
+            std::size_t n,mism,stray=0;const double w=worst(o,t,[&](std::size_t i) {return t.seen[i] && t.box[i]==1;},n,mism);
+            for(int y=0;y<N;++y) for(int x=0;x<N;++x) if(!box_near(t,x,y,1,2) && o[static_cast<std::size_t>(y*N+x)][2]>.9f) ++stray;
+            check(n>30 && mism==0 && w<.5 && stray==0,"glass_held: max "+fmt(w)+" px over "+std::to_string(n)+" interior pixels, "+std::to_string(mism)+" other surfaces, "+std::to_string(stray)+" stray (want < 0.5, 0, 0)");
+            agree(o,s,p,"glass_held");
+        }
+        {   // 21. glass_none: a glass input without any glass (all 0) gives the bits of no glass input
+            auto p=base(JX,JY);p.c={.08,.03,-.05};p.m=rot({0,1,0},.8);p.motion_share=.5;
+            Source z=jittered;z.cpu.glass.assign(N*N,0.f);
+            const auto o=gpu_run(device.Get(),context.Get(),pass,jittered.cpu,p),oz=gpu_run(device.Get(),context.Get(),pass,z.cpu,p);
+            check(std::memcmp(o.data(),oz.data(),o.size()*sizeof(Px))==0,"glass_none: an empty glass layer = no glass input, bit for bit");
+            agree(oz,z,p,"glass_none");
         }
         std::printf("%s: %llu passes\n",failures?"FAILED":"all passed",static_cast<unsigned long long>(pass.passes));
         return failures?1:0;

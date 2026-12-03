@@ -746,7 +746,29 @@ static void v145817_child_target_lab() {
     CHECK(w.extra_rok[1]);
 }
 
+// Left hand took the sword and dropped it: cross stays 2, arm 1 (sword) has no model, the gun lives on arm 0 -> hand 0 must draw its own arm.
+static void native_route_live_lab() {
+    const bool both[2]={true,true},only0[2]={true,false},only1[2]={false,true},none[2]={false,false};
+    auto is=[](WriteLog::NativeRoute r,int arm,unsigned kind) {return r.arm==arm && (arm<0 || r.kind==kind);};
+    CHECK(is(WriteLog::native_route(0,2,only0),0,write_engine));
+    CHECK(is(WriteLog::native_route(0,2,both),1,write_cross));
+    CHECK(is(WriteLog::native_route(0,2,only1),1,write_cross));
+    CHECK(is(WriteLog::native_route(0,2,none),0,write_engine)==false);   // own arm empty too: nothing to draw, old route kept
+    CHECK(is(WriteLog::native_route(1,2,only0),-1,0));                    // cross carries hand 1's own item away: stays unrouted
+    CHECK(is(WriteLog::native_route(1,2,both),-1,0));
+    for(unsigned h=0;h<2;++h) {
+        CHECK(is(WriteLog::native_route(h,0,both),static_cast<int>(h),write_engine));
+        CHECK(is(WriteLog::native_route(h,3,both),static_cast<int>(h^1u),write_cross));
+        CHECK(is(WriteLog::native_route(h,3,only0),static_cast<int>(h^1u),write_cross));   // unchanged: the cross keeps routing to the other arm
+    }
+    Write w[2]{};w[0].engine_side=0;w[0].kind=write_engine;w[1].engine_side=1;w[1].kind=write_cross;
+    Write out[2]{};int arm=-9;unsigned kind=9;
+    CHECK(WriteLog::native_candidates(0,2,only0,w,2,out,0,3,&arm,&kind)==1 && arm==0 && kind==write_engine && out[0].engine_side==0);
+    CHECK(WriteLog::native_candidates(0,2,both,w,2,out,0,3,&arm,&kind)==1 && arm==1 && kind==write_cross);
+}
+
 int main() {
+    native_route_live_lab();
     const bool stale_default=Place::stale_view_match.load();   // v1365: the shipped default, before any lab changes it
     const Mat part=rigid(identity(),.11,0,.065);   // a fixed part offset from F; the rig must not change it
     const Mat native_grip=rigid(rot(.2,.6,.3,.4),.04,-.02,.03);

@@ -109,6 +109,23 @@ public:
         width=e.depth_w;height=e.depth_h;if(live) *live=e.rig_live;
         return Microsoft::WRL::ComPtr<ID3D11Texture2D>(e.rig.p);
     }
+    // 2026-12-03: `eye`'s glass layer of its last render (R32_FLOAT, the rig mask's size and rectangle: the depth of the nearest translucent
+    // surface in front of the opaque one, 0 none; rig_mask.hpp glass_mode), for SpacewarpV2Inputs::glass. Empty: that eye replayed no glass.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> eye_glass(int eye) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if((eye!=0 && eye!=1) || !enabled.load() || !ready.load()) return {};
+        const auto& e=(*eyes_)[static_cast<std::size_t>(eye)];
+        return e.rig_valid && e.glass_live && e.glass.p?Microsoft::WRL::ComPtr<ID3D11Texture2D>(e.glass.p):Microsoft::WRL::ComPtr<ID3D11Texture2D>();
+    }
+    // 2026-12-03: `eye`'s held sides of its last render (R8_UINT, the rig mask's size: 1/2 = a held (253) texel drawn for hand 0/1, 0 unknown;
+    // rig_mask.hpp mark_held_side, the copy's u5), for SpacewarpV2Inputs::side. Empty: no mask copy ran for that eye.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> eye_side(int eye) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if((eye!=0 && eye!=1) || !enabled.load() || !ready.load()) return {};
+        const auto& e=(*eyes_)[static_cast<std::size_t>(eye)];
+        return e.rig_valid && e.side_live && e.side.p?Microsoft::WRL::ComPtr<ID3D11Texture2D>(e.side.p):Microsoft::WRL::ComPtr<ID3D11Texture2D>();
+    }
+    std::array<std::atomic<std::int64_t>,2> glass_pixels{-1,-1},glass_held_pixels{-1,-1};   // each eye's last counted glass texels (read back late)
     // v1162: rig mask pixels of each eye's last counted mask (read back a few renders late, -1 none yet), renders with a live mask
     // v1163: and the near misses (rig depth present, beyond eps by at most 64 eps: an eps too tight shows here)
     std::array<std::atomic<std::int64_t>,2> rig_pixels{-1,-1},rig_near_misses{-1,-1},rig_own_pixels{-1,-1}; // v1179: own-motion (255) pixels
@@ -124,7 +141,8 @@ public:
             const auto serial=e.rig_count_serial-2;auto& staging=e.rig_count_staging[(serial-1)%e.rig_count_staging.size()];
             D3D11_MAPPED_SUBRESOURCE m{};
             if(!staging.p || FAILED(immediate->Map(staging.p,0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m)) || !m.pData) continue;
-            std::uint32_t n[4]{};std::memcpy(n,m.pData,16);immediate->Unmap(staging.p,0);
+            std::uint32_t n[8]{};std::memcpy(n,m.pData,32);immediate->Unmap(staging.p,0);
+            glass_pixels[eye].store(n[4],std::memory_order_relaxed);glass_held_pixels[eye].store(n[5],std::memory_order_relaxed);
             if(const auto d=e.rig_count_display[(serial-1)%e.rig_count_staging.size()];d) RigMask::note_mask(d,n[0],n[2],n[3]); // v1207
             rig_pixels[eye].store(n[0],std::memory_order_relaxed);rig_near_misses[eye].store(n[1],std::memory_order_relaxed);rig_own_pixels[eye].store(n[2],std::memory_order_relaxed);e.rig_read_serial=serial;
         }
@@ -168,7 +186,7 @@ private:
         // v1151: the motion texture (eye_motion), the depth copy's read view, the engine MV's read view (and the resource it is of)
         Ref<ID3D11Texture2D> motion;Ref<ID3D11UnorderedAccessView> motion_uav;Ref<ID3D11ShaderResourceView> depth_srv,mv_srv;ID3D11Resource* mv_key{};
         // v1160/v1163: this render's rig mask (R8, render rectangle; eye_rig)
-        Ref<ID3D11Texture2D> rig;Ref<ID3D11UnorderedAccessView> rig_uav;bool rig_valid{};
+        Ref<ID3D11Texture2D> rig;Ref<ID3D11UnorderedAccessView> rig_uav;bool rig_valid{};Ref<ID3D11Texture2D> glass;Ref<ID3D11UnorderedAccessView> glass_uav;bool glass_live{};Ref<ID3D11Texture2D> side;Ref<ID3D11UnorderedAccessView> side_uav;bool side_live{};
         Ref<ID3D11Texture2D> rig_target;UINT rig_target_w{},rig_target_h{};bool rig_target_valid{};std::uint64_t rig_target_draws{}; // v1190 (eye_rig_target)
         // v1162: the mask read view (motion pass), whether the last copy was a marked mask, its pixel counter and read-back ring
         Ref<ID3D11ShaderResourceView> rig_srv;bool rig_live{},rig_motion{};Ref<ID3D11Buffer> rig_count;Ref<ID3D11UnorderedAccessView> rig_count_uav;
@@ -810,7 +828,7 @@ public:
                 e.timer.clear();
                 e.fsr.destroy();e.fsr4.destroy();e.depth.reset();e.afw_motion.reset();e.depth_w=e.depth_h=0;e.depth_uav.reset();
                 e.motion.reset();e.motion_uav.reset();e.depth_srv.reset();e.motion_valid=false;e.motion_w=e.motion_h=0; // v1153
-                e.rig.reset();e.rig_uav.reset();e.rig_valid=false;e.rig_srv.reset();e.rig_live=false;e.rig_count.reset();e.rig_count_uav.reset();for(auto& s:e.rig_count_staging) s.reset(); // v1160
+                e.rig.reset();e.rig_uav.reset();e.rig_valid=false;e.rig_srv.reset();e.rig_live=false;e.rig_count.reset();e.rig_count_uav.reset();e.glass.reset();e.glass_uav.reset();e.glass_live=false;e.side.reset();e.side_uav.reset();e.side_live=false;for(auto& s:e.rig_count_staging) s.reset(); // v1160
                 e.reactive.reset();e.reactive_uav.reset();e.colour_in.reset();e.upscaled.reset();e.reset=true;
                 D3D11_TEXTURE2D_DESC d{};d.Width=cw;d.Height=ch;d.MipLevels=1;d.ArraySize=1;d.Format=DXGI_FORMAT_R32_FLOAT;d.SampleDesc.Count=1;
                 d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
@@ -832,17 +850,21 @@ public:
                     D3D11_TEXTURE2D_DESC r8=d;r8.Format=DXGI_FORMAT_R8_TYPELESS;ID3D11Texture2D* rt{};ID3D11UnorderedAccessView* ru{};
                     D3D11_UNORDERED_ACCESS_VIEW_DESC r8u{};r8u.Format=DXGI_FORMAT_R8_UINT;r8u.ViewDimension=D3D11_UAV_DIMENSION_TEXTURE2D;
                     if(SUCCEEDED(device->CreateTexture2D(&r8,nullptr,&rt))) {e.rig.adopt(rt);if(SUCCEEDED(device->CreateUnorderedAccessView(rt,&r8u,&ru))) e.rig_uav.adopt(ru);}
+                    {D3D11_TEXTURE2D_DESC gd=d;gd.Format=DXGI_FORMAT_R32_FLOAT;ID3D11Texture2D* gt{};ID3D11UnorderedAccessView* gu{};   // the glass layer (failure: none)
+                     if(SUCCEEDED(device->CreateTexture2D(&gd,nullptr,&gt))) {e.glass.adopt(gt);if(SUCCEEDED(device->CreateUnorderedAccessView(gt,nullptr,&gu))) e.glass_uav.adopt(gu);}}
+                    {D3D11_TEXTURE2D_DESC sd=d;sd.Format=DXGI_FORMAT_R8_UINT;ID3D11Texture2D* st{};ID3D11UnorderedAccessView* su{};   // the held sides (failure: none, the geometric side)
+                     if(SUCCEEDED(device->CreateTexture2D(&sd,nullptr,&st))) {e.side.adopt(st);if(SUCCEEDED(device->CreateUnorderedAccessView(st,nullptr,&su))) e.side_uav.adopt(su);}}
                     { // v1162: its read view and the mask pixel counter (16-byte raw buffer, cleared per copy) with a 4-deep read-back ring
                         D3D11_SHADER_RESOURCE_VIEW_DESC r8s{};r8s.Format=DXGI_FORMAT_R8_UINT;r8s.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;r8s.Texture2D.MipLevels=1;
                         ID3D11ShaderResourceView* rs{};if(e.rig.p && SUCCEEDED(device->CreateShaderResourceView(e.rig.p,&r8s,&rs))) e.rig_srv.adopt(rs);
-                        D3D11_BUFFER_DESC cd{};cd.ByteWidth=16;cd.Usage=D3D11_USAGE_DEFAULT;cd.BindFlags=D3D11_BIND_UNORDERED_ACCESS;cd.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+                        D3D11_BUFFER_DESC cd{};cd.ByteWidth=32;cd.Usage=D3D11_USAGE_DEFAULT;cd.BindFlags=D3D11_BIND_UNORDERED_ACCESS;cd.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
                         ID3D11Buffer* cb{};ID3D11UnorderedAccessView* cu{};
                         if(SUCCEEDED(device->CreateBuffer(&cd,nullptr,&cb))) {
                             e.rig_count.adopt(cb);
-                            D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};ud.Format=DXGI_FORMAT_R32_TYPELESS;ud.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;ud.Buffer.NumElements=4;ud.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
+                            D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};ud.Format=DXGI_FORMAT_R32_TYPELESS;ud.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;ud.Buffer.NumElements=8;ud.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
                             if(SUCCEEDED(device->CreateUnorderedAccessView(cb,&ud,&cu))) e.rig_count_uav.adopt(cu);
                         }
-                        D3D11_BUFFER_DESC sd2{};sd2.ByteWidth=16;sd2.Usage=D3D11_USAGE_STAGING;sd2.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+                        D3D11_BUFFER_DESC sd2{};sd2.ByteWidth=32;sd2.Usage=D3D11_USAGE_STAGING;sd2.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
                         for(auto& s:e.rig_count_staging) {ID3D11Buffer* sb{};if(SUCCEEDED(device->CreateBuffer(&sd2,nullptr,&sb))) s.adopt(sb);}
                         e.rig_count_serial=e.rig_read_serial=0;e.rig_live=false;
                     }
@@ -918,7 +940,7 @@ public:
         ready=false;++reset_epoch_;
         dlss_session_end_locked();fsr4_gate_.session_end();
         for(auto& e:*eyes_) {e.fsr.destroy();e.fsr4.destroy();e.timer.clear();e.depth.reset();e.afw_motion.reset();e.depth_uav.reset();e.reactive.reset();e.reactive_uav.reset();e.colour_in.reset();e.upscaled.reset();
-            e.motion.reset();e.motion_uav.reset();e.depth_srv.reset();e.mv_srv.reset();e.mv_key=nullptr;e.motion_valid=false;e.rig.reset();e.rig_uav.reset();e.rig_valid=false;e.rig_srv.reset();e.rig_live=false;e.rig_count.reset();e.rig_count_uav.reset();for(auto& s:e.rig_count_staging) s.reset();}
+            e.motion.reset();e.motion_uav.reset();e.depth_srv.reset();e.mv_srv.reset();e.mv_key=nullptr;e.motion_valid=false;e.rig.reset();e.rig_uav.reset();e.rig_valid=false;e.rig_srv.reset();e.rig_live=false;e.rig_count.reset();e.rig_count_uav.reset();e.glass.reset();e.glass_uav.reset();e.glass_live=false;e.side.reset();e.side_uav.reset();e.side_live=false;for(auto& s:e.rig_count_staging) s.reset();}
         for(auto& r:receipt_) r.reset();
         for(auto& r:last_receipt_) r.reset();
         Fsr4EyeUpscaler::poll_retired();
@@ -1203,8 +1225,9 @@ private:
             // v1179: rig motion validity is per pixel (mask 255 = a draw with the eye's own previous palette and rows); with the feature on,
             // rig_motion says only that 255 pixels carry own motion (no per-render tally any more)
             const bool rig_motion_now=RigMask::motion.load(std::memory_order_relaxed) && job.receipt && !job.receipt->reset && !job.receipt->paired;  // v1426: alternate receipts only
-            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> rig_depth;Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rig_target;Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> rig_keys; // v1288: the UAV replay's mask keys (u2)
-            if((view_render || paired_mask) && rig_copy_.p && rig_cb_.p && e.rig_uav.p && e.rig_count_uav.p && e.rig_count_staging[0].p && RigMask::target(depth_resource_.p,rig_depth,rig_target,&rig_keys)) {
+            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> rig_depth;Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rig_target;Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> rig_keys,glass_keys; // v1288: the UAV replay's mask keys (u2); the glass layer's keys (u3)
+            e.glass_live=false;e.side_live=false;
+            if((view_render || paired_mask) && rig_copy_.p && rig_cb_.p && e.rig_uav.p && e.rig_count_uav.p && e.rig_count_staging[0].p && RigMask::target(depth_resource_.p,rig_depth,rig_target,&rig_keys,&glass_keys)) {
                 float k[4]{0,0,static_cast<float>(depth_w),static_cast<float>(depth_h)};rig_mask_eps(depth_srv_format_,k[0],k[1]);
                 c->UpdateSubresource(rig_cb_.p,0,nullptr,k,0,0);
                 const UINT zero[4]{};c->ClearUnorderedAccessViewUint(e.rig_count_uav.p,zero);
@@ -1213,11 +1236,12 @@ private:
                     if(dev && SUCCEEDED(dev->CreateShaderResourceView(job.motion.p,nullptr,&v))) {e.mv_srv.adopt(v);e.mv_key=job.motion.p;}
                     if(dev) dev->Release();
                 }
-                ID3D11ShaderResourceView* in[3]{depth_view_.p,rig_depth.Get(),!paired_mask && e.mv_key==job.motion.p?e.mv_srv.p:nullptr};ID3D11UnorderedAccessView* outs2[3]{e.rig_uav.p,e.rig_count_uav.p,rig_keys.Get()};
-                c->CSSetShader(rig_copy_.p,nullptr,0);c->CSSetShaderResources(0,3,in);c->CSSetUnorderedAccessViews(0,3,outs2,nullptr);c->CSSetConstantBuffers(0,1,&rig_cb_.p);
+                ID3D11ShaderResourceView* in[3]{depth_view_.p,rig_depth.Get(),!paired_mask && e.mv_key==job.motion.p?e.mv_srv.p:nullptr};ID3D11UnorderedAccessView* outs2[6]{e.rig_uav.p,e.rig_count_uav.p,rig_keys.Get(),glass_keys.Get(),e.glass_uav.p,e.side_uav.p};   // u3/u4: the glass layer (keys -> depth, zeroed); u5: the held sides
+                c->CSSetShader(rig_copy_.p,nullptr,0);c->CSSetShaderResources(0,3,in);c->CSSetUnorderedAccessViews(0,6,outs2,nullptr);c->CSSetConstantBuffers(0,1,&rig_cb_.p);
                 c->Dispatch((depth_w+7)/8,(depth_h+7)/8,1);
-                ID3D11ShaderResourceView* none[3]{};ID3D11UnorderedAccessView* no_uav[3]{};ID3D11Buffer* no_cb{};
-                c->CSSetShaderResources(0,3,none);c->CSSetUnorderedAccessViews(0,3,no_uav,nullptr);c->CSSetConstantBuffers(0,1,&no_cb);
+                ID3D11ShaderResourceView* none[3]{};ID3D11UnorderedAccessView* no_uav[6]{};ID3D11Buffer* no_cb{};
+                c->CSSetShaderResources(0,3,none);c->CSSetUnorderedAccessViews(0,6,no_uav,nullptr);e.side_live=paired_mask && e.side_uav.p;
+                e.glass_live=paired_mask && glass_keys && e.glass_uav.p && (job.eye==0 || job.eye==1) && RigMask::eye_had_glass(static_cast<unsigned>(job.eye));c->CSSetConstantBuffers(0,1,&no_cb);
                 // v1209: rig pixels marked wild (252) get zero motion in the TAA's motion input, before the motion pass and the upscaler
                 if(!paired_mask && e.mv_key==job.motion.p) RigMask::guard(c,job.motion.p,e.rig_srv.p,depth_w,depth_h);
                 const float far_value[4]{};if(rig_target) c->ClearRenderTargetView(rig_target.Get(),far_value); // the next render's rig depth starts empty (v1288 keys: zeroed by the copy)

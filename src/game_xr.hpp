@@ -2804,6 +2804,12 @@ public:
         if(eye>1 || !stale_rig_target_valid_[eye] || stale_rig_target_frame_[eye]!=alternate_frame || !stale_rig_target_[eye]) return {};
         return {stale_rig_target_[eye].Get(),stale_rig_target_w_[eye],stale_rig_target_h_[eye]};
     }
+    // 2026-12-03: each eye's glass layer of its last render (FsrTaa::eye_glass; null: none), for spacewarp v2 (SpacewarpV2Inputs::glass)
+    std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> spacewarp_glass_{};std::array<std::uint64_t,2> spacewarp_glass_frame_{};std::uint64_t spacewarp_glass_eyes{};
+    void spacewarp_eye_glass(UINT eye,ID3D11Texture2D* glass,std::uint64_t frame) noexcept {if(eye<2) {spacewarp_glass_[eye]=glass;spacewarp_glass_frame_[eye]=glass?frame:0;}}
+    // 2026-12-03: the held sides of that render (FsrTaa::eye_side: R8_UINT, 1/2 = a held texel drawn for hand 0/1), for SpacewarpV2Inputs::side
+    std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> spacewarp_side_{};std::array<std::uint64_t,2> spacewarp_side_frame_{};std::uint64_t spacewarp_side_eyes{};
+    void spacewarp_eye_side(UINT eye,ID3D11Texture2D* side,std::uint64_t frame) noexcept {if(eye<2) {spacewarp_side_[eye]=side;spacewarp_side_frame_[eye]=side?frame:0;}}
     void stale_eye_rig(UINT eye,ID3D11Texture2D* rig,UINT width,UINT height,std::uint64_t frame,bool live=false,bool motion=false) noexcept { // v1160; v1162 live; v1167 motion
         if(eye<2) {stale_rig_[eye]=rig;stale_rig_width_[eye]=width;stale_rig_height_[eye]=height;stale_rig_frame_[eye]=rig?frame:0;stale_rig_live_[eye]=rig && live;stale_rig_motion_[eye]=rig && live && motion;}
     }
@@ -3992,7 +3998,13 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     q.leg_cap=pp.leg_cap;q.legs_local=pp.legs_local;q.torso_on=pp.torso_on;q.torso_step=pp.torso_step;q.torso_rho=pp.torso_rho;
                     q.torso_pelvis_h=pp.torso_pelvis_h;q.torso_neck_h=pp.torso_neck_h;   // the body rule's steps (v1's fill_body), ownership by the mask
                     q.world_to_source=pp.world_to_source;q.motion_share=pp.motion_share;q.mover_cap=pp.mover_cap;q.sharp=pp.sharp_resample;q.encode_srgb=pp.encode_srgb;
-                    const SpacewarpV2Inputs v{in.colour,in.depth,in.motion,rig_mask.Get(),in.width,in.height};
+                    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> glass;   // the glass layer of this eye's render (made with the mask: its size)
+                    if(spacewarp_glass_[eye] && spacewarp_glass_frame_[eye]==alternate_frame) {
+                        if(FAILED(device->CreateShaderResourceView(spacewarp_glass_[eye].Get(),nullptr,&glass))) glass.Reset();else ++spacewarp_glass_eyes;}
+                    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> held_side;   // each held texel's own hand (made with the mask: its size)
+                    if(spacewarp_side_[eye] && spacewarp_side_frame_[eye]==alternate_frame) {
+                        if(FAILED(device->CreateShaderResourceView(spacewarp_side_[eye].Get(),nullptr,&held_side))) held_side.Reset();else ++spacewarp_side_eyes;}
+                    const SpacewarpV2Inputs v{in.colour,in.depth,in.motion,rig_mask.Get(),in.width,in.height,glass.Get(),held_side.Get()};
                     if(!sw_v2_->run(context_.Get(),v,q,target_view,width_,height_)) return false;
                     ++spacewarp_v2_eyes;return true;
                 };

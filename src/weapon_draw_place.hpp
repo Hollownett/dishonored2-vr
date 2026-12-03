@@ -546,13 +546,22 @@ public:
         if(!(cross_mask&(1u<<physical))) return {static_cast<int>(physical),write_engine};
         return {};
     }
+    // Live-aware route: a hand whose route points at an arm with no model (or nowhere) while the cross does not carry this hand's own item away
+    // and its own arm has one (left hand took the sword, dropped it: the arm state keeps cross=2, the sword's arm is empty, the gun on the hand's
+    // own arm was never placed and the engine tick fought the mod's writes) draws its own arm with the plain engine write.
+    static NativeRoute native_route(unsigned physical,unsigned cross_mask,const bool live[2]) noexcept {
+        NativeRoute r=native_route(physical,cross_mask);
+        if(physical>1 || !live) return r;
+        if((r.arm<0 || !live[r.arm]) && !(cross_mask&(1u<<physical)) && live[physical]) return {static_cast<int>(physical),write_engine};
+        return r;
+    }
     // The native notes that can have composed one physical hand's live frame, chronological: only the arm the hand carries and only
     // the writer kind that arm's cross state allows. `arm`/`kind` report the selection even when no write matches.
     static unsigned native_candidates(unsigned physical,unsigned cross_mask,const bool live[2],const Write* w,unsigned n,
             Write* out,std::uint64_t now=0,std::uint64_t max_age=3,int* arm=nullptr,unsigned* kind=nullptr) noexcept {
         if(arm) *arm=-1;
         if(kind) *kind=write_engine;
-        const NativeRoute route=native_route(physical,cross_mask);
+        const NativeRoute route=native_route(physical,cross_mask,live);
         if(route.arm<0 || !live || !live[route.arm] || !out) return 0;
         if(arm) *arm=route.arm;
         if(kind) *kind=route.kind;

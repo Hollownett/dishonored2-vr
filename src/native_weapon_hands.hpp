@@ -861,12 +861,17 @@ private:
         return e;
     }
     inline static std::atomic<std::uint64_t> transient_marks{},transient_faults{};
+    struct SehRead {   // v1593: a guarded own-process read for rig::value where no reader is passed in
+        bool operator()(std::uintptr_t at,void* out,std::size_t n) const noexcept {__try {std::memcpy(out,reinterpret_cast<const void*>(at),n);return true;} __except(EXCEPTION_EXECUTE_HANDLER) {return false;}}
+    };
     template<class Read> static void teleport(std::uintptr_t base,std::uintptr_t e,const std::array<float,3>& pos,const std::array<float,9>& axis) {
         const auto ok=[](const auto& v){return std::all_of(v.begin(),v.end(),[](float x){return std::isfinite(x);});};
         if(!ok(pos) || !ok(axis)) return; // REA Q4: Teleport 87d1e0 has no finite check
         alignas(16) std::array<float,3> o=pos;alignas(16) std::array<float,9> a=axis;
         using Teleport=void (__fastcall*)(std::uintptr_t,const float*,const float*,int);
-        for(const auto& an:anchors_) if(an.copy==e && an.anchor) { // v1099: a real weapon copy rides its anchor (it is bound to it)
+        for(auto& an:anchors_) if(an.copy==e && an.anchor) { // v1099: a real weapon copy rides its anchor (it is bound to it)
+            {SehRead read;if(!alive_entity(base,read,an.anchor,an.anchor_id)) {an={};break;}}   // v1593 review: a removed anchor gets no engine call (the copy is placed alone below)
+            if(an.player_bound) player_unbind(base,an);   // placed in the world (park, throw, pool, knob off): on its anchor again, as before
             reinterpret_cast<Teleport>(base+0x87d1e0)(an.anchor,o.data(),a.data(),0);
             // v1100 (sim v1099: the copy's entity followed its anchor, its model stayed at the player): the copy at the same pose (its
             // offset to the anchor stays identity), then its model from it: 0x87dd30 (entity +0xa0 / +0xb8 -> model +0x1860), which presents
@@ -1307,11 +1312,99 @@ private:
                 clear_not_presented(an->anchor);   // a Show over the copy inherits the master's bit1 (see service_anchors)
                 const auto bind=rig::value<std::uintptr_t>(read,pe.ent+game_traits::entity_bind_offset).value_or(0);
                 const auto master=bind && rig::pointer(bind)?rig::value<std::uintptr_t>(read,bind+0x3c8).value_or(0):0;
-                if(master!=an->anchor) {
+                if(master!=an->anchor && !an->player_bound) {   // v1593: a held copy hangs on the player (player_bind_place)
                     reinterpret_cast<void (__fastcall*)(std::uintptr_t,std::uintptr_t,const std::uintptr_t*,const float*,const float*,bool)>(base+0x875e80)(an->anchor,pe.ent,&tag,zero.data(),identity.data(),true);
                     ++forearm_rebinds;
                 }
             }
+        }
+    }
+public:
+    // v1594: the held pool copies that had no anchor (the model-only *_midnight gun copy of a weapon the player does not own, a guard's
+    // weapon, any other def a hand holds) were teleported directly, so player_bind_place had no way back for them and left them where a
+    // crouch-slide began. With the player bind on, each gets a hidden anchor as the forearm copies do; real copies (service_anchors) and the
+    // forearm copies (service_forearm_anchors) keep their own. Knob off: none is made (the direct teleport, as before).
+    // v1594: only the model-only *_midnight copies (the cinematic models: no physics, no audio): a guard's weapon is a full entity (its own
+    // components, possibly a physics body) and the engine-driven bind of such an entity is what the slide crashes in Havok looked like.
+    static constexpr bool held_anchor_wanted(bool held,bool real_copy,bool forearm_copy,bool bind_on,bool model_only) noexcept {
+        return held && bind_on && model_only && !real_copy && !forearm_copy;}
+    // v1595: a mirror copy (mirror_hands: copies_[], the *_midnight models) the other hand shows is the same class; `mirrored` = the mode is on.
+    static constexpr bool mirror_anchor_wanted(bool shown,bool mirrored,bool real_copy,bool bind_on,bool model_only) noexcept {
+        return mirrored && held_anchor_wanted(shown,real_copy,false,bind_on,model_only);}
+    inline static std::atomic<std::uint64_t> held_anchors{},held_rebinds{},held_anchor_failed{},mirror_anchors{};
+private:
+    inline static std::uint64_t held_anchor_retry_ms_{};
+    // The copy `ent` on a hidden anchor of its own (made at `at`, where the copy was just placed), bound to it unless it hangs on the player.
+    template<class Read> static void anchor_keep(std::uintptr_t base,Read& read,std::uintptr_t ent,std::uint32_t id,const held_copy::Pose& at,bool mirror) {
+        static const char empty_tag[1]{};const std::uintptr_t tag=reinterpret_cast<std::uintptr_t>(empty_tag);
+        alignas(16) static const std::array<float,3> zero{};alignas(16) static const std::array<float,9> identity{1,0,0,0,1,0,0,0,1};
+        Anchor* an=nullptr;for(auto& a:anchors_) if(a.copy==ent && a.copy_id==id) an=&a;
+        if(an && !alive_entity(base,read,an->anchor,an->anchor_id)) {*an={};an=nullptr;}
+        if(!an) {
+            const auto now=GetTickCount64();if(now<held_anchor_retry_ms_) return;
+            for(auto& a:anchors_) if(!a.copy) {an=&a;break;}
+            if(!an) return;
+            std::array<float,3> pos{};std::array<float,9> axis{};pose_arrays(at,pos,axis);
+            const auto anchor=spawn_def(base,read,game_traits::sword_copy_def,pos.data(),axis.data(),false);
+            if(!anchor) {++held_anchor_failed;held_anchor_retry_ms_=now+1000;return;}
+            visible(base,read,anchor,false);clear_not_presented(anchor);
+            *an={ent,anchor,id,rig::value<std::uint32_t>(read,anchor+game_traits::entity_id_offset).value_or(0)};an->mirror=mirror;
+            if(mirror) ++mirror_anchors;else ++held_anchors;
+        }
+        clear_not_presented(an->anchor);   // a Show over the copy inherits the master's bit1 (see service_anchors)
+        const auto bind=rig::value<std::uintptr_t>(read,ent+game_traits::entity_bind_offset).value_or(0);
+        const auto master=bind && rig::pointer(bind)?rig::value<std::uintptr_t>(read,bind+0x3c8).value_or(0):0;
+        if(master!=an->anchor && !an->player_bound) {
+            reinterpret_cast<BindFn>(base+0x875e80)(an->anchor,ent,&tag,zero.data(),identity.data(),true);
+            ++held_rebinds;
+        }
+    }
+    // v1595: a copy that goes out of sight or away is never left on the player: back on its anchor first.
+    template<class Read> static void player_unbind_copy(std::uintptr_t base,Read& read,std::uintptr_t ent) {
+        if(ent) for(auto& an:anchors_) if(an.copy==ent && an.player_bound) {
+            if(alive_entity(base,read,an.copy,an.copy_id) && alive_entity(base,read,an.anchor,an.anchor_id)) player_unbind(base,an);else an.player_bound=false;}
+    }
+    // A mirror copy is about to be removed: off the player, then its own anchor goes (guns_teardown's order: the anchor, then the copy).
+    template<class Read> static void mirror_anchor_remove(std::uintptr_t base,Read& read,std::uintptr_t ent,std::uint32_t id) {
+        player_unbind_copy(base,read,ent);
+        if(ent) for(auto& an:anchors_) if(an.mirror && an.copy==ent && an.copy_id==id) {
+            if(alive_entity(base,read,an.anchor,an.anchor_id)) remove_entity(base,an.anchor);
+            an={};}
+    }
+    // The mirror copy `ent` is the one a slot placed in a hand (player_bind_sweep: it stays on the player).
+    static bool mirror_shown(std::uintptr_t ent) noexcept {
+        if(!mirrored_.load(std::memory_order_relaxed)) return false;
+        for(const auto& s:mirror_slots_) if(s.native && s.have_cmd && s.def<copies_.size() && copies_[s.def].ent==ent && copies_[s.def].shown) return true;
+        return false;
+    }
+    // The end of every mirror pass: a mirror copy that died takes its anchor along; one no hand shows any more leaves the player this tick.
+    template<class Read> static void mirror_anchor_sweep(std::uintptr_t base,Read& read) {
+        if(player_bind_.load(std::memory_order_relaxed)) for(auto& an:anchors_) if(an.mirror && an.copy && !alive_entity(base,read,an.copy,an.copy_id)) {
+            if(alive_entity(base,read,an.anchor,an.anchor_id)) remove_entity(base,an.anchor);
+            an={};
+        }
+        player_bind_sweep(base,read);
+    }
+    // After service_held: the copy was placed this tick (h.cmd), the anchor spawns there and the copy is bound to it (0x875e80, empty tag, zero
+    // offset, identity); from the next tick player_bind_place hangs it on the player while the hand holds it, and teleport() / the sweep bind it
+    // back to this anchor the moment it is thrown, dropped, parked, hidden or pooled. The anchor goes with its copy (a dead copy: here; teardown).
+    template<class Read> static void service_held_anchors(std::uintptr_t base,Read& read) {
+        if(!player_bind_.load(std::memory_order_relaxed)) return;
+        for(auto& an:anchors_) if(an.copy && !alive_entity(base,read,an.copy,an.copy_id)) {
+            if(alive_entity(base,read,an.anchor,an.anchor_id)) remove_entity(base,an.anchor);
+            an={};
+        }
+        for(unsigned side=0;side<2;++side) {
+            const auto& h=held_[side];
+            if(h.pe<0 || !h.shown || !h.have_cmd || h.pe>=static_cast<int>(pool_.size())) continue;
+            const auto& pe=pool_[h.pe];
+            if(!pe.ent || !pe.def || !alive_entity(base,read,pe.ent,pe.id)) continue;
+            const auto kind=held_copy::kind_of(pe.def);
+            const bool real=(kind==held_copy::Kind::pistol || kind==held_copy::Kind::crossbow) && own_weapon(base,read,pe.ent,kind)!=0;
+            bool forearm=false;
+            if constexpr(game_traits::ranged_player_weapon_is_voltaic) forearm=game_traits::voltaic_copy_def && !std::strcmp(pe.def,game_traits::voltaic_copy_def);
+            if(!held_anchor_wanted(true,real,forearm,true,std::strstr(pe.def,"midnight")!=nullptr)) continue;
+            anchor_keep(base,read,pe.ent,pe.id,h.cmd,false);
         }
     }
     inline static std::atomic<std::uintptr_t> fn_want_{};inline static std::atomic<std::uintptr_t> fn_show_{};inline static std::uint64_t fn_show_at_{};inline static std::uintptr_t fn_forced_{};inline static std::uint32_t fn_forced_id_{};inline static std::uintptr_t fn_hidden_{};inline static std::uint32_t fn_hidden_id_{};
@@ -1460,6 +1553,7 @@ private:
         if(s.def<copies_.size()) {auto& c=copies_[s.def];
             if(c.ent) {const bool live=alive_entity(base,read,c.ent,c.id);
                 clear_copy_draw(c.ent);   // v1101: no copy is drawn by this hand any more
+                if(remove) mirror_anchor_remove(base,read,c.ent,c.id);else player_unbind_copy(base,read,c.ent);   // v1595
                 if(live && remove) remove_entity(base,c.ent);
                 else if(live && c.shown) visible(base,read,c.ent,false);
                 if(!live || remove) c={};else c.shown=false;}}
@@ -1485,18 +1579,20 @@ private:
         const auto game=rig::value<std::uintptr_t>(read,base+0x39a5290);
         if(!game || *game!=mirror_game_) { // a new level or session: every pointer is dead, call nothing
             for(auto& s:mirror_slots_) s={};
+            for(const auto& c:copies_) if(c.ent) for(auto& an:anchors_) if(an.copy==c.ent && an.copy_id==c.id) an={};   // v1595: dead with their copies
             copies_={};clear_copy_draw();mirror_game_=game?*game:0;mirror_live_=false;mirror_bits=0;
             if(!game) return;
         }
         const auto now=GetTickCount64();
         if(clear) {
             for(unsigned slot=0;slot<2;++slot) mirror_release(base,read,slot,true);
-            for(auto& c:copies_) {if(c.ent && alive_entity(base,read,c.ent,c.id)) remove_entity(base,c.ent);c={};}
+            for(auto& c:copies_) {mirror_anchor_remove(base,read,c.ent,c.id);if(c.ent && alive_entity(base,read,c.ent,c.id)) remove_entity(base,c.ent);c={};}
         } else for(unsigned slot=0;slot<2;++slot) {mirror_owed(base,read,slot,now);mirror_slot(base,read,slot,want,now);}
         bool live=false;unsigned bits=0;
         for(unsigned slot=0;slot<2;++slot) {const auto& s=mirror_slots_[slot];
             live=live || s.native || s.owed;if(s.locked) bits|=1u<<slot;if(s.def<copies_.size() && copies_[s.def].shown) bits|=4u<<slot;}
         mirror_live_=live;mirror_bits=bits;
+        mirror_anchor_sweep(base,read);   // v1595
     }
     template<class Read> static void mirror_slot(std::uintptr_t base,Read& read,unsigned slot,bool want,std::uint64_t now) {
         auto& s=mirror_slots_[slot];
@@ -1540,7 +1636,7 @@ private:
         }
         held_copy::Pose out{};
         const bool placed=s.we_hid && feed(other_side,hand,speed,.25) && held_copy::target(hand,s.offset.value,out); // hidden by the engine alone: no stand-in
-        if(!placed) {if(c.ent && c.shown && visible(base,read,c.ent,false)) c.shown=false;clear_copy_draw(c.ent);return;}
+        if(!placed) {player_unbind_copy(base,read,c.ent);if(c.ent && c.shown && visible(base,read,c.ent,false)) c.shown=false;clear_copy_draw(c.ent);return;}
         std::array<float,3> pos{float(out.position.x),float(out.position.y),float(out.position.z)};std::array<float,9> axis{};
         for(unsigned i=0;i<3;++i) {axis[i*3]=float(out.basis[i].x);axis[i*3+1]=float(out.basis[i].y);axis[i*3+2]=float(out.basis[i].z);}
         if(!c.ent) {
@@ -1549,7 +1645,8 @@ private:
             if(!c.ent || !alive_entity(base,read,c.ent,c.id)) {c={};s.fail_id=s.native_id;++mirror_failed;mirror_release(base,read,slot);return;} // no copy: the weapon stays native
             ++mirror_spawned;
         } else {
-            teleport<Read>(base,c.ent,pos,axis);++mirror_teleports;
+            if(!player_bind_place(base,read,c.ent,out,pos,axis)) teleport<Read>(base,c.ent,pos,axis);   // v1595: on the player when it has an anchor (knob off / none: the teleport)
+            ++mirror_teleports;
             if(!c.shown && visible(base,read,c.ent,true)) c.shown=true; // moved first, then shown: no frame at the old place
         }
         if(s.def==0) match_player_model(base,read,c.ent,s.native,c.model);   // v145835: the mirrored blade is the player's own
@@ -1559,6 +1656,11 @@ private:
                 mirror_err_mm=static_cast<float>(length(Vec3{at[0],at[1],at[2]}-s.cmd.position)*1000);
         }
         s.cmd=out;s.have_cmd=true;
+        {   // v1595: a shown model-only mirror copy gets its anchor (a real one has service_anchors'); from the next pass it rides the player
+            const char* def=mirror_def_names[s.def];const auto kind=held_copy::kind_of(def);
+            const bool real=(kind==held_copy::Kind::pistol || kind==held_copy::Kind::crossbow) && own_weapon(base,read,c.ent,kind)!=0;
+            if(mirror_anchor_wanted(c.shown,true,real,player_bind_.load(std::memory_order_relaxed),std::strstr(def,"midnight")!=nullptr)) anchor_keep(base,read,c.ent,c.id,out,true);
+        }
         note_copy_draw(other_side,c.ent,c.id,hand,held_copy::mirror(s.offset.value),2);   // v1101/v1106: the read and the exact mirrored offset
     }
 public:
@@ -1841,7 +1943,7 @@ private:
         if(native) {
             if(!equip(base,read,0x20,64)) {pool_release(base,read,pe);return false;}
             auto& c=copies_[s1.def]; // a mirrored copy of this gun in the other hand goes now, not at the mirror's next look
-            if(mirror_slots_[1].native==s1.entity && c.ent && c.shown && alive_entity(base,read,c.ent,c.id) && visible(base,read,c.ent,false)) c.shown=false;
+            if(mirror_slots_[1].native==s1.entity && c.ent && c.shown && alive_entity(base,read,c.ent,c.id)) {player_unbind_copy(base,read,c.ent);if(visible(base,read,c.ent,false)) c.shown=false;}   // v1595: off the player first
         } else if(reuse) { // v1214 (headset v1209: a pistol thrown hand to hand stayed drawn in the left hand over every later weapon): the entity leaves this
             // hand without held_hide, so its bookkeeping goes here: a draw note left naming it made the draw-time placement keep drawing the lying gun in this hand
             clear_copy_draw(pool_[pe].ent);held_bits&=~(1u<<side);{std::lock_guard<std::mutex> l(feed_m_);held_pub_[side].valid=false;}
@@ -2096,8 +2198,9 @@ private:
             // describes the OLD world. It used to be teleported with the stale hand after the load, which is the v1014 16 m gate rejection
             // (the read was 16.3-17.5 m from the image hand while the weapon's own origin gap was 30.8 mm). Drop that frame instead.
             if(drawn_root && now_root && length(*now_root-*drawn_root)>=1.) {++held_rejected;held_hide(base,read,side);continue;}
+            held_copy::Pose still_hand=hand;   // v1593: the hand before the predicted step and turn (a copy bound to the player gets the real ones from the bind)
             if(drawn_root && now_root) {const auto moved=*now_root-*drawn_root;
-                if(length(moved)<1.) {hand.position=hand.position+moved;hand=held_copy::carry(hand,*now_root,step,turn);++held_carried;}} // the player's motion since the hand was drawn, and the step and turn the physics is about to add (v776, v816)
+                if(length(moved)<1.) {hand.position=hand.position+moved;still_hand=hand;hand=held_copy::carry(hand,*now_root,step,turn);++held_carried;}} // the player's motion since the hand was drawn, and the step and turn the physics is about to add (v776, v816)
             if(!held_copy::place(hand,offset,mirrored,out)) {held_hide(base,read,side);continue;}
             std::array<float,3> pos{float(out.position.x),float(out.position.y),float(out.position.z)};std::array<float,9> axis{};
             for(unsigned i=0;i<3;++i) {axis[i*3]=float(out.basis[i].x);axis[i*3+1]=float(out.basis[i].y);axis[i*3+2]=float(out.basis[i].z);}
@@ -2112,7 +2215,10 @@ private:
                 }
                 ++held_spawned;if(forearm) ++forearm_spawned;
             } else {
-                auto& e=pool_[h.pe];teleport<Read>(base,e.ent,pos,axis);++held_teleports;
+                auto& e=pool_[h.pe];held_gap_note(read,side,e.ent,out.position);
+                held_copy::Pose still{};
+                if(!held_copy::place(still_hand,offset,mirrored,still) || !player_bind_place(base,read,e.ent,still,pos,axis)) teleport<Read>(base,e.ent,pos,axis);
+                ++held_teleports;
                 if(!e.shown && visible(base,read,e.ent,true)) e.shown=true;
             }
             h.shown=true;h.cmd=out;h.have_cmd=true;held_bits|=1u<<side;
@@ -2124,6 +2230,7 @@ private:
             std::lock_guard<std::mutex> l(feed_m_);
             held_pub_[side]=HeldPub{true,out,steady_ms(),pool_[h.pe].ent,pool_[h.pe].id};
         }
+        player_bind_sweep(base,read);
     }
     // v783: a gun (native or copy) swung into a guard stuns him as a thrown one does (thrown_stun: the hand at 3 m/s or more, the path of the
     // gun's frame since the last service plus its barrel). A struck guard can be struck again 600 ms after the hand's last hit.
@@ -2149,12 +2256,15 @@ private:
     template<class Read> static void guns_teardown(std::uintptr_t base,Read& read) {
         for(auto& u:ups_) upgrades_drop(base,read,u);
         for(auto& b:bolts_) bolt_drop(base,read,b);
-        for(auto& an:anchors_) {if(alive_entity(base,read,an.anchor,an.anchor_id)) remove_entity(base,an.anchor);an={};}
+        for(auto& an:anchors_) if(an.player_bound && an.copy && alive_entity(base,read,an.anchor,an.anchor_id)) player_unbind(base,an);   // v1593 review: never a removed child of the player
+        const auto mirror_kept=anchors_;   // v1595: a mirror copy's anchor is the mirror service's (removed with its copy: mirror_anchor_remove)
+        for(auto& an:anchors_) {if(an.mirror) continue;if(alive_entity(base,read,an.anchor,an.anchor_id)) remove_entity(base,an.anchor);an={};}
         for(auto& ar:arm_actors_) {if(alive_entity(base,read,ar.ent,ar.id)) remove_entity(base,ar.ent);ar={};}   // v1117 stand-in arms
         NativeRangedFire::note_arm(0,0);NativeRangedFire::note_arm(1,0);
         try {copy_events_drop(base,read);} catch(...) {++event_faults;}   // v1119: the copies' handler pairs go before the copies
         for(auto& e:pool_) {if(e.ent && alive_entity(base,read,e.ent,e.id)) remove_entity(base,e.ent);e={};}
         guns_forget();
+        for(std::size_t i=0;i<anchors_.size();++i) if(mirror_kept[i].mirror) anchors_[i]=mirror_kept[i];
     }
     // v1091 (user, headset v1090: "if the player has upgrades, the copied weapon should also have them"). The copies are the *_midnight.def
     // models, which carry no upgrades. The player's weapon keeps them in arkCpntEquipment::m_upgrades (+0x50, idList<upgrade_t>, 0x28 each:
@@ -3168,8 +3278,137 @@ private:
     // weapon owned by the player is bound to the player by its own components, so the mod's teleports never moved it. Each real copy is bound
     // instead (0x875e80, no tag, zero offset, identity: joint index -1) to a hidden anchor of its own (the kind's *_midnight.def, spawned raw)
     // that teleport() moves wherever the copy is placed; re-bound whenever its master is not the anchor. An anchor goes with its copy.
-    struct Anchor {std::uintptr_t copy{},anchor{};std::uint32_t copy_id{},anchor_id{};};
+    struct Anchor {std::uintptr_t copy{},anchor{};std::uint32_t copy_id{},anchor_id{};bool player_bound{};std::uint64_t bind_retry_ms{};bool mirror{};};   // mirror: made for a mirror copy (v1595)
     static std::array<Anchor,16> anchors_;
+    // v1593 (user, headset v1589-v1591: "the copy weapon leaves the hand in a slide"; binding.sanity gap 5.4-7.4 m): service() runs only while
+    // the camera is the player's own; in the crouch-slide (native camera mode 14, authored, 0.5-0.8 s) nothing teleports the copy, it stays where
+    // the slide began, behind the camera, culled, so the draw-time placement has no draw to place. Both attempts to move it DURING the slide
+    // crashed the game in Havok narrow-phase tasks: nothing may be called in that window. So a copy a hand HOLDS is bound to the PLAYER entity
+    // instead of its anchor (0x875e80, empty tag: joint -1, as the engine itself binds an owned weapon to the player), and each scoped frame only
+    // refreshes the bind's local frame in place (the copy's reference frame +0x3d4 offset, +0x3e0 quat x,y,z,w: NativeHeldObject::anchor's write,
+    // origin = master+0x300 + offset x master axis rows, axis = ToMat3(quat) x master axis). The engine's own bind update then carries the copy
+    // with the player through frames the mod does not run in. The local frame is the hand target WITHOUT the predicted step and turn
+    // (held_copy::carry): the bind adds the real ones after this tick's physics. Whatever places the copy in the world again (teleport():
+    // park, throw, pool, hip) or stops holding it (service_held's sweep) binds it back to its anchor first: from there on, the state before.
+    // Only copies that have an anchor (real copies, service_anchors; DOTO's forearm copies; v1594 every other held copy, service_held_anchors)
+    // are bound: the anchor is the way back.
+    // Knob build/no-copy-player-bind (player_bind(false)): nothing here runs.
+    inline static std::atomic<bool> player_bind_{true};
+    inline static std::atomic<std::uint64_t> player_binds{},player_refreshes{},player_unbinds{},player_bind_failures{};
+public:
+    struct BindLocal {std::array<float,3> off{};std::array<float,9> rows{};std::array<float,4> xyzw{};bool ok{};};
+    // `world` in the master's frame, as the bind takes it: offset, axis rows (L x M = T) and the same rotation as a unit quat (x,y,z,w).
+    static BindLocal bind_local(const held_copy::Pose& master,const held_copy::Pose& world) noexcept {
+        BindLocal b{};if(!held_copy::valid(master) || !held_copy::valid(world)) return b;
+        const auto l=held_copy::to_local(master,world);
+        b.off={static_cast<float>(l.position.x),static_cast<float>(l.position.y),static_cast<float>(l.position.z)};
+        for(unsigned i=0;i<3;++i) {b.rows[i*3]=static_cast<float>(l.basis[i].x);b.rows[i*3+1]=static_cast<float>(l.basis[i].y);b.rows[i*3+2]=static_cast<float>(l.basis[i].z);}
+        for(const float c:b.off) if(!(std::abs(c)<4.f)) return b;   // a hand is never 4 m from the player (NativeHeldObject::anchor's limit)
+        const auto q=dvr::grab::quat_from_rot(b.rows.data());b.xyzw={q.x,q.y,q.z,q.w};
+        const float norm=std::sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w);
+        if(!std::isfinite(norm) || !(std::abs(norm-1.f)<1e-3f)) return b;
+        for(float& c:b.xyzw) c/=norm;
+        b.ok=true;return b;
+    }
+private:
+    static bool write_bind_local(std::uintptr_t rf,const float* off,const float* xyzw) noexcept {
+        __try {
+            if(std::memcmp(reinterpret_cast<const void*>(rf+0x3d4),off,12)==0 && std::memcmp(reinterpret_cast<const void*>(rf+0x3e0),xyzw,16)==0) return true;   // v1593 review: unchanged
+            std::memcpy(reinterpret_cast<void*>(rf+0x3d4),off,12);std::memcpy(reinterpret_cast<void*>(rf+0x3e0),xyzw,16);return true;}
+        __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
+    }
+    using BindFn=void (__fastcall*)(std::uintptr_t,std::uintptr_t,const std::uintptr_t*,const float*,const float*,bool);
+    static void player_unbind(std::uintptr_t base,Anchor& an) {   // the copy on its anchor again (service_anchors' own bind)
+        static const char empty_tag[1]{};const std::uintptr_t tag=reinterpret_cast<std::uintptr_t>(empty_tag);
+        alignas(16) static const std::array<float,3> zero{};alignas(16) static const std::array<float,9> identity{1,0,0,0,1,0,0,0,1};
+        reinterpret_cast<BindFn>(base+0x875e80)(an.anchor,an.copy,&tag,zero.data(),identity.data(),true);
+        an.player_bound=false;++player_unbinds;
+    }
+    // The held copy `e` at `still` (its hand target before the predicted step and turn) through a bind to the player. false = not bound: the
+    // caller teleports as before (teleport() takes a bound copy back to its anchor). pos/axis: the predicted target, where the anchor waits.
+    template<class Read> static bool player_bind_place(std::uintptr_t base,Read& read,std::uintptr_t e,const held_copy::Pose& still,
+            const std::array<float,3>& pos,const std::array<float,9>& axis) {
+        if(!player_bind_.load(std::memory_order_relaxed)) return false;
+        Anchor* an=nullptr;for(auto& a:anchors_) if(a.copy==e && a.anchor) an=&a;
+        if(!an) return false;   // no anchor (yet, or a copy that has none): the world teleport
+        const auto now=GetTickCount64();if(now<an->bind_retry_ms) return false;
+        const auto fail=[&] {++player_bind_failures;an->bind_retry_ms=now+1000;return false;};
+        const auto p=player(base,read);const auto pf=p?entity_frame(read,p):std::nullopt;
+        if(!pf || !alive_entity(base,read,an->anchor,an->anchor_id)) return fail();
+        // a Show over the copy inherits its master's 'not presented' bit (RE 0x87e040): never under a player that carries it
+        if(rig::value<std::uint8_t>(read,p+game_traits::entity_flags_offset).value_or(2)&2u) return fail();
+        const auto local=bind_local(*pf,still);if(!local.ok) return fail();
+        const auto frame=[&]()->std::uintptr_t {   // the copy's reference frame while it hangs on the player itself (no joint)
+            const auto bind=rig::value<std::uintptr_t>(read,e+game_traits::entity_bind_offset).value_or(0);
+            if(!bind || !rig::pointer(bind)) return 0;
+            return rig::value<std::uintptr_t>(read,bind+0x3c8).value_or(0)==p && rig::value<std::int16_t>(read,bind+0x3d0).value_or(0)==-1?bind:0;};
+        alignas(16) std::array<float,3> off=local.off;alignas(16) std::array<float,9> rows=local.rows;
+        auto rf=frame();
+        if(!rf) {
+            static const char empty_tag[1]{};const std::uintptr_t tag=reinterpret_cast<std::uintptr_t>(empty_tag);
+            reinterpret_cast<BindFn>(base+0x875e80)(p,e,&tag,off.data(),rows.data(),true);
+            an->player_bound=true;++player_binds;   // whatever the call did, the way back is the anchor
+            rf=frame();if(!rf) return fail();
+        }
+        an->player_bound=true;
+        // This tick as before v1593: the anchor and the copy at the predicted target (a bound entity's Teleport holds until the next bind
+        // update, as it did under the anchor), the model presented from it. The local frame is written LAST: it is what the bind update uses.
+        alignas(16) std::array<float,3> o=pos;alignas(16) std::array<float,9> a=axis;
+        using Teleport=void (__fastcall*)(std::uintptr_t,const float*,const float*,int);
+        reinterpret_cast<Teleport>(base+0x87d1e0)(an->anchor,o.data(),a.data(),0);
+        reinterpret_cast<Teleport>(base+0x87d1e0)(e,o.data(),a.data(),0);
+        if(!write_bind_local(rf,off.data(),local.xyzw.data())) return fail();
+        ++player_refreshes;
+        present_model(base,e);
+        return true;
+    }
+    // A bound copy no hand holds any more (hidden, pooled, another item, the knob): back on its anchor, in the tick it stops being held.
+    template<class Read> static void player_bind_sweep(std::uintptr_t base,Read& read) {
+        const bool on=player_bind_.load(std::memory_order_relaxed);
+        for(auto& an:anchors_) if(an.player_bound) {
+            bool held=false;
+            if(on) for(const auto& h:held_) held=held || (h.shown && h.pe>=0 && h.pe<static_cast<int>(pool_.size()) && pool_[h.pe].ent==an.copy);
+            held=held || (on && mirror_shown(an.copy));   // v1595: a mirror copy a slot shows
+            if(held) continue;
+            if(alive_entity(base,read,an.copy,an.copy_id) && alive_entity(base,read,an.anchor,an.anchor_id)) player_unbind(base,an);else an.player_bound=false;
+        }
+    }
+    // What the engine did with the held copy since the last placement: the distance from its entity origin (and its model's) to this tick's
+    // target, every placement (follow) and at the first one after a pause of the service (an authored window, the slide: 5-7 m before v1593).
+    struct HeldGap {std::uintptr_t ent{};std::uint64_t ms{};};
+    inline static std::array<HeldGap,2> held_gap_{};
+    inline static std::array<std::atomic<float>,2> held_follow_mm{},window_entity_mm{},window_model_mm{},window_entity_max_mm{};
+    inline static std::array<std::atomic<std::uint32_t>,2> window_ms{},windows{};
+    template<class Read> static void held_gap_note(Read& read,unsigned side,std::uintptr_t ent,const Vec3& target) {
+        const auto now=GetTickCount64();auto& g=held_gap_[side&1u];std::array<float,3> o{},m{};
+        if(read(ent+0x300,o.data(),12)) {
+            const float mm=static_cast<float>(length(Vec3{o[0],o[1],o[2]}-target)*1000);
+            held_follow_mm[side&1u].store(mm,std::memory_order_relaxed);
+            if(g.ent==ent && g.ms && now-g.ms>150) {
+                const auto model=rig::value<std::uintptr_t>(read,ent+game_traits::entity_model_offset).value_or(0);
+                window_model_mm[side&1u].store(model && rig::pointer(model) && read(model+0x1860,m.data(),12)?static_cast<float>(length(Vec3{m[0],m[1],m[2]}-target)*1000):-1.f,std::memory_order_relaxed);
+                window_entity_mm[side&1u].store(mm,std::memory_order_relaxed);
+                if(mm>window_entity_max_mm[side&1u].load(std::memory_order_relaxed)) window_entity_max_mm[side&1u].store(mm,std::memory_order_relaxed);
+                window_ms[side&1u].store(static_cast<std::uint32_t>(std::min<std::uint64_t>(now-g.ms,0xffffffffu)),std::memory_order_relaxed);++windows[side&1u];
+            }
+        }
+        g={ent,now};
+    }
+public:
+    static void player_bind(bool on) noexcept {player_bind_.store(on,std::memory_order_relaxed);}   // knob build/no-copy-player-bind = off
+    // status "player_bind": on, counts [binds (engine calls), refreshes (one per bound copy per scoped frame), unbinds, failures], and per hand
+    // the gaps in mm: follow = every placement, window = the first placement after the service paused (the slide end).
+    static std::string player_bind_status() {
+        const auto mm=[](const std::atomic<float>& v) {return std::to_string(static_cast<int>(v.load(std::memory_order_relaxed)));};
+        std::string s="{\"on\":"+std::to_string(player_bind_.load(std::memory_order_relaxed)?1:0)+",\"counts\":["+std::to_string(player_binds.load())+','+
+            std::to_string(player_refreshes.load())+','+std::to_string(player_unbinds.load())+','+std::to_string(player_bind_failures.load())+"]"+
+            ",\"held_anchors\":["+std::to_string(held_anchors.load())+','+std::to_string(held_rebinds.load())+','+std::to_string(held_anchor_failed.load())+','+std::to_string(mirror_anchors.load())+"]";   // v1594: made, binds, spawn failures; v1595: made for mirror copies
+        for(unsigned i=0;i<2;++i) s+=std::string(i?",\"right\":":",\"left\":")+"{\"follow_mm\":"+mm(held_follow_mm[i])+",\"windows\":"+std::to_string(windows[i].load())+
+            ",\"window_ms\":"+std::to_string(window_ms[i].load())+",\"window_entity_mm\":"+mm(window_entity_mm[i])+",\"window_model_mm\":"+mm(window_model_mm[i])+
+            ",\"window_entity_max_mm\":"+mm(window_entity_max_mm[i])+"}";
+        return s+"}";
+    }
+private:
     struct ShownRef {std::uintptr_t ent;std::uint32_t id;held_copy::Kind kind;};
     template<class Read> static void service_anchors(std::uintptr_t base,Read& read,const void* shown_v,unsigned ns) {
         struct S {std::uintptr_t ent;std::uint32_t id;held_copy::Kind kind;};const auto* shown=static_cast<const S*>(shown_v);
@@ -3197,7 +3436,7 @@ private:
                                                // the MASTER's bit1 (RE 0x87e040) and unpresented the copy and its parts. Bit0 keeps the anchor itself unseen.
             const auto bind=rig::value<std::uintptr_t>(read,e+0x358).value_or(0);
             const auto master=bind && rig::pointer(bind)?rig::value<std::uintptr_t>(read,bind+0x3c8).value_or(0):0;
-            if(master!=an->anchor) {
+            if(master!=an->anchor && !an->player_bound) {   // v1593: a held copy hangs on the player (player_bind_place)
                 reinterpret_cast<void (__fastcall*)(std::uintptr_t,std::uintptr_t,const std::uintptr_t*,const float*,const float*,bool)>(base+0x875e80)(an->anchor,e,&tag,zero.data(),identity.data(),true);
                 ++real_rebinds;
             }
@@ -3281,6 +3520,7 @@ private:
         service_measure(base,read,now);
         service_held(base,read);
         if constexpr(game_traits::ranged_player_weapon_is_voltaic) service_forearm_anchors(base,read);   // v145747
+        service_held_anchors(base,read);   // v1594: every other held copy, while the player bind is on
         service_bash(base,read,now);
         bool live=false;for(const auto& g:lying_) live=live || g.present;for(const auto& e:pool_) live=live || e.ent!=0;for(const auto& m:meas_) live=live || m.native!=0;
         guns_live_=live;

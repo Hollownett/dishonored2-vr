@@ -80,6 +80,13 @@ struct SpacewarpV2Inputs {
     ID3D11ShaderResourceView* motion{};   // optional RGBA16F (eye_motion_pass.hpp): xyz world metres, w object motion px
     ID3D11ShaderResourceView* rig{};      // R8_UINT rig mask (rig_mask.hpp), required for hands to move
     unsigned width{},height{};
+    // optional R32_FLOAT, the depth's size: the reverse-Z depth of the nearest translucent surface (glass: it writes no depth) in front of the
+    // opaque one, 0 where none. Each texel then moves at max(depth, glass): the glass's own place, not the wall's behind it. Null: no pass.
+    ID3D11ShaderResourceView* glass{};
+    // 2026-12-03 (user: a sword crossing the other hand's weapon tears, a thin background line): optional R8_UINT, the rig mask's size: 1/2 =
+    // a held (253) texel drawn for hand 0/1 (rig_mask.hpp mark_held_side), 0 unknown. A known texel takes its own hand's step; unknown (or
+    // null) keeps the geometric side (the nearer palm-to-tip segment), which is ambiguous where two held things cross.
+    ID3D11ShaderResourceView* side{};
 };
 struct SpacewarpV2Constants {
     float src_tan[4],dst_tan[4],col_tan[4],grid[4],terms[4],jit[4];   // terms: m10, m11, share, mover_px; jit: xy, mover_cap, sharp
@@ -94,6 +101,7 @@ struct SpacewarpV2Constants {
 };
 static_assert(sizeof(SpacewarpV2Constants)%16==0,"constant buffer size");
 inline constexpr std::uint32_t sw2_fill_max=64;   // fill steps 1, 2, 4 .. 64: holes up to 127 cells
+inline constexpr std::uint32_t sw2_rig_fill_max_step=4;   // 2026-12-02: a rig seed may fill only at steps 1, 2, 4 (reach 7 cells; the HLSL Fill repeats the 4)
 
 inline SpacewarpV2Constants spacewarp_v2_constants(const SpacewarpV2Params& p,unsigned w,unsigned h,bool motion,bool rig,unsigned ow,unsigned oh) {
     SpacewarpV2Constants k{};
@@ -141,9 +149,9 @@ private:
     struct Grid {Ptr<ID3D11Texture2D> t;Ptr<ID3D11UnorderedAccessView> u;Ptr<ID3D11ShaderResourceView> s;};
     bool grids_(unsigned w,unsigned h);
     Ptr<ID3D11Device> device_;
-    Ptr<ID3D11ComputeShader> classify_,edge_,clear_,splat_depth_,splat_index_,crack_,fill_,pull0_,pull_,push_;Ptr<ID3D11VertexShader> vs_;Ptr<ID3D11PixelShader> resolve_;
+    Ptr<ID3D11ComputeShader> merge_,classify_,edge_,clear_,splat_depth_,splat_index_,crack_,fill_,pull0_,pull_,push_;Ptr<ID3D11VertexShader> vs_;Ptr<ID3D11PixelShader> resolve_;
     Ptr<ID3D11Buffer> constants_;Ptr<ID3D11SamplerState> linear_;
-    std::array<Grid,2> depth_,index_,word_;unsigned grid_w_{},grid_h_{};int last_side_{};   // word_: [0] layers, [1] words
+    std::array<Grid,2> depth_,index_,word_;Grid merged_;unsigned grid_w_{},grid_h_{};int last_side_{};   // word_: [0] layers, [1] words
     struct Level {Grid pull,z,pushed,pull_b,pushed_b;unsigned w{},h{};};std::vector<Level> levels_;   // round 5: _b the body group   // round 2: pull-push levels 1.. (half the grid, then halves)
 };
 
@@ -169,6 +177,9 @@ Texture2D<float2> zIn : register(t9);      //   its target distance (x world, y 
 Texture2D<float4> coarseIn : register(t10);//   the coarser level's pushed colour (Resolve: level 1)
 Texture2D<float4> pyrInB : register(t11);  // round 5: the body group's finer level
 Texture2D<float4> coarseInB : register(t12);//  and its coarser pushed level
+Texture2D<float> glassTex : register(t13); // optional: the nearest translucent surface's depth in front of the opaque one (0 none)
+Texture2D<uint> sideTex : register(t14);  // optional: a held texel's own hand + 1 (0 unknown)
+RWTexture2D<float> mergedOut : register(u6);//  Merge: max(depth, glass), bound as depthTex for every later pass
 RWTexture2D<float4> pyrOut : register(u3);
 RWTexture2D<float2> zOut : register(u4);
 RWTexture2D<float4> pyrOutB : register(u5);
@@ -198,9 +209,16 @@ uint2 Unpack(uint i) {i&=INDEX; return uint2(i%uint(grid.x),i/uint(grid.x));}
 uint2 Nearest(float2 s) {return uint2(clamp(int2(floor(s*grid.xy+jit.xy)),int2(0,0),int2(grid.xy)-1));}
 float SegDist(float3 p,float3 a,float3 b) {const float3 ab=b-a; const float u=saturate(dot(p-a,ab)/max(dot(ab,ab),1e-12)); return distance(p,a+u*ab);}
 // the mask says "the player's arm or held thing"; only WHICH side comes from the palms (the nearer palm-to-tip segment)
-uint HandSide(float3 P) {
+// 2026-12-03 (user: the line still shows "pointing the sword into my sleeve"): an ARM texel is sided by the arms (palm -> drawn elbow), a
+// held one by the held things (palm -> weapon tip): a blade lying on the other sleeve claimed that sleeve's texels for its own hand.
+// 2026-12-03 (user: the line on the fingers when a hand meets the other hand): an arm's segment runs past the palm to the fingertips (9 cm
+// along elbow -> palm): fingers reaching to the other palm were nearer that palm than their own.
+float3 Fingers(float3 palm,float4 elb) {const float3 d=palm-elb.xyz;const float l=length(d);return elb.w>0 && l>1e-4?palm+d*(.09/l):palm;}
+uint HandSide(float3 P,bool arm) {
     const bool on0=palm0.w>0,on1=palm1.w>0;
-    if(on0 && on1) return SegDist(P,palm0.xyz,tip0.w>0?tip0.xyz:palm0.xyz)<=SegDist(P,palm1.xyz,tip1.w>0?tip1.xyz:palm1.xyz)?HAND0:HAND1;
+    const float3 a0=arm?Fingers(palm0.xyz,elb0):palm0.xyz,a1=arm?Fingers(palm1.xyz,elb1):palm1.xyz;
+    const float3 e0=arm?(elb0.w>0?elb0.xyz:palm0.xyz):(tip0.w>0?tip0.xyz:palm0.xyz),e1=arm?(elb1.w>0?elb1.xyz:palm1.xyz):(tip1.w>0?tip1.xyz:palm1.xyz);
+    if(on0 && on1) return SegDist(P,a0,e0)<=SegDist(P,a1,e1)?HAND0:HAND1;
     if(on0) return HAND0;
     if(on1) return HAND1;
     return BODY;
@@ -208,28 +226,32 @@ uint HandSide(float3 P) {
 // 2026-12-02 (user, VD: "a thin white line" with a sword close to the hand): the rig mask's depth-epsilon test misses silhouette texels; such a
 // rim stayed with the world while the arm or held thing moved: a thin line of it left behind. A texel the mask left out takes the value of a
 // neighbour (8) that is a hand, arm or held texel at its depth (5 % + 1 cm): the rig's own rim, never a surface behind it.
-uint RigAt(uint2 t) {
-    const uint k=rigTex[t]; if(k!=0u || depthTex[t]<=1e-7) return k;
-    const float a=Ahead(depthTex[t]); uint best=0u;
+// sd: the texel's own hand + 1 (sideTex), a rim texel's from the first held neighbour that knows its hand
+uint RigAt(uint2 t,out uint sd) {
+    const uint k=rigTex[t]; sd=sideTex[t]; if(k!=0u || depthTex[t]<=1e-7) return k;
+    const float a=Ahead(depthTex[t]); uint best=0u; sd=0u;
     [unroll] for(int i=0;i<8;++i) {
         const int2 n=int2(t)+DIRS[i]; if(any(n<0) || any(n>=int2(grid.xy))) continue;
         const uint kn=rigTex[uint2(n)]; if(kn<252u || kn==255u) continue;
-        const float an=Ahead(depthTex[uint2(n)]); if(abs(an-a)<=.05*an+.01) best=max(best,kn);
+        const float an=Ahead(depthTex[uint2(n)]); if(abs(an-a)<=.05*an+.01) {best=max(best,kn); if(sd==0u && kn==253u) sd=sideTex[uint2(n)];}
     }
     return best;
 }
+uint RigAt(uint2 t) {uint sd; return RigAt(t,sd);}
 uint ClassifyLayer(uint2 t) {
     if(depthTex[t]<=1e-7) return SKY;
     if(flags.z!=0u) {
-        const uint k=RigAt(t); if(k==255u) return BODY;
+        uint sd; const uint k=RigAt(t,sd); if(k==255u) return BODY;
         if(k==251u) return ITEM;   // round 7: an item the body carries (belt, holster): the torso's step, never a hand's
+        if(k==253u && ((sd==1u && palm0.w>0) || (sd==2u && palm1.w>0))) return sd==1u?HAND0:HAND1;   // the hand its draw was placed in
         if(k>=252u) {
-            const uint s=HandSide(SourcePoint(t));   // an arm texel of a hand with a drawn elbow: the palm-to-elbow blend
+            const uint s=HandSide(SourcePoint(t),k==254u || k==252u);   // an arm texel of a hand with a drawn elbow: the palm-to-elbow blend
             if((k==254u || k==252u) && ((s==HAND0 && elb0.w>0) || (s==HAND1 && elb1.w>0))) return s==HAND0?ARM0:ARM1;
             return s;
         }
     }
-    if(flags.y!=0u && terms.z>0 && motionTex[t].w>=terms.w) return MOVER;
+    // a glass texel (the merged depth is the glass's) is never a mover: its motion vector belongs to the opaque surface behind it
+    if(flags.y!=0u && terms.z>0 && motionTex[t].w>=terms.w && !(glassTex[t]>0 && glassTex[t]>=depthTex[t])) return MOVER;
     return STILL;
 }
 uint LayerOf(uint2 t) {return wordTex[t]&LAYER;}
@@ -307,6 +329,9 @@ float3 Backward(uint L,uint2 t,float3 X) {
     }
     return X;
 }
+[numthreads(8,8,1)] void Merge(uint3 id : SV_DispatchThreadID) {   // depthTex: the raw depth here
+    if(any(id.xy>=uint2(grid.xy))) return; mergedOut[id.xy]=max(depthTex[id.xy],glassTex[id.xy]);
+}
 [numthreads(8,8,1)] void Classify(uint3 id : SV_DispatchThreadID) {
     if(any(id.xy>=uint2(grid.xy))) return; wordOut[id.xy]=ClassifyLayer(id.xy);
 }
@@ -358,6 +383,8 @@ bool Land(uint2 t,out uint2 cell,out uint bits) {
     if(any(id.xy>=uint2(grid.xy))) return; uint2 cell; uint bits; if(!Land(id.xy,cell,bits) || bits!=depthOut[cell]) return;
     InterlockedMin(indexOut[cell],id.y*uint(grid.x)+id.x);
 }
+)HLSL"
+R"HLSL(  // (split: MSVC caps one string literal at 16 KB)
 // round 6 (headset: white lines along stretched sleeves and elbows): a crack in a surface's forward splat. A cell that is empty, or holds
 // a surface clearly farther (5 % + 1 cm) than the first such drawn cells on both sides of a line through it (within 4 cells; 4 lines),
 // takes the nearer of those two when they are one surface: the same layer, depths within 5 % + 1 cm, source texels at most 2 apart
@@ -388,8 +415,21 @@ bool OneSurface(uint a,uint b) {return a==b || (IsHand(a) && IsHand(b));}
     }
     depthOut[p]=ci!=EMPTY?cd:pd; indexOut[p]=ci!=EMPTY?ci:pi;
 }
+)HLSL"
+R"HLSL(  // (split: MSVC caps one string literal at 16 KB)
 // fill preference: the world and the body (1); a hand, its arm or a held part (0) never seed a fill
 uint Rank(uint idx) {return IsHand(LayerOf(Unpack(idx)))?0u:1u;}   // round 5: the body may seed (it lies behind a hand)
+// 2026-12-02: a rig seed (a hand, arm or held thing) fills a cell only where its surface was HIDDEN, not absent: the source-view point it
+// would have there lies behind the other side's rig (the other hand / its held thing, nearer there). A true disocclusion of one hand by
+// the other (a held bar sliding off the other hand) then shows that hand, not the far wall. Rank 2 beats the world (1).
+uint Side(uint L) {return (L==HAND1 || L==ARM1)?1u:0u;}
+bool Hidden(int2 p,uint idx,uint bits) {
+    const uint2 t=Unpack(idx); const uint L=LayerOf(t); float2 s;
+    const float3 Q=Backward(L,t,MulM(Ray(dstTan,(float2(p)+.5)*grid.zw))*Z(bits)+C.xyz);
+    if(!ToImage(srcTan,Q,s) || !Inside(s)) return false;
+    const uint2 n=Nearest(s); const uint Ln=LayerOf(n);
+    return IsHand(Ln) && Side(Ln)!=Side(L) && Ahead(depthTex[n])<.95*(-Q.z)-.01;
+}
 // a candidate seed: higher rank, then farther (smaller 1/z bits), then the lower texel index
 bool Better(uint r,uint d,uint i,uint br,uint bd,uint bi) {return bi==EMPTY || r>br || (r==br && (d<bd || (d==bd && (i&INDEX)<(bi&INDEX))));}
 [numthreads(8,8,1)] void Fill(uint3 id : SV_DispatchThreadID) {
@@ -400,7 +440,8 @@ bool Better(uint r,uint d,uint i,uint br,uint bd,uint bi) {return bi==EMPTY || r
         [unroll] for(int k=0;k<8;++k) {
             const int2 n=p+DIRS[k]*s; if(any(n<0) || any(n>=int2(grid.xy))) continue;
             const uint ni=indexIn[n]; if(ni==EMPTY) continue;
-            const uint nd=depthIn[n],nr=Rank(ni); if(nr==0u) continue;   // round 2: never the rig (a crack in a hand: Resolve tries its cells)
+            const uint nd=depthIn[n]; uint nr=Rank(ni);
+            if(nr==0u) {if(step.x<=4u && Hidden(p,ni,nd)) nr=2u; else continue;}   // round 2: never the rig (a crack in a hand: Resolve tries its cells), unless it was hidden (4 = sw2_rig_fill_max_step)
             if(Better(nr,nd,ni,fr,fd,fi)) {fd=nd;fi=ni;fr=nr;}
         }
         if(fi!=EMPTY) {bd=fd;bi=fi|FILLED;}
@@ -578,6 +619,7 @@ float4 Resolve(Vertex v) : SV_TARGET {
         if(done) rgb=SurfaceColour(Q,L);
         else if(edge) {}
         else if((idx&FILLED)==0u) rgb=SeedColour(idx);   // round 6: a surface landed in this cell: its own colour, never the background
+        else if(IsHand(LayerOf(Unpack(idx)))) rgb=SeedColour(idx);   // 2026-12-02: filled from a hidden rig seed (Fill): its colour, not the world pyramid
         else if(br>0u && flags.x!=0u) {   // uncovered: the background pyramid of the farthest seed's group
             const uint lb=LayerOf(Unpack(bi)); if(lb==BODY || lb==ITEM) rgb=LoadBilinear(coarseInB,uv*grid.xy*.5-.5); else rgb=LoadBilinear(coarseIn,uv*grid.xy*.5-.5);
         }
@@ -600,7 +642,7 @@ inline SpacewarpV2::SpacewarpV2(ID3D11Device* device):device_(device) {
         const auto b=compile(entry,"cs_5_0");
         if(FAILED(device_->CreateComputeShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&out))) throw std::runtime_error(std::string("spacewarp v2 CS ")+entry);
     };
-    cs("Pull0",pull0_);cs("Pull",pull_);cs("Push",push_);cs("Classify",classify_);cs("Edge",edge_);cs("Clear",clear_);cs("SplatDepth",splat_depth_);cs("SplatIndex",splat_index_);cs("Crack",crack_);cs("Fill",fill_);
+    cs("Merge",merge_);cs("Pull0",pull0_);cs("Pull",pull_);cs("Push",push_);cs("Classify",classify_);cs("Edge",edge_);cs("Clear",clear_);cs("SplatDepth",splat_depth_);cs("SplatIndex",splat_index_);cs("Crack",crack_);cs("Fill",fill_);
     {const auto b=compile("FullVS","vs_5_0");if(FAILED(device_->CreateVertexShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&vs_))) throw std::runtime_error("spacewarp v2 VS");}
     {const auto b=compile("Resolve","ps_5_0");if(FAILED(device_->CreatePixelShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&resolve_))) throw std::runtime_error("spacewarp v2 PS");}
     D3D11_BUFFER_DESC cb{};cb.ByteWidth=sizeof(SpacewarpV2Constants);cb.Usage=D3D11_USAGE_DYNAMIC;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;cb.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
@@ -612,7 +654,7 @@ inline SpacewarpV2::SpacewarpV2(ID3D11Device* device):device_(device) {
 inline bool SpacewarpV2::grids_(unsigned w,unsigned h) {
     if(w==grid_w_ && h==grid_h_ && depth_[0].t) return true;
     for(auto* set:{&depth_,&index_,&word_}) for(auto& g:*set) g={};
-    grid_w_=grid_h_=0;
+    grid_w_=grid_h_=0;merged_={};
     D3D11_TEXTURE2D_DESC d{};d.Width=w;d.Height=h;d.MipLevels=1;d.ArraySize=1;d.Format=DXGI_FORMAT_R32_UINT;d.SampleDesc.Count=1;
     d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
     for(auto* set:{&depth_,&index_,&word_}) for(auto& g:*set)
@@ -624,6 +666,7 @@ inline bool SpacewarpV2::grids_(unsigned w,unsigned h) {
         return SUCCEEDED(device_->CreateTexture2D(&e,nullptr,&g.t)) && SUCCEEDED(device_->CreateUnorderedAccessView(g.t.Get(),nullptr,&g.u)) &&
                SUCCEEDED(device_->CreateShaderResourceView(g.t.Get(),nullptr,&g.s));
     };
+    if(!make(merged_,w,h,DXGI_FORMAT_R32_FLOAT)) return false;
     for(unsigned lw=w,lh=h;lw>1 || lh>1 || levels_.empty();) {
         lw=(lw+1)/2;lh=(lh+1)/2;Level l;l.w=lw;l.h=lh;
         if(!make(l.pull,lw,lh,DXGI_FORMAT_R32G32B32A32_FLOAT) || !make(l.z,lw,lh,DXGI_FORMAT_R32G32_FLOAT) || !make(l.pushed,lw,lh,DXGI_FORMAT_R32G32B32A32_FLOAT) ||
@@ -647,6 +690,13 @@ inline bool SpacewarpV2::run(ID3D11DeviceContext* c,const SpacewarpV2Inputs& in,
     ID3D11Buffer* cbs[]{constants_.Get()};c->CSSetConstantBuffers(0,1,cbs);c->PSSetConstantBuffers(0,1,cbs);
     ID3D11ShaderResourceView* inputs[4]{in.depth,in.motion,in.rig,in.colour};c->CSSetShaderResources(0,4,inputs);
     const UINT gx=(in.width+7)/8,gy=(in.height+7)/8;
+    ID3D11ShaderResourceView* depth=in.depth;c->CSSetShaderResources(13,1,&in.glass);   // (null: reads 0, no glass texel)
+    c->CSSetShaderResources(14,1,&in.side);   // (null: reads 0, every held texel sided by geometry)
+    if(in.glass) {   // the glass layer: every later pass reads max(depth, glass) as its depth
+        ID3D11UnorderedAccessView* u[1]{merged_.u.Get()},*none[1]{};c->CSSetUnorderedAccessViews(6,1,u,nullptr);
+        c->CSSetShader(merge_.Get(),nullptr,0);c->Dispatch(gx,gy,1);c->CSSetUnorderedAccessViews(6,1,none,nullptr);
+        depth=merged_.s.Get();c->CSSetShaderResources(0,1,&depth);
+    }
     const auto bind_out=[&](int side) {ID3D11UnorderedAccessView* u[2]{side>=0?depth_[side].u.Get():nullptr,side>=0?index_[side].u.Get():nullptr};c->CSSetUnorderedAccessViews(0,2,u,nullptr);};
     const auto bind_in=[&](int side) {ID3D11ShaderResourceView* s[2]{side>=0?depth_[side].s.Get():nullptr,side>=0?index_[side].s.Get():nullptr};c->CSSetShaderResources(4,2,s);};
     {   // each texel's layer, then its word (RIGID); Splat, Fill and Resolve read the words as t6
@@ -690,13 +740,13 @@ inline bool SpacewarpV2::run(ID3D11DeviceContext* c,const SpacewarpV2Inputs& in,
         }
         c->CSSetUnorderedAccessViews(3,3,nu,nullptr);
     }
-    {ID3D11ShaderResourceView* nones[13]{};c->CSSetShaderResources(0,13,nones);c->CSSetShader(nullptr,nullptr,0);}
+    {ID3D11ShaderResourceView* nones[15]{};c->CSSetShaderResources(0,15,nones);c->CSSetShader(nullptr,nullptr,0);}
     D3D11_VIEWPORT vp{0,0,static_cast<float>(out_width),static_cast<float>(out_height),0,1};c->RSSetViewports(1,&vp);
     c->OMSetRenderTargets(1,&target,nullptr);c->OMSetBlendState(nullptr,nullptr,0xffffffff);c->OMSetDepthStencilState(nullptr,0);c->RSSetState(nullptr);
     c->IASetInputLayout(nullptr);c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     c->HSSetShader(nullptr,nullptr,0);c->DSSetShader(nullptr,nullptr,0);c->GSSetShader(nullptr,nullptr,0);
     c->VSSetShader(vs_.Get(),nullptr,0);c->PSSetShader(resolve_.Get(),nullptr,0);
-    ID3D11ShaderResourceView* ps[13]{in.depth,in.motion,in.rig,in.colour,depth_[side].s.Get(),index_[side].s.Get(),word_[1].s.Get(),nullptr,nullptr,nullptr,
+    ID3D11ShaderResourceView* ps[13]{depth,in.motion,in.rig,in.colour,depth_[side].s.Get(),index_[side].s.Get(),word_[1].s.Get(),nullptr,nullptr,nullptr,
                                      levels_[0].pushed.s.Get(),nullptr,levels_[0].pushed_b.s.Get()};c->PSSetShaderResources(0,13,ps);
     ID3D11SamplerState* samplers[]{linear_.Get()};c->PSSetSamplers(0,1,samplers);
     c->Draw(3,0);
@@ -708,6 +758,8 @@ inline bool SpacewarpV2::run(ID3D11DeviceContext* c,const SpacewarpV2Inputs& in,
 struct SpacewarpV2Cpu {
     unsigned width{},height{};std::vector<float> depth;std::vector<std::array<float,4>> motion;std::vector<std::uint8_t> rig;   // motion/rig empty: unbound
     unsigned colour_width{},colour_height{};std::vector<std::array<float,4>> colour;
+    std::vector<float> glass;   // SpacewarpV2Inputs::glass (empty: unbound)
+    std::vector<std::uint8_t> side;   // SpacewarpV2Inputs::side (empty: unbound)
 };
 namespace sw2_cpu {
 struct F2 {float x,y;};
@@ -728,16 +780,20 @@ inline float float_of(std::uint32_t u) {float f;std::memcpy(&f,&u,4);return f;}
 struct Ref {
     const SpacewarpV2Cpu& in;const SpacewarpV2Constants& k;int W,H;std::vector<std::uint32_t> dg,ig;std::vector<unsigned> lw,word;
     Ref(const SpacewarpV2Cpu& i,const SpacewarpV2Constants& kk):in(i),k(kk),W(static_cast<int>(i.width)),H(static_cast<int>(i.height)) {}
-    float depth(int x,int y) const {return in.depth[static_cast<std::size_t>(y*W+x)];}
+    float depth(int x,int y) const {const std::size_t i=static_cast<std::size_t>(y*W+x);return in.glass.empty()?in.depth[i]:std::max(in.depth[i],in.glass[i]);}   // Merge
+    bool glass(int x,int y) const {const std::size_t i=static_cast<std::size_t>(y*W+x);return !in.glass.empty() && in.glass[i]>0 && in.glass[i]>=in.depth[i];}
     std::array<float,4> mo(int x,int y) const {return in.motion.empty()?std::array<float,4>{}:in.motion[static_cast<std::size_t>(y*W+x)];}
     unsigned rig(int x,int y) const {return in.rig.empty()?0u:in.rig[static_cast<std::size_t>(y*W+x)];}
-    unsigned rig_at(int x,int y) const {   // RigAt (the shader's comment)
+    unsigned side_of(int x,int y) const {return in.side.empty()?0u:in.side[static_cast<std::size_t>(y*W+x)];}
+    unsigned rig_at(int x,int y,unsigned* sd=nullptr) const {   // RigAt (the shader's comment)
+        unsigned s0=0u;unsigned& s=sd?*sd:s0;s=side_of(x,y);
         const unsigned m=rig(x,y);if(m!=0u || depth(x,y)<=1e-7f) return m;
+        s=0u;
         const float a=ahead(depth(x,y));unsigned best=0u;const int dx[8]={1,-1,0,0,1,1,-1,-1},dy[8]={0,0,1,-1,1,-1,1,-1};
         for(int i=0;i<8;++i) {
             const int nx=x+dx[i],ny=y+dy[i];if(nx<0 || ny<0 || nx>=W || ny>=H) continue;
             const unsigned kn=rig(nx,ny);if(kn<252u || kn==255u) continue;
-            const float an=ahead(depth(nx,ny));if(std::abs(an-a)<=.05f*an+.01f) best=std::max(best,kn);
+            const float an=ahead(depth(nx,ny));if(std::abs(an-a)<=.05f*an+.01f) {best=std::max(best,kn);if(s==0u && kn==253u) s=side_of(nx,ny);}
         }
         return best;
     }
@@ -759,9 +815,12 @@ struct Ref {
         x=std::clamp(static_cast<int>(std::floor(s.x*k.grid[0]+k.jit[0])),0,W-1);y=std::clamp(static_cast<int>(std::floor(s.y*k.grid[1]+k.jit[1])),0,H-1);
     }
     static float seg(F3 p,F3 a,F3 b) {const F3 ab=b-a;const float u=sat(dot(p-a,ab)/std::max(dot(ab,ab),1e-12f));return len(p-(a+ab*u));}
-    unsigned hand_side(F3 P) const {
+    unsigned hand_side(F3 P,bool arm) const {   // mirrors HandSide(): arms by palm -> elbow, held things by palm -> weapon tip
         const bool on0=k.palm0[3]>0,on1=k.palm1[3]>0;
-        if(on0 && on1) return seg(P,xyz(k.palm0),k.tip0[3]>0?xyz(k.tip0):xyz(k.palm0))<=seg(P,xyz(k.palm1),k.tip1[3]>0?xyz(k.tip1):xyz(k.palm1))?HAND0:HAND1;
+        const F3 e0=arm?(k.elb0[3]>0?xyz(k.elb0):xyz(k.palm0)):(k.tip0[3]>0?xyz(k.tip0):xyz(k.palm0)),e1=arm?(k.elb1[3]>0?xyz(k.elb1):xyz(k.palm1)):(k.tip1[3]>0?xyz(k.tip1):xyz(k.palm1));
+        const auto fingers=[&](F3 palm,const float* elb) {const F3 d=palm-xyz(elb);const float l=len(d);return elb[3]>0 && l>1e-4f?palm+d*(.09f/l):palm;};   // mirrors Fingers()
+        const F3 a0=arm?fingers(xyz(k.palm0),k.elb0):xyz(k.palm0),a1=arm?fingers(xyz(k.palm1),k.elb1):xyz(k.palm1);
+        if(on0 && on1) return seg(P,a0,e0)<=seg(P,a1,e1)?HAND0:HAND1;
         if(on0) return HAND0;
         if(on1) return HAND1;
         return BODY;
@@ -770,15 +829,16 @@ struct Ref {
     unsigned classify_layer(int x,int y) const {
         if(depth(x,y)<=1e-7f) return SKY;
         if(k.flags[2]) {
-            const unsigned m=rig_at(x,y);if(m==255u) return BODY;
+            unsigned sd=0u;const unsigned m=rig_at(x,y,&sd);if(m==255u) return BODY;
             if(m==251u) return ITEM;
+            if(m==253u && ((sd==1u && k.palm0[3]>0) || (sd==2u && k.palm1[3]>0))) return sd==1u?HAND0:HAND1;
             if(m>=252u) {
-                const unsigned s=hand_side(source_point(x,y));
+                const unsigned s=hand_side(source_point(x,y),m==254u || m==252u);
                 if((m==254u || m==252u) && ((s==HAND0 && k.elb0[3]>0) || (s==HAND1 && k.elb1[3]>0))) return s==HAND0?ARM0:ARM1;
                 return s;
             }
         }
-        if(k.flags[1] && k.terms[2]>0 && mo(x,y)[3]>=k.terms[3]) return MOVER;
+        if(k.flags[1] && k.terms[2]>0 && mo(x,y)[3]>=k.terms[3] && !glass(x,y)) return MOVER;
         return STILL;
     }
     static bool is_hand(unsigned L) {return L==HAND0 || L==HAND1 || L==ARM0 || L==ARM1;}
@@ -850,6 +910,14 @@ struct Ref {
         cx=static_cast<int>(fx);cy=static_cast<int>(fy);return true;
     }
     unsigned rank(std::uint32_t idx) const {int x,y;unpack(idx,x,y);return is_hand(layer(x,y))?0u:1u;}
+    static unsigned side(unsigned L) {return (L==HAND1 || L==ARM1)?1u:0u;}
+    bool hidden(int px,int py,std::uint32_t idx,std::uint32_t bits) const {   // mirrors Hidden() in the Fill shader
+        int tx,ty;unpack(idx,tx,ty);const unsigned L=layer(tx,ty);
+        const F3 Q=backward(L,tx,ty,mulM(ray(k.dst_tan,{(static_cast<float>(px)+.5f)*k.grid[2],(static_cast<float>(py)+.5f)*k.grid[3]}))*zof(bits)+xyz(k.C));
+        F2 s;if(!to_image(k.src_tan,Q,s) || !inside(s)) return false;
+        int nx,ny;nearest(s,nx,ny);const unsigned Ln=layer(nx,ny);
+        return is_hand(Ln) && side(Ln)!=side(L) && ahead(depth(nx,ny))<.95f*(-Q.z)-.01f;
+    }
     bool target_of(int x,int y,F2& o) const {
         const unsigned L=lw[static_cast<std::size_t>(y*W+x)];
         const F3 q=L==SKY?mulMT(ray(k.src_tan,texel_uv(x,y))):mulMT(forward(L,x,y,source_point(x,y))-xyz(k.C));
@@ -921,7 +989,7 @@ struct Ref {
                 for(int j=0;j<8;++j) {
                     const int nx=x+DX[j]*static_cast<int>(s),ny=y+DY[j]*static_cast<int>(s);if(nx<0 || ny<0 || nx>=W || ny>=H) continue;
                     const std::size_t q=static_cast<std::size_t>(ny*W+nx);if(ig[q]==EMPTY) continue;
-                    const unsigned nr=rank(ig[q]);if(nr==0) continue;if(better(nr,dg[q],ig[q],fr,fd,fi)) {fd=dg[q];fi=ig[q];fr=nr;}
+                    unsigned nr=rank(ig[q]);if(nr==0) {if(s<=sw2_rig_fill_max_step && hidden(x,y,ig[q],dg[q])) nr=2;else continue;}if(better(nr,dg[q],ig[q],fr,fd,fi)) {fd=dg[q];fi=ig[q];fr=nr;}
                 }
                 if(fi!=EMPTY) {d2[p]=fd;i2[p]=fi|FILLED;}
             }
@@ -1095,6 +1163,7 @@ struct Ref {
         if(done) return surface_colour(Q,L);
         F3 e;if((idx&FILLED) && border_extend(uv,cx,cy,e)) return e;
         if(!(idx&FILLED)) return seed_colour(idx);
+        {int tx,ty;unpack(idx,tx,ty);if(is_hand(layer(tx,ty))) return seed_colour(idx);}   // filled from a hidden rig seed
         if(br>0 && k.flags[0]) {int tx,ty;unpack(bi,tx,ty);const unsigned lb=layer(tx,ty);return load_bilinear(lv[0],lb==BODY || lb==ITEM?1:0,uv.x*k.grid[0]*.5f-.5f,uv.y*k.grid[1]*.5f-.5f);}
         return seed_colour(br>0?bi:idx);
     }

@@ -21,6 +21,7 @@
 #pragma comment(lib,"d3d11.lib")
 #pragma comment(lib,"d3dcompiler.lib")
 using Microsoft::WRL::ComPtr;
+static int held_side=-1;   // 2026-12-03: mode 3 marks its held draw with this hand (RigMask::mark_held_side, paired mode): the copy's u5
 static int failures=0;static bool quiet=false;   // v1327: the v1326 control run expects failures and prints none
 #define CHECK(x) do {if(!(x)) {if(!quiet) std::printf("FAIL %s:%d %s\n",__FILE__,__LINE__,#x);++failures;}} while(0)
 constexpr UINT N=64;
@@ -120,7 +121,7 @@ static void run(bool d24,int mode,int foreign=0,bool publish=true) {
         c->UpdateSubresource(cb.Get(),0,nullptr,k,0,0);c->VSSetShader(v,nullptr,0);
         ID3D11ShaderResourceView* pair[2]{rig && ring?prev_view.Get():skin,rig && ring?rig_view.Get():nullptr};c->VSSetShaderResources(0,2,pair);
         d2vr::RigMask::Scope scope(c.Get(),1);
-        if(rig && mode==3) {CHECK(!d2vr::RigMask::draw_is_rig());d2vr::RigMask::mark_held();}
+        if(rig && mode==3) {CHECK(!d2vr::RigMask::draw_is_rig());if(held_side>=0) d2vr::RigMask::mark_held_side(held_side);else d2vr::RigMask::mark_held();}
         if(rig && ring) {
             CHECK(d2vr::RigMask::draw_is_rig());
             // v1206: the tagged ring. This draw is render 8's; its receipt's previous render is 6. The NEXT render's skin copy (9) is issued
@@ -203,13 +204,14 @@ static void run(bool d24,int mode,int foreign=0,bool publish=true) {
     std::vector<float> mvi(N*N*2);for(UINT y=0;y<N;++y) for(UINT x=0;x<N;++x) mvi[(y*N+x)*2]=x<N/4?20.f:x<N/2?.6f:.001f; // v1213: 0.6 widths = a fast swing, true motion (not wild)
     D3D11_TEXTURE2D_DESC mvd=t;mvd.Format=DXGI_FORMAT_R32G32_FLOAT;mvd.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;D3D11_SUBRESOURCE_DATA mvs{mvi.data(),N*8,0};
     ComPtr<ID3D11Texture2D> mvt;dev->CreateTexture2D(&mvd,&mvs,&mvt);ComPtr<ID3D11ShaderResourceView> mv_srv;dev->CreateShaderResourceView(mvt.Get(),nullptr,&mv_srv);
-    ID3D11ShaderResourceView* in[3]{depth_srv.Get(),rig_srv.Get(),mv_srv.Get()};ID3D11UnorderedAccessView* outs[3]{mask_uav.Get(),counts_uav.Get(),rig_keys.Get()};
+    ID3D11ShaderResourceView* in[3]{depth_srv.Get(),rig_srv.Get(),mv_srv.Get()};D3D11_TEXTURE2D_DESC sdd=mt;sdd.Format=DXGI_FORMAT_R8_UINT;ComPtr<ID3D11Texture2D> side;dev->CreateTexture2D(&sdd,nullptr,&side);ComPtr<ID3D11UnorderedAccessView> side_uav;dev->CreateUnorderedAccessView(side.Get(),nullptr,&side_uav);
+    ID3D11UnorderedAccessView* outs[6]{mask_uav.Get(),counts_uav.Get(),rig_keys.Get(),nullptr,nullptr,held_side>=0?side_uav.Get():nullptr};   // u5 unbound (held_side < 0): harmless
     std::vector<std::uint8_t> rb; // the rig depth as (float depth, float class) per pixel, read before the copy zeroes the keys
     if(rig_keys) {ComPtr<ID3D11Resource> kr;rig_keys->GetResource(&kr);ComPtr<ID3D11Texture2D> kt;kr.As(&kt);const auto kb=read_back(dev.Get(),c.Get(),kt.Get(),4);rb.resize(N*N*8);
-        for(UINT p=0;p<N*N;++p) {std::uint32_t key;std::memcpy(&key,&kb[p*4],4);const std::uint32_t bits=key>>2;float v[2];std::memcpy(&v[0],&bits,4);v[1]=float(key&3u);std::memcpy(&rb[p*8],v,8);}}
-    c->CSSetShader(cs.Get(),nullptr,0);c->CSSetShaderResources(0,3,in);c->CSSetUnorderedAccessViews(0,3,outs,nullptr);c->CSSetConstantBuffers(0,1,kbuf.GetAddressOf());
+        for(UINT p=0;p<N*N;++p) {std::uint32_t key;std::memcpy(&key,&kb[p*4],4);const std::uint32_t bits=(key>>3)<<1;float v[2];std::memcpy(&v[0],&bits,4);v[1]=float(key&7u);std::memcpy(&rb[p*8],v,8);}}   // 2026-12-03: three class bits, the lowest depth bit dropped
+    c->CSSetShader(cs.Get(),nullptr,0);c->CSSetShaderResources(0,3,in);c->CSSetUnorderedAccessViews(0,6,outs,nullptr);c->CSSetConstantBuffers(0,1,kbuf.GetAddressOf());
     c->Dispatch(N/8,N/8,1);
-    ID3D11ShaderResourceView* none[3]{};ID3D11UnorderedAccessView* no[3]{};c->CSSetShaderResources(0,3,none);c->CSSetUnorderedAccessViews(0,3,no,nullptr);
+    ID3D11ShaderResourceView* none[3]{};ID3D11UnorderedAccessView* no[6]{};c->CSSetShaderResources(0,3,none);c->CSSetUnorderedAccessViews(0,6,no,nullptr);
     D3D11_SHADER_RESOURCE_VIEW_DESC msd{};msd.Format=DXGI_FORMAT_R8_UINT;msd.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;msd.Texture2D.MipLevels=1;
     ComPtr<ID3D11ShaderResourceView> mask_srv;dev->CreateShaderResourceView(mask.Get(),&msd,&mask_srv);
     const bool guarded=d2vr::RigMask::guard(c.Get(),mvt.Get(),mask_srv.Get(),N,N);CHECK(guarded);
@@ -235,6 +237,10 @@ static void run(bool d24,int mode,int foreign=0,bool publish=true) {
         std::uint32_t mv;std::memcpy(&mv,&c1[(y*N+x)*4],4);if(inside && nx<0 && mv!=0x00ff00ffu) {if(!mv_bad++) std::printf("second target %08x at %u,%u%s",mv,x,y,"\n");} // the engine's second target: its own draw only
     }
     CHECK(wrong==0);CHECK(rig_px>300);CHECK(mv_bad==0);std::fflush(stdout);
+    if(held_side>=0) {   // every held (253) texel carries its hand + 1 on the UAV path (the v1285 replay knows no hand: 0), every other texel 0
+        const auto sb=read_back(dev.Get(),c.Get(),side.Get(),1);unsigned sided=0,bad=0;const unsigned want_side=rig_keys?unsigned(held_side)+1u:0u;
+        for(UINT p=0;p<N*N;++p) {if(m[p]==253) {++sided;bad+=sb[p]!=want_side;} else bad+=sb[p]!=0;}
+        CHECK(mode==3 && sided==rig_px && bad==0);std::printf("%s held side %d (%s): %u held texels, %u with another side value than %u (want 0)\n",d24?"D24":"D32",held_side,rig_keys?"uav":"v1285",sided,bad,want_side);}
     std::printf("%s: rig pixels %u, max |rig - scene| %.3g (%.2f %s)\n",d24?"D24":"D32",rig_px,worst,worst_steps,d24?"D24 steps":"ulp");
 }
 int main() {
@@ -248,6 +254,8 @@ int main() {
         reproduced=reproduced && d2vr::RigMask::lost_events_.load()>lost_rig && failures>before_rig;failures=before;CHECK(reproduced);
         std::printf("v1326 control (no scene depth named): held and rig keys %s\n",reproduced?"lost, as the sims found":"NOT lost - the control does not reproduce the bug");
     }
+    for(const bool legacy:{false,true}) for(const int side:{0,1}) {   // 2026-12-03: a held draw marked with its hand: the same mask (253), the hand in u5
+        d2vr::RigMask::legacy_replay=legacy;d2vr::RigMask::paired=true;held_side=side;run(true,3);run(false,3);held_side=-1;d2vr::RigMask::paired=false;}
     d2vr::RigMask::legacy_replay=false;
     if(failures) {std::printf("rig_mask_check: %d failure(s)\n",failures);return 1;}
     std::printf("PASS: rig_mask_check (replay through RigMask::Scope, SV_Position-only PS on a VS with SV_Position second, engine state restored, copy/compare)\n");

@@ -64,23 +64,29 @@ namespace d2vr {
 // cannot use it, and the start-up/vanish garbage (40,000 px) stays caught.
 // v1288: u2 = the UAV replay's mask keys (R32_UINT: asuint(rig depth) << 2 | 0 rig / 1 own / 2 held, InterlockedMax), read in place of t1
 // and zeroed here for the next render (the v1285 replay leaves u2 unbound: reads 0, t1 as before).
+// 2026-12-03 (user: a sword crossing the other hand's weapon tears, a thin background line): the key carries three class bits,
+// (asuint(z) >> 1) << 3 | class (the lowest mantissa bit of the depth is dropped: <= 1 ulp, inside eps), class 4/5 = a held draw whose hand
+// the placement knows (RigMask::mark_held_side 0/1). u5 (R8_UINT, optional) = that hand + 1 for a held texel, 0 unknown: spacewarp v2 takes
+// it over its geometric guess (the nearer palm-to-tip segment). The glass keys (u3) keep asuint(z) << 2 | class.
 inline constexpr char rig_mask_copy_source[]=
     "Texture2D<float> z:register(t0);Texture2D<float2> r:register(t1);Texture2D<float2> mv:register(t2);RWTexture2D<uint> o:register(u0);RWByteAddressBuffer n:register(u1);"
-    "RWTexture2D<uint> rk:register(u2);cbuffer C:register(b0){float4 k;};groupshared uint g[4];"
+    "RWTexture2D<uint> rk:register(u2);RWTexture2D<uint> gk:register(u3);RWTexture2D<float> go:register(u4);RWTexture2D<uint> so:register(u5);cbuffer C:register(b0){float4 k;};groupshared uint g[6];"
     "[numthreads(8,8,1)] void main(uint3 i:SV_DispatchThreadID,uint t:SV_GroupIndex){"
-    "if(t<4) g[t]=0;GroupMemoryBarrierWithGroupSync();"
+    "if(t<6) g[t]=0;GroupMemoryBarrierWithGroupSync();"
     "const bool inside=all(float2(i.xy)<k.zw);const float d=z.Load(int3(i.xy,0));const uint kq=rk[i.xy];rk[i.xy]=0;"
-    "const float2 rq=kq?float2(asfloat(kq>>2),float(kq&3u)):r.Load(int3(i.xy,0));const float q=rq.x;"
+    "const uint kc=kq&7u;const float2 rq=kq?float2(asfloat((kq>>3)<<1),float(kc)):r.Load(int3(i.xy,0));const float q=rq.x;"
     "const float e=k.x+k.y*d,a=abs(q-d);const bool rig=inside && d>0 && q>0 && a<=e,held=rig && rq.y>1.5,own=rig && !held && rq.y>0.5;"
-    "o[i.xy]=held?(rq.y>2.5?251:253):own?255:rig?254:0;"
+    "o[i.xy]=held?(rq.y>2.5 && rq.y<3.5?251:253):own?255:rig?254:0;so[i.xy]=held && kq && kc>=4u?kc-3u:0;"
     "\n#ifdef D2VR_KEY_DEBUG\nif(!rig && inside && d>0 && q>0) o[i.xy]=d>q?249:248;\n#endif\n"
     "if(rig) InterlockedAdd(g[0],1);else if(inside && d>0 && q>0 && a<=64*e) InterlockedAdd(g[1],1);"
     "if(own) InterlockedAdd(g[2],1);"
     "const float2 m=mv.Load(int3(i.xy,0))*k.zw;const float b=k.z;const bool wild=rig && !held && !(dot(m,m)<=b*b);if(wild) {o[i.xy]=252;InterlockedAdd(g[3],1);}"
-    "GroupMemoryBarrierWithGroupSync();if(t<4 && g[t]) n.InterlockedAdd(t*4,g[t]);}";
+    "const uint gq=gk[i.xy];gk[i.xy]=0;const float gz=asfloat(gq>>2);const bool glass=inside && gq && gz>d+e,gheld=glass && (gq&3u)==2u;go[i.xy]=glass?gz:0;"
+    "if(gheld && !rig) o[i.xy]=253;if(glass) InterlockedAdd(g[4],1);if(gheld) InterlockedAdd(g[5],1);"
+    "GroupMemoryBarrierWithGroupSync();if(t<6 && g[t]) n.InterlockedAdd(t*4,g[t]);}";
 // eps for a depth view format: D24 one step is 2^-24 (the replay's float z vs the stored 24-bit value: half a step + rounding); float: 4 ulp.
 inline void rig_mask_eps(DXGI_FORMAT depth_srv,float& absolute,float& relative) noexcept {
-    if(depth_srv==DXGI_FORMAT_R24_UNORM_X8_TYPELESS || depth_srv==DXGI_FORMAT_D24_UNORM_S8_UINT) {absolute=2.f/16777215.f;relative=0;}
+    if(depth_srv==DXGI_FORMAT_R24_UNORM_X8_TYPELESS || depth_srv==DXGI_FORMAT_D24_UNORM_S8_UINT) {absolute=3.f/16777215.f;relative=0;}   // v1598: 3 (the key drops one low depth bit for the hand side: up to ~2 steps)
     else if(depth_srv==DXGI_FORMAT_R16_UNORM || depth_srv==DXGI_FORMAT_D16_UNORM) {absolute=2.f/65535.f;relative=0;}
     else {absolute=1e-9f;relative=4.f/8388608.f;}
 }
@@ -176,10 +182,52 @@ public:
     // v1569 (user, D2 headset: "the weapon on the hip ghosts while walking - only with spacewarp, old and new, not in native stereo"; belt
     // mines fine): as 255 the body rule gave a holster hanging along the thigh the leg's step. In paired mode a body-carried item is its own
     // class, 251 (spacewarp v2 layer ITEM: the torso rule, no legs); the RT fallback replay keeps it 255.
-    static void mark_body_item() noexcept {mark_held();if(tl_held_) {tl_held_body_=true;body_items_.fetch_add(1,std::memory_order_relaxed);}}
+    static void mark_body_item() noexcept {
+        if(tl_glass_) {tl_glass_=false;glass_body_items_.fetch_add(1,std::memory_order_relaxed);return;}   // a glass item on the body: no layer (as before)
+        mark_held();if(tl_held_) {tl_held_body_=true;tl_side_=-1;body_items_.fetch_add(1,std::memory_order_relaxed);}}
+    // 2026-12-03: a held draw whose hand (0/1, weapon_draw::Result::side) the placement knows: the mask key's class 4/5 (paired mode), the
+    // copy's u5. A draw already held only gains its side; a body item has none.
+    static void mark_held_side(int side) noexcept {
+        if(!tl_held_) mark_held();
+        if(tl_held_ && !tl_held_body_ && (side==0 || side==1)) {tl_side_=side;held_sided_.fetch_add(1,std::memory_order_relaxed);}}
+    static int draw_held_side() noexcept {return tl_side_;}
+    inline static thread_local int tl_side_{-1};inline static std::atomic<std::uint64_t> held_sided_{};
     inline static std::atomic<std::uint64_t> body_items_{};inline static thread_local bool tl_held_body_{};
+    // 2026-12-03 glass layer (user: "glass objects look doubled while you move with Spacewarp on"): a translucent draw writes no depth, so
+    // spacewarp moved its pixels with the depth of the opaque surface behind it, and a held glass never reached the mask (mark_held outcome 2).
+    // In the paired (true stereo) mask, a draw of the engine's ALPHA_LIT (38) or DEPTHALPHA_LIT (33) pass on the scene depth that writes no
+    // depth is replayed (replay_glass: the fast UAV path only) into an R32_UINT key texture: InterlockedMax(asuint(z) << 2 | 2 held / 0),
+    // depth GREATER_EQUAL against the engine's depth (reverse-Z: in front of the opaque), no depth write, no slices. World glass only when
+    // ObjectMotion read the draw's model rows (glass_rows: no particles). FsrTaa's copy (u3 keys -> u4 R32_FLOAT, 0 none; keys zeroed) keeps a
+    // key in front of the final depth and marks a held glass 253 where the mask is 0; spacewarp v2 takes it as SpacewarpV2Inputs::glass.
+    // Knob build/spacewarp-glass (dxgi_probe -> glass_knob): off (nothing replays: the old behaviour), held (only held glass), all (default).
+    // glass_lens (dxgi_probe, a lens / spyglass view this frame): all behaves as held. Not in the one-view (alternate-eye) mask.
+    inline static std::atomic<int> glass_mode{2};inline static std::atomic<bool> glass_lens{};
+    // 2026-12-03 (user, headset v1596: glass "got better", but while walking what is seen through it moved a lot; standing and turning: fine):
+    // one depth per pixel cannot carry both a pane and the room behind it. A see-through PANE (a window, a display case: a flat draw of at most
+    // this many indices/vertices; a quad 6, a box 36) keeps the depth behind it, a glass OBJECT (a bottle, a glass: hundreds) its own.
+    // Held glass always. Knob build/spacewarp-glass-pane (a number; 0: every world glass is an object).
+    inline static std::atomic<unsigned> glass_pane_max{36};
+    static constexpr bool glass_is_pane(unsigned count,bool held,unsigned pane_max) noexcept {return !held && count<=pane_max;}
+    static void glass_knob(const std::string& text) noexcept {glass_mode.store(text.rfind("off",0)==0?0:text.rfind("held",0)==0?1:2,std::memory_order_relaxed);}
+    static void glass_rows() noexcept {tl_glass_rows_=true;}
+    static bool glass_candidate() noexcept {return tl_glass_;}   // v1593 review: ObjectMotion gathers rows for it even without weapon placement   // ObjectMotion: this draw has model rows (a mesh, not a particle batch)
+    static bool eye_had_glass(unsigned e) noexcept {   // FsrTaa's copy: as eye_had_rig
+        e&=1u;const auto n=eye_glass_[e].exchange(0,std::memory_order_relaxed);
+        return n || eye_glass_last_[e].exchange(n,std::memory_order_relaxed);
+    }
+    inline static std::array<std::atomic<std::uint64_t>,2> glass_seen_{},glass_replays_{},eye_glass_{},eye_glass_last_{};   // [0] pass 33, [1] pass 38; per eye
+    inline static std::array<std::atomic<std::uint64_t>,3> glass_skips_{};   // legacy replay / no UAV kit, no target, no room (engine PS UAVs or > 6 RTVs)
+    inline static std::atomic<std::uint64_t> glass_held_{},glass_body_items_{},glass_panes_{};
+    inline static thread_local bool tl_glass_{},tl_glass_held_{},tl_glass_rows_{};
+    static std::string glass_json() {
+        const auto a=[](const std::atomic<std::uint64_t>& v) {return std::to_string(v.load());};
+        return "{\"mode\":"+std::to_string(glass_mode.load())+",\"lens\":"+(glass_lens.load()?"true":"false")+",\"seen\":["+a(glass_seen_[0])+","+a(glass_seen_[1])+"],\"replays\":["+a(glass_replays_[0])+","+a(glass_replays_[1])+
+               "],\"held\":"+a(glass_held_)+",\"panes\":"+a(glass_panes_)+",\"pane_max\":"+std::to_string(glass_pane_max.load())+",\"body_items\":"+a(glass_body_items_)+",\"skips\":["+a(glass_skips_[0])+","+a(glass_skips_[1])+","+a(glass_skips_[2])+"]}";
+    }
     static void mark_held() noexcept {
         if(tl_rig_) {held_marks_[4].fetch_add(1,std::memory_order_relaxed);return;}
+        if(tl_glass_) {tl_glass_held_=true;return;}   // a held glass: the glass layer's held class (was outcome 2)
         unsigned outcome=tl_depth_?0u:tl_scoped_?2u:5u;
         if(!tl_depth_ && tl_unmapped_c_) {outcome=unmapped_writes_scene_depth(tl_unmapped_c_);tl_depth_=outcome==1;}
         held_marks_[outcome].fetch_add(1,std::memory_order_relaxed);
@@ -504,11 +552,11 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
     static std::uint64_t take_view_draws() noexcept {return view_draws_.exchange(0,std::memory_order_relaxed);}
     // v1288: `keys` = the UAV replay's mask keys (the copy shader's u2; its srv/rtv are then null: nothing to bind at t1, nothing to clear)
     static bool target(ID3D11Resource* depth,Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srv,Microsoft::WRL::ComPtr<ID3D11RenderTargetView>& rtv,
-                       Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>* keys=nullptr) {
+                       Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>* keys=nullptr,Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>* glass=nullptr) {   // glass: the glass layer's keys (u3)
         std::lock_guard<std::mutex> lock(mutex_);
         if(!depth || target_.depth!=depth || !(target_.srv || (target_.mask_uav && keys))) {if(depth && target_.depth && target_.depth!=depth) take_miss_.fetch_add(1,std::memory_order_relaxed);return false;}
         since_take_.store(0,std::memory_order_relaxed);   // v1327: the keys replayed so far are taken
-        srv=target_.srv;rtv=target_.rtv;if(keys) *keys=target_.mask_uav;return true;
+        srv=target_.srv;rtv=target_.rtv;if(keys) *keys=target_.mask_uav;if(glass) *glass=target_.glass_uav;return true;
     }
     static void reset() noexcept {std::lock_guard<std::mutex> lock(mutex_);
         for(auto& r:ring_) {r.ready.store(false);r.clear();r.device=nullptr;r.bytes=0;}
@@ -531,7 +579,7 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
          <<",\"uploads\":"<<uploads_.load()<<",\"no_upload_yet\":"<<no_upload_.load()<<",\"layout_refused\":"<<layout_refused_.load()
          <<",\"fingerprint\":["<<fp_[0].load()<<','<<fp_[1].load()<<','<<fp_[2].load()<<','<<fp_[3].load()<<','<<static_cast<long long>(fp_first_diff_.load())<<']'
          <<",\"repeats\":"<<ring_repeats_.load()<<",\"late\":"<<ring_late_.load()<<",\"young\":"<<ring_young_.load()<<",\"run\":["<<ring_[0].run.load()<<','<<ring_[1].run.load()<<','<<ring_[2].run.load()<<"]}},\"buffers\":"<<published_buffers_.load()<<",\"rig_draws_last_present\":"<<rig_draws_last_.load()
-         <<",\"held_draws\":"<<held_draws_.load()<<",\"body_items\":"<<body_items_.load()<<",\"held_marks\":["<<held_marks_[0].load()<<','<<held_marks_[1].load()<<','<<held_marks_[2].load()<<','<<held_marks_[3].load()<<','<<held_marks_[4].load()<<','<<held_marks_[5].load()<<']'<<",\"target\":{\"on\":"<<(target_on.load()?"true":"false")<<",\"draws\":"<<target_draws_.load()
+         <<",\"held_draws\":"<<held_draws_.load()<<",\"body_items\":"<<body_items_.load()<<",\"held_sided\":"<<held_sided_.load()<<",\"held_marks\":["<<held_marks_[0].load()<<','<<held_marks_[1].load()<<','<<held_marks_[2].load()<<','<<held_marks_[3].load()<<','<<held_marks_[4].load()<<','<<held_marks_[5].load()<<']'<<",\"target\":{\"on\":"<<(target_on.load()?"true":"false")<<",\"draws\":"<<target_draws_.load()
          <<",\"misses\":"<<target_misses_.load()<<",\"slice_misses\":["<<target_slice_misses_[0].load()<<','<<target_slice_misses_[1].load()<<"],\"zero_draw_renders\":{\"lent\":"<<target_lent_.load()<<",\"empty\":"<<target_empty_.load()<<'}'<<",\"valid_renders\":"<<target_valid_.load()<<",\"invalid_renders\":"<<target_invalid_.load()<<",\"no_retarget\":["<<no_retarget_[0].load()<<','<<no_retarget_[1].load()<<"],\"invalid_by_no_retarget\":"<<invalid_no_retarget_.load()<<",\"no_retarget_draws\":"<<no_retarget_json()<<",\"instanced_not_rig\":"<<not_rig_.load()<<",\"draws_last_render\":"<<target_draws_last_.load()<<'}'<<",\"rig_draws\":"<<rig_draws_.load()<<",\"replays_last_present\":"<<replays_last_.load()<<",\"replays\":"<<replays_.load()
          <<",\"skipped\":{\"no_depth_view\":"<<no_dsv_.load()<<",\"msaa\":"<<msaa_.load()<<"},\"failures\":"<<failures_.load();
         o<<",\"paired\":{\"on\":"<<(paired.load()?"true":"false")<<",\"eye_replays\":["<<eye_replays_total_[0].load()<<','<<eye_replays_total_[1].load()<<"],\"body_published\":"<<(body_published()?"true":"false")<<'}'; // v1555
@@ -565,8 +613,8 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
             nested_=tl_scope_depth_++>0;
             if(nested_) {nested_scopes_.fetch_add(1,std::memory_order_relaxed);return;}
             tl_probe_display_=~0ull;
-            tl_rig_=false;tl_own_=false;tl_held_=false;tl_held_body_=false;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_pass_=pass;tl_unmapped_c_=nullptr;tl_scoped_=false;
-            tl_eye_=-1;tl_body_=false;
+            tl_rig_=false;tl_own_=false;tl_held_=false;tl_held_body_=false;tl_side_=-1;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_pass_=pass;tl_unmapped_c_=nullptr;tl_scoped_=false;
+            tl_eye_=-1;tl_body_=false;tl_glass_=tl_glass_held_=tl_glass_rows_=false;
             if(!c || !enabled.load(std::memory_order_relaxed)) return;
             const std::uintptr_t one_view=view.load(std::memory_order_relaxed);
             if(!one_view) {   // v1555: a paired frame; with the paired mask, the eye whose view this pass renders
@@ -581,7 +629,11 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
             ID3D11DepthStencilState* bound{};UINT ref{};c->OMGetDepthStencilState(&bound,&ref);
             const int writes=writes_depth(bound);
             if(bound) bound->Release(); // the cache keeps its own reference
-            if(writes<=0) return;
+            if(writes<=0) {   // 2026-12-03: a translucent draw of the paired mask's eye view: a glass candidate (glass_mode)
+                if(writes==0 && tl_eye_>=0 && (pass==33 || pass==38) && glass_mode.load(std::memory_order_relaxed)>0 && on_scene_depth(c)) {
+                    tl_glass_=true;c_=c;glass_seen_[pass==33?0:1].fetch_add(1,std::memory_order_relaxed);}
+                return;
+            }
             if(!on_scene_depth(c)) {other_depth_.fetch_add(1,std::memory_order_relaxed);return;}   // v1327: another depth (never the target's)
             tl_rig_=is_rig(c);tl_depth_=true;c_=c; // v1183: every depth-writing one-view draw may be replayed (rig, or held when ObjectMotion marks it)
             if(tl_rig_) {rig_draws_.fetch_add(1,std::memory_order_relaxed);rig_draws_frame_.fetch_add(1,std::memory_order_relaxed);}
@@ -594,10 +646,13 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
             if(c_ && draw && targets && (tl_rig_ || tl_held_)) {
                 const auto before=replays_.load(std::memory_order_relaxed);replay(c_,args,draw,targets,targets_uav);
                 if(tl_eye_>=0 && replays_.load(std::memory_order_relaxed)!=before) {eye_replays_[tl_eye_].fetch_add(1,std::memory_order_relaxed);eye_replays_total_[tl_eye_].fetch_add(1,std::memory_order_relaxed);} // v1555
+            } else if(c_ && draw && tl_glass_ && (tl_glass_held_ || (tl_glass_rows_ && glass_mode.load(std::memory_order_relaxed)==2 && !glass_lens.load(std::memory_order_relaxed)))) {
+                if(glass_is_pane(args.count,tl_glass_held_,glass_pane_max.load(std::memory_order_relaxed))) glass_panes_.fetch_add(1,std::memory_order_relaxed);   // a pane: the depth behind it
+                else replay_glass(c_,args,draw,targets_uav);
             }
             c_=nullptr;
         }
-        ~Scope() {--tl_scope_depth_;if(nested_) return;tl_eye_=-1;tl_body_=false;restore_t0();tl_held_view_.Reset();tl_rig_=false;tl_held_=false;tl_held_body_=false;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_prepass_=false;tl_unmapped_c_=nullptr;tl_scoped_=false;if(tl_current_) {tl_current_->Release();tl_current_=nullptr;}}
+        ~Scope() {--tl_scope_depth_;if(nested_) return;tl_glass_=tl_glass_held_=tl_glass_rows_=false;tl_eye_=-1;tl_body_=false;restore_t0();tl_held_view_.Reset();tl_rig_=false;tl_held_=false;tl_held_body_=false;tl_side_=-1;tl_no_target_=false;clear_swap();tl_depth_=false;tl_target_[0]=tl_target_[1]=false;tl_prepass_=false;tl_unmapped_c_=nullptr;tl_scoped_=false;if(tl_current_) {tl_current_->Release();tl_current_=nullptr;}}
         void restore_t0() noexcept {
             if(!tl_saved_set_ || !c_) return;
             c_->VSSetShaderResources(tl_saved_slot_,1,&tl_saved_t0_);if(tl_saved_t0_) tl_saved_t0_->Release();
@@ -613,11 +668,11 @@ private:
         Microsoft::WRL::ComPtr<ID3D11Texture2D> trg;std::array<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>,2> trg_rtv;std::array<Microsoft::WRL::ComPtr<ID3D11DepthStencilView>,2> trg_dsv; // v1190; v1199 two slices
         // v1286 UAV replay (instead of trg/trg_rtv/trg_dsv): the mask's UAV, the slices' keys (R32_UINT, 2 slices) and their UAV, and the UAVs
         // made on take_target's outputs (one per eye; a cached view holds its texture, so the address key cannot be reused meanwhile)
-        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> mask_uav,key_uav;Microsoft::WRL::ComPtr<ID3D11Texture2D> keys;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> mask_uav,key_uav,glass_uav;Microsoft::WRL::ComPtr<ID3D11Texture2D> keys;   // glass_uav: the glass layer's keys (R32_UINT)
         std::array<std::pair<ID3D11Resource*,Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>>,2> outs{};unsigned next_out{};};
     // v1286: per device, the UAV replay's shaders and states: mask PS by class (0 rig, 1 own, 2 held), slice PS [held][slice], the conversion
-    struct UavKit {std::array<Microsoft::WRL::ComPtr<ID3D11PixelShader>,4> mask;std::array<std::array<Microsoft::WRL::ComPtr<ID3D11PixelShader>,2>,2> slice;
-        Microsoft::WRL::ComPtr<ID3D11ComputeShader> convert;Microsoft::WRL::ComPtr<ID3D11Buffer> cb;Microsoft::WRL::ComPtr<ID3D11DepthStencilState> off;Microsoft::WRL::ComPtr<ID3D11BlendState> none;};
+    struct UavKit {std::array<Microsoft::WRL::ComPtr<ID3D11PixelShader>,6> mask;std::array<Microsoft::WRL::ComPtr<ID3D11PixelShader>,2> glass_key;std::array<std::array<Microsoft::WRL::ComPtr<ID3D11PixelShader>,2>,2> slice;
+        Microsoft::WRL::ComPtr<ID3D11ComputeShader> convert;Microsoft::WRL::ComPtr<ID3D11Buffer> cb;Microsoft::WRL::ComPtr<ID3D11DepthStencilState> off,glass;Microsoft::WRL::ComPtr<ID3D11BlendState> none;};
     inline static UavKit uav_{};inline static std::atomic<int> uav_state_{}; // 0 not tried for this device, 1 ready, 2 feature level/formats, 3 create failed
     static constexpr UINT uav_slot=6; // u6 keys, u7 mask: room for up to 6 engine RTVs
     inline static std::atomic<std::uint64_t> uav_replays_{},conversions_{},convert_failures_{};inline static std::array<std::atomic<std::uint64_t>,4> fallbacks_{}; // no slot, engine UAVs, feature level, create failed
@@ -975,8 +1030,11 @@ private:
         // (WARP does: tests/rig_replay_uav_check.cpp variant 2 lost 166 of 204 strap pixels to the body replayed after them). Under the
         // engine's reverse-Z GREATER/GREATER_EQUAL depth the draws passing EQUAL at a pixel come with growing z, so the max IS the last
         // writer in any order, and a later farther part's stray store loses. z in [0,1] leaves the top two bits free.
-        for(unsigned y=0;y<4;++y) { // the v1285 mask value (z, class) where the draw passes depth EQUAL; early depth: no write where it fails (v1310: 3 = held, no rig target)
-            std::snprintf(src,sizeof src,"RWTexture2D<uint> m:register(u%u);[earlydepthstencil] void main(float4 p:SV_Position){InterlockedMax(m[uint2(p.xy)],(asuint(p.z)<<2)|%uu);}",uav_slot+1,y);ps(k.mask[y]);}
+        for(unsigned y=0;y<6;++y) {   // 2026-12-03: 4/5 = held by hand 0/1 (three class bits, the depth's lowest mantissa bit dropped)
+            // the v1285 mask value (z, class) where the draw passes depth EQUAL; early depth: no write where it fails (v1310: 3 = held, no rig target)
+            std::snprintf(src,sizeof src,"RWTexture2D<uint> m:register(u%u);[earlydepthstencil] void main(float4 p:SV_Position){InterlockedMax(m[uint2(p.xy)],((asuint(p.z)>>1)<<3)|%uu);}",uav_slot+1,y);ps(k.mask[y]);}
+        for(unsigned y=0;y<2;++y) {   // the glass keys keep the whole depth: asuint(z) << 2 | 2 held / 0 (the copy's u3)
+            std::snprintf(src,sizeof src,"RWTexture2D<uint> m:register(u%u);[earlydepthstencil] void main(float4 p:SV_Position){InterlockedMax(m[uint2(p.xy)],(asuint(p.z)<<2)|%uu);}",uav_slot+1,y*2);ps(k.glass_key[y]);}
         for(unsigned held=0;held<2;++held) for(unsigned s=0;s<2;++s) { // nearest wins: max of (depth bits << 1 | rig); z <= 0 never won the v1285 GREATER over its clear
             std::snprintf(src,sizeof src,"RWTexture2DArray<uint> s:register(u%u);void main(float4 p:SV_Position){if(p.z>0) InterlockedMax(s[uint3(uint2(p.xy),%u)],(asuint(p.z)<<1)|%uu);}",uav_slot,s,held?0u:1u);
             ps(k.slice[held][s]);}
@@ -992,6 +1050,8 @@ private:
         D3D11_DEPTH_STENCIL_DESC od{};od.DepthEnable=FALSE;od.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ZERO;od.DepthFunc=D3D11_COMPARISON_ALWAYS;od.StencilEnable=FALSE;
         D3D11_BLEND_DESC nb{};nb.RenderTarget[0].RenderTargetWriteMask=0; // no colour to any engine target (IndependentBlendEnable off: all eight)
         ok=ok && SUCCEEDED(device->CreateBuffer(&b,nullptr,&k.cb)) && SUCCEEDED(device->CreateDepthStencilState(&od,&k.off)) && SUCCEEDED(device->CreateBlendState(&nb,&k.none));
+        D3D11_DEPTH_STENCIL_DESC gd=od;gd.DepthEnable=TRUE;gd.DepthFunc=D3D11_COMPARISON_GREATER_EQUAL;   // the glass replay: in front of the opaque (reverse-Z), no write
+        ok=ok && SUCCEEDED(device->CreateDepthStencilState(&gd,&k.glass));
         if(!ok) {uav_state_=3;return false;}
         uav_=k;uav_state_=1;return true;
     }
@@ -1038,6 +1098,7 @@ private:
             D3D11_UNORDERED_ACCESS_VIEW_DESC kv{};kv.Format=a.Format;kv.ViewDimension=D3D11_UAV_DIMENSION_TEXTURE2DARRAY;kv.Texture2DArray.ArraySize=2;
             if(FAILED(device->CreateTexture2D(&m,nullptr,&tex)) || FAILED(device->CreateUnorderedAccessView(tex.Get(),nullptr,&n.mask_uav)) ||
                FAILED(device->CreateTexture2D(&a,nullptr,&n.keys)) || FAILED(device->CreateUnorderedAccessView(n.keys.Get(),&kv,&n.key_uav))) return false;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> gt;if(SUCCEEDED(device->CreateTexture2D(&m,nullptr,&gt))) device->CreateUnorderedAccessView(gt.Get(),nullptr,&n.glass_uav);   // (none: no glass layer)
         } else if(FAILED(device->CreateTexture2D(&t,nullptr,&tex)) || FAILED(device->CreateRenderTargetView(tex.Get(),nullptr,&n.rtv)) ||
            FAILED(device->CreateShaderResourceView(tex.Get(),nullptr,&n.srv))) return false;
         else { // v1190: the rig target and its own depth (same size)
@@ -1091,7 +1152,7 @@ private:
         c->OMGetRenderTargetsAndUnorderedAccessViews(static_cast<UINT>(rtvs.size()),rtvs.data(),&dsv,0,static_cast<UINT>(uavs.size()),uavs.data());
         const auto release_targets=[&] {for(auto* r:rtvs) if(r) r->Release();if(dsv) dsv->Release();for(auto* u:uavs) if(u) u->Release();};
         if(!dsv) {no_dsv_.fetch_add(1,std::memory_order_relaxed);release_targets();return true;}
-        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> mask_uav,key_uav; // held: a reset cannot free them mid-replay
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> mask_uav,key_uav,glass_uav; // held: a reset cannot free them mid-replay
         Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;std::array<Microsoft::WRL::ComPtr<ID3D11PixelShader>,2> slice_ps;Microsoft::WRL::ComPtr<ID3D11DepthStencilState> equal,off;Microsoft::WRL::ComPtr<ID3D11BlendState> none;
         bool ready=true;
         {
@@ -1104,7 +1165,7 @@ private:
                 if(device && device_!=device) new_device(device);
                 ready=device && uav_ready(device);
                 if(ready && dd.SampleDesc.Count==1 && dd.Width && prepare(device,depth,dd,created) && target_.keys) {
-                    mask_uav=target_.mask_uav;key_uav=target_.key_uav;ps=uav_.mask[paired.load(std::memory_order_relaxed)?(tl_held_body_?3:tl_held_?2:(tl_own_ || tl_body_)?1:0):(tl_held_?(tl_no_target_?3:2):tl_own_?1:0)];slice_ps=uav_.slice[tl_held_?1:0];   // v1569: paired: 251 = a body-carried item, 253 = every held thing;   // v1555: class 1 (255) = body in paired mode
+                    mask_uav=target_.mask_uav;key_uav=target_.key_uav;glass_uav=target_.glass_uav;ps=uav_.mask[paired.load(std::memory_order_relaxed)?(tl_held_body_?3:tl_held_?(tl_side_==0?4:tl_side_==1?5:2):(tl_own_ || tl_body_)?1:0):(tl_held_?(tl_no_target_?3:2):tl_own_?1:0)];slice_ps=uav_.slice[tl_held_?1:0];   // v1569: paired: 251 = a body-carried item, 253 = every held thing;   // v1555: class 1 (255) = body in paired mode
                     equal=equal_;off=uav_.off;none=uav_.none;
                 }
             } catch(...) {}
@@ -1112,7 +1173,7 @@ private:
             if(depth) depth->Release();
             if(ready && dd.SampleDesc.Count!=1) msaa_.fetch_add(1,std::memory_order_relaxed);
             else if(ready && !mask_uav) failures_.fetch_add(1,std::memory_order_relaxed);
-            else if(ready && created) {const UINT zero_u[4]{};c->ClearUnorderedAccessViewUint(mask_uav.Get(),zero_u);c->ClearUnorderedAccessViewUint(key_uav.Get(),zero_u);}
+            else if(ready && created) {const UINT zero_u[4]{};c->ClearUnorderedAccessViewUint(mask_uav.Get(),zero_u);c->ClearUnorderedAccessViewUint(key_uav.Get(),zero_u);if(glass_uav) c->ClearUnorderedAccessViewUint(glass_uav.Get(),zero_u);}
         }
         if(!ready) {fallbacks_[uav_state_.load(std::memory_order_relaxed)==2?2:3].fetch_add(1,std::memory_order_relaxed);release_targets();return false;}
         if(!mask_uav) {release_targets();return true;}
@@ -1157,6 +1218,51 @@ private:
         release_targets();
         replays_.fetch_add(1,std::memory_order_relaxed);replays_frame_.fetch_add(1,std::memory_order_relaxed);uav_replays_.fetch_add(1,std::memory_order_relaxed);since_take_.fetch_add(1,std::memory_order_relaxed);
         return true;
+    }
+    // 2026-12-03: the glass replay (see glass_mode): one draw, the engine's targets kept, its PS / depth state / blend state restored
+    static void replay_glass(ID3D11DeviceContext* c,const DrawArgs& a,DrawFn draw,TargetsUavFn targets_uav) noexcept {
+        if(legacy_replay.load(std::memory_order_relaxed)) {glass_skips_[0].fetch_add(1,std::memory_order_relaxed);return;}
+        std::array<ID3D11RenderTargetView*,D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvs{};ID3D11DepthStencilView* dsv{};std::array<ID3D11UnorderedAccessView*,D3D11_PS_CS_UAV_REGISTER_COUNT> uavs{};
+        c->OMGetRenderTargetsAndUnorderedAccessViews(static_cast<UINT>(rtvs.size()),rtvs.data(),&dsv,0,static_cast<UINT>(uavs.size()),uavs.data());
+        UINT rtv_count=0;for(UINT i=0;i<rtvs.size();++i) if(rtvs[i]) {rtv_count=i+1;rtvs[i]->Release();}
+        bool engine_uavs=false;for(auto* u:uavs) if(u) {engine_uavs=true;u->Release();}
+        if(!dsv) return;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> glass,mask_uav,key_uav;Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilState> test;Microsoft::WRL::ComPtr<ID3D11BlendState> none;bool created=false,kit=false;
+        {
+            ID3D11Resource* depth{};dsv->GetResource(&depth);dsv->Release();
+            D3D11_TEXTURE2D_DESC dd{};ID3D11Texture2D* dt{};
+            if(depth && SUCCEEDED(depth->QueryInterface(__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&dt))) && dt) {dt->GetDesc(&dd);dt->Release();}
+            ID3D11Device* device{};c->GetDevice(&device);
+            try {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if(device && device_!=device) new_device(device);
+                kit=device && uav_ready(device);
+                if(kit && dd.SampleDesc.Count==1 && dd.Width && prepare(device,depth,dd,created) && target_.keys) {
+                    glass=target_.glass_uav;mask_uav=target_.mask_uav;key_uav=target_.key_uav;ps=uav_.glass_key[tl_glass_held_?1:0];test=uav_.glass;none=uav_.none;}
+            } catch(...) {}
+            if(device) device->Release();
+            if(depth) depth->Release();
+        }
+        if(created) {const UINT zero_u[4]{};if(mask_uav) c->ClearUnorderedAccessViewUint(mask_uav.Get(),zero_u);if(key_uav) c->ClearUnorderedAccessViewUint(key_uav.Get(),zero_u);if(glass) c->ClearUnorderedAccessViewUint(glass.Get(),zero_u);}   // v1593 review: a new target is cleared even without a glass texture
+        if(!glass || !ps || !test) {glass_skips_[kit?1:0].fetch_add(1,std::memory_order_relaxed);return;}
+        if(engine_uavs || rtv_count>uav_slot) {glass_skips_[2].fetch_add(1,std::memory_order_relaxed);return;}   // ponytail: no unbound-RTV fallback (add replay_uav's when this counts)
+        const auto om=[&](ID3D11UnorderedAccessView* const* u) {
+            if(targets_uav) targets_uav(c,D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,nullptr,nullptr,uav_slot,2,u,nullptr);
+            else c->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,nullptr,nullptr,uav_slot,2,u,nullptr);};
+        ID3D11PixelShader* engine_ps{};std::array<ID3D11ClassInstance*,256> classes{};UINT class_count=256;c->PSGetShader(&engine_ps,classes.data(),&class_count);
+        ID3D11DepthStencilState* dss{};UINT ref{};c->OMGetDepthStencilState(&dss,&ref);
+        ID3D11BlendState* blend{};float factor[4]{};UINT mask{};c->OMGetBlendState(&blend,factor,&mask);
+        ID3D11UnorderedAccessView* ours[2]{nullptr,glass.Get()},*no[2]{};   // the mask PS writes u7
+        om(ours);c->PSSetShader(ps.Get(),nullptr,0);c->OMSetDepthStencilState(test.Get(),0);c->OMSetBlendState(none.Get(),nullptr,0xffffffff);
+        {const SwapView swap(c);draw(c,a);}
+        om(no);c->PSSetShader(engine_ps,class_count?classes.data():nullptr,class_count);c->OMSetDepthStencilState(dss,ref);c->OMSetBlendState(blend,factor,mask);
+        if(engine_ps) engine_ps->Release();
+        for(UINT i=0;i<class_count && i<classes.size();++i) if(classes[i]) classes[i]->Release();
+        if(dss) dss->Release();
+        if(blend) blend->Release();
+        glass_replays_[tl_pass_==33?0:1].fetch_add(1,std::memory_order_relaxed);if(tl_glass_held_) glass_held_.fetch_add(1,std::memory_order_relaxed);
+        if(tl_eye_>=0) eye_glass_[tl_eye_].fetch_add(1,std::memory_order_relaxed);
     }
     static void replay_legacy(ID3D11DeviceContext* c,const DrawArgs& a,DrawFn draw,TargetsFn targets) noexcept { // the v1285 replay (v1286 name)
         std::array<ID3D11RenderTargetView*,D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvs{};ID3D11DepthStencilView* dsv{};

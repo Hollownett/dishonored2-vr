@@ -147,6 +147,43 @@ int main() {
         assert(held_copy::in_reach({.2,.1,.4},a.pos) && !held_copy::in_reach({1,0,1.3},a.pos));
         assert(held_copy::nearest(pos,present,2,{.1,0,.3})==0 && held_copy::nearest(pos,present,2,{1.9,0,.3})==1);
     }
+    {   // v1593: a held copy bound to the player: the hand target in the player's frame composes back to the target by the engine's rule
+        // (origin = master origin + offset x master axis rows, axis = ToMat3(quat x,y,z,w) x master axis rows)
+        using NWH=NativeWeaponHands;
+        const held_copy::Pose player=held_copy::carry({{10,-20,3},{Vec3{1,0,0},Vec3{0,1,0},Vec3{0,0,1}}},{10,-20,3},{},2.1);   // yawed, as the player entity's axis is
+        const double c=std::cos(.7),s=std::sin(.7);
+        const held_copy::Pose tilted{{10.3,-19.6,4.2},{Vec3{c,0,-s},Vec3{0,1,0},Vec3{s,0,c}}};
+        const held_copy::Pose hand=held_copy::carry(tilted,tilted.position,{},-1.3);
+        const auto b=NWH::bind_local(player,hand);
+        assert(b.ok && held_copy::valid(hand));
+        const float x=b.xyzw[0],y=b.xyzw[1],z=b.xyzw[2],w=b.xyzw[3];
+        const float r[9]{1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w),2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w),2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y)};
+        for(unsigned i=0;i<9;++i) assert(std::abs(r[i]-b.rows[i])<1e-5f);   // the quat is the rows' rotation
+        Vec3 at=player.position;for(unsigned j=0;j<3;++j) at=at+player.basis[j]*static_cast<double>(b.off[j]);
+        assert(length(at-hand.position)<1e-5);
+        for(unsigned i=0;i<3;++i) {Vec3 row{};for(unsigned j=0;j<3;++j) row=row+player.basis[j]*static_cast<double>(b.rows[i*3+j]);assert(length(row-hand.basis[i])<1e-5);}
+        // the player moved and turned by the engine (a slide): the same local frame lands where the hand went with him
+        const held_copy::Pose after=held_copy::carry(player,player.position,{6,1,0},.4),hand_after=held_copy::carry(hand,player.position,{6,1,0},.4);
+        Vec3 slid=after.position;for(unsigned j=0;j<3;++j) slid=slid+after.basis[j]*static_cast<double>(b.off[j]);
+        assert(length(slid-hand_after.position)<1e-5);
+        held_copy::Pose distant=hand;distant.position.x+=5;assert(!NWH::bind_local(player,distant).ok);   // never a bind 4 m from the player
+        held_copy::Pose bad=hand;bad.basis[0]=bad.basis[0]*2;assert(!NWH::bind_local(player,bad).ok && !NWH::bind_local(bad,hand).ok);
+        assert(NWH::player_bind_status().find("\"on\":1,\"counts\":[0,0,0,0]")!=std::string::npos);   // on by default, nothing bound in a lab
+        NWH::player_bind(false);assert(NWH::player_bind_status().find("\"on\":0")!=std::string::npos);NWH::player_bind(true);
+        // v1594: which held copies get an anchor of their own (held, real copy, forearm copy, knob)
+        static_assert(NWH::held_anchor_wanted(true,false,false,true,true));     // a model-only *_midnight copy: anchored, so the bind covers it
+        static_assert(!NWH::held_anchor_wanted(true,false,false,true,false));   // a guard's weapon (a full entity): no anchor, the direct teleport as before
+        static_assert(!NWH::held_anchor_wanted(true,false,false,false,true));   // knob off: no new anchor, the direct teleport as before
+        static_assert(!NWH::held_anchor_wanted(true,true,false,true,true) && !NWH::held_anchor_wanted(true,false,true,true,true));   // service_anchors / service_forearm_anchors own those
+        static_assert(!NWH::held_anchor_wanted(false,false,false,true,true));   // a lying, parked or pooled copy gets none
+        // v1595: mirror copies (shown, mirror_hands on, real copy, knob, model-only)
+        static_assert(NWH::mirror_anchor_wanted(true,true,false,true,true));      // the mirrored blade / a model-only gun: anchored
+        static_assert(!NWH::mirror_anchor_wanted(true,false,false,true,true));    // mirror_hands off: as before
+        static_assert(!NWH::mirror_anchor_wanted(true,true,false,false,true));    // knob off: as before
+        static_assert(!NWH::mirror_anchor_wanted(false,true,false,true,true));    // hidden: none
+        static_assert(!NWH::mirror_anchor_wanted(true,true,true,true,true) && !NWH::mirror_anchor_wanted(true,true,false,true,false));   // a real copy has service_anchors'; never a full entity
+        assert(NWH::player_bind_status().find("\"held_anchors\":[0,0,0,0]")!=std::string::npos);
+    }
     GunCopiesFixture::run();
     std::cout<<"gun_flight_check ok\n";
 }

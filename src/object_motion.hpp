@@ -1360,6 +1360,7 @@ private:
         // the pass callback and the row gather (the b1 agree/untagged diagnostics no longer count these draws).
         const bool one_view_place=alt_weapon_place.load(std::memory_order_relaxed) && alternate() && mode_.load(std::memory_order_relaxed)>=1; // v1191
         if(!has_previous(s.layout,sh->size) && !weapon_draw_on(placing_mode(),mode_.load(std::memory_order_relaxed)) && !one_view_place) {
+            if(RigMask::glass_candidate()) {const float zr[4]{0,0,0,1};float rows[16];if(gather_current(s.layout,sh->data,sh->size,zr,rows)) RigMask::glass_rows();}   // v1593 review: world glass with empty hands too
             count(motion);count(no_rows);rig_early(2);return false;
         }
         View view{};
@@ -1395,6 +1396,7 @@ private:
         }
         float cur[16],prev[16],engine[16];
         if(!gather_current(s.layout,sh->data,sh->size,z,cur)) {count(no_rows);rig_early(2);return false;}
+        RigMask::glass_rows();   // 2026-12-03: a mesh with model rows (the glass layer takes no particles)
         // v1183 (knob stale-eye-held-mask): a near draw whose model frame is a held weapon's / held thing's engine frame joins the rig mask (253)
         // v1199: an uncertain draw is held when both eyes' latest views agree it is (the match tolerance is far wider than the eye separation;
         // they disagree only at the edge of the reach: then not held, counted as a fallback)
@@ -1525,7 +1527,8 @@ private:
                     // v1295: what the placement moves with the hand is held, in the mask and the rig target alike: the warp's class of a draw follows
                     // the placement, not a second match against other frames (sim v1291: placed bolt and mechanism parts were scenery in both masks
                     // and absent from the target while the body was held - the warp tore them apart). The target gets the placed rows.
-                    if(held_mask.load(std::memory_order_relaxed) && !RigMask::draw_is_held() && !RigMask::draw_is_rig()) {alt_held_by_place_[0].fetch_add(1,std::memory_order_relaxed);RigMask::mark_held();if(RigMask::draw_is_held()) alt_held_by_place_[1].fetch_add(1,std::memory_order_relaxed);}
+                    if(held_mask.load(std::memory_order_relaxed) && !RigMask::draw_is_held() && !RigMask::draw_is_rig()) {alt_held_by_place_[0].fetch_add(1,std::memory_order_relaxed);RigMask::mark_held_side(r.body?-1:r.side);if(RigMask::draw_is_held()) alt_held_by_place_[1].fetch_add(1,std::memory_order_relaxed);}
+                    else if(RigMask::draw_is_held() && !r.body) RigMask::mark_held_side(r.side);   // 2026-12-03: held already: its hand for spacewarp v2 (rig_mask.hpp u5)
                     if(RigMask::target_wanted()) target_dual(s,sh,placed,&view,false,true); // v1199: the placed rows, both hypotheses (counted above)
                     if(!bind_pool(c,s,*sh,placed,have_prev?placed_prev:nullptr,&r)) return false;
                     count(view.eye?fixed_r:fixed_l);return true;
@@ -1604,7 +1607,8 @@ private:
                     weapon_pass_side_[static_cast<unsigned>(r.side)][pass_index].fetch_add(1,std::memory_order_relaxed);
                     weapon_placed_side_[static_cast<unsigned>(r.side)].fetch_add(1,std::memory_order_relaxed);
                     if(r.alt) weapon_alt_side_[static_cast<unsigned>(r.side)].fetch_add(1,std::memory_order_relaxed);
-                    if(RigMask::paired.load(std::memory_order_relaxed) && !RigMask::draw_is_rig() && !RigMask::draw_is_held()) {if(r.body) RigMask::mark_body_item();else RigMask::mark_held();}   // v1555: the paired mask's held class (253); v1567: a body item is the body's (255)
+                    if(RigMask::paired.load(std::memory_order_relaxed) && !RigMask::draw_is_rig()) {if(!r.body) RigMask::mark_held_side(r.side);else if(!RigMask::draw_is_held()) RigMask::mark_body_item();}   // 2026-12-03: the hand too (spacewarp v2 sides a held texel by it)
+                      // v1555: the paired mask's held class (253); v1567: a body item is the body's (255)
                     if(!bind_pool(c,s,*sh,placed,placed_prev,&r)) return false;
                     count(r.eye?fixed_r:fixed_l);
                     return true;
