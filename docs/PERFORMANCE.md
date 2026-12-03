@@ -2,9 +2,9 @@
 
 This guide covers Dishonored 2 and Death of the Outsider: both games use the same settings.
 
-Your headset shows a new image every refresh: 90 times a second at 90 Hz. A frame the game cannot finish in time waits for
-the next refresh, so the frame rate drops to half: 45 fps at 90 Hz, 36 at 72 Hz. Spacewarp, on by default, fills that gap.
-Below it are the settings that make each frame cheaper.
+Your headset shows a new image every refresh: 90 times a second at 90 Hz. A frame the game cannot finish in time would wait for
+the next refresh. Spacewarp, on by default, fills that slot with a generated frame, so the headset still gets an image every
+refresh. Below it are the settings that make each frame cheaper.
 
 The mod's settings are on the launcher's **Settings** page and in game under pause menu > **VR Settings**. Performance mode is
 in the launcher only and applies after Stop, then Launch VR.
@@ -18,41 +18,53 @@ Start the game once without VR (flat), and in its video options set **Display mo
 
 Work down this list, one change at a time, until the motion looks smooth to you.
 
-1. **Spacewarp: Auto** (the default) and the **headset at 90 Hz**. When the game falls short of 90 fps, it runs at 45 and the
-   mod draws every frame in between, so the headset still gets 90 images a second.
+1. **Spacewarp: Auto** (the default). It works at any headset refresh rate (72, 90 or 120 Hz): the game runs as fast as it
+   can, and generated frames fill only the refreshes it misses. 120 Hz is a good choice too (see the example below).
 2. **Resolution: 1.00x.** This is the biggest lever on the graphics card.
 3. **Anti-aliasing: DLSS Quality** (NVIDIA RTX), **FSR 4 Quality** (AMD Radeon, where it can run) **or FSR 3 Quality**. These
    render fewer pixels and upscale them.
 4. **Game, Shadow Quality: Low.** Shadows were about half of the game's GPU work in one heavy scene.
 5. **Monitor view: Off.**
-6. **Still not smooth with Spacewarp on?** If it keeps switching between full and half rate, set **Spacewarp: Always**. If the
-   game cannot hold even 45 fps, lower the settings above further. Without Spacewarp, try **Performance mode** instead; the
-   two cannot run together.
+6. **SteamVR: set SteamVR's resolution to its recommended value** (SteamVR > Settings > Video) rather than a higher
+   supersampling. SteamVR, Steam Link's video encoding and the game share one graphics card.
+7. **Still not smooth?** Try **Spacewarp: Always (half rate)** with the headset at 90 Hz, or lower the settings above further.
+   Without Spacewarp, try **Performance mode** instead; the two cannot run together.
+
+## Example: about 100 fps on an RX 9070 XT
+
+The author's own test in Karnaca's square, Dishonored 2, with the headset at 120 Hz. Virtual Desktop's performance overlay
+showed about **100 fps**. That counts every frame the headset receives, real and generated together.
+
+- Spacewarp: Auto
+- Anti-aliasing: FSR 4 (80%)
+- Virtual Desktop: Ultra quality preset, VDXR runtime
+- Game graphics preset: Very High
 
 ## What each setting does
 
 ### Spacewarp (Off / Auto / Always)
 
-The game renders every second frame, and the mod draws the frame in between from the last real one. Since v1570 a new generator
-does this. It moves each part of the image by its own motion:
+The mod draws extra frames between the game's real ones. It moves each part of the last real image by its own motion:
 - the world by your head's motion and the frame's depth;
 - moving characters and objects by the game's own motion vectors;
-- your hands, arms and held weapons as whole pieces, by your controllers;
-- your body and legs, and what hangs on them, by the body the game draws.
+- your hands, arms and held weapons as whole pieces, each with the hand that holds it, by your controllers;
+- your body and legs, and what hangs on them, by the body the game draws;
+- glass by its own depth: bottles, drinking glasses and glass in your hand move as objects, while windows and display cases
+  keep the depth of what is behind them.
 The place a hand or weapon uncovers is filled with what is behind it. The HUD, crosshair, prompts and markers are drawn again
-at the right place. It costs about 1.8 ms of GPU time per eye on an RX 9070 XT, about 15 % less than the previous generator.
-An empty file `no-spacewarp-v2` in the mod's `build` folder brings the previous generator back.
+at the right place. It costs about 1.8 ms of GPU time per eye on an RX 9070 XT.
 
-- **Auto** (default): full rate while the game keeps up; half rate with generated frames in between as soon as frames start to
-  run late. Once at half rate it stays there at least five seconds, so it does not flicker between the two.
-- **Always (half rate)**: generated frames all the time. Use it when Auto switches often, or when your processor cannot hold 90.
+- **Auto** (default): adaptive Spacewarp. The game runs at its own rate, and a generated frame fills only a refresh it misses.
+  Every frame, real or generated, is placed at the moment it is actually shown, so turning and walking stay even. It works at
+  any refresh rate, and follows you when you switch the headset between 72, 90 and 120 Hz during play.
+- **Always (half rate)**: the game runs at half the headset rate and every second frame is generated (45 real frames at 90 Hz).
+  Use it when your processor cannot keep the game steady, or if you prefer a fixed rate. Set the headset to 90 Hz for it:
+  60 real frames at 120 Hz is a lot to ask, and 72 Hz leaves longer gaps to fill.
 - **Off**: no generated frames. A late frame waits for the next refresh, and the headset's own reprojection, if it has one, fills
   the gap.
 
 Things to know:
 
-- **Set the headset to 90 Hz.** The game then needs 45 fps. At 120 Hz it would need 60, and 72 Hz leaves longer gaps to fill.
-  The launcher tells you when your last session ran at another rate.
 - **It needs an FSR or DLSS anti-aliasing mode.** That is the default on every GPU; while Spacewarp is on, the anti-aliasing list
   offers only those.
 - **Only one frame generation at a time.** With Spacewarp on, switch off the others:
@@ -63,11 +75,16 @@ Things to know:
     before Launch VR. The launcher puts it back when you turn Spacewarp off.
 - **The first seconds.** When VR starts with Spacewarp on, the headset can show a flat screen or two black screens for a few
   seconds. Wait: VR starts by itself.
-- **SteamVR:** with Spacewarp on, SteamVR can freeze for a moment now and then. If that happens often, set Spacewarp to Off.
-- **What it cannot fix:** glass (bottles, drinking glasses) can look doubled while you move, because glass has no depth to warp.
-  Very fast hand motion right at your body can still show small artifacts.
-- **Runtimes:** smoothest with Virtual Desktop's own runtime (VDXR). On SteamVR (since v1457) the frames in between go out on
-  time as well. Meta Link works.
+- **Runtimes:** smoothest with Virtual Desktop's own runtime (VDXR). On SteamVR every frame, real or generated, goes to SteamVR
+  from one dedicated thread, so the game never waits for SteamVR and frames land at the start of their refresh. SteamVR is
+  smoother than before but not yet as smooth as Virtual Desktop, most of all with a high SteamVR resolution. An empty file
+  `no-xr-frame-thread` in the mod's `build` folder brings back the old SteamVR path. Meta Link works.
+- **What it cannot fix yet:** bottles and drinking glasses can show slight ghosting while you walk; a thin line can show where your
+  bare hands touch each other; very fast hand motion right at your body can show small artifacts. Game animations, such as
+  guards walking or talking, can look less smooth than your head, hands and turning when the game runs below the headset rate.
+- **Glass switches** (files in the mod's `build` folder): `spacewarp-glass` containing `held` limits the glass handling to glass
+  in your hand, `off` turns it off. `spacewarp-glass-pane` containing a number sets how flat a glass must be to count as a
+  window (default 36; 0 treats all glass as objects).
 
 ### Performance mode (Off / On AFW)
 
@@ -120,8 +137,9 @@ What the desktop window shows while you play. Off is the fastest: the mirror cos
 
 ### The headset's refresh rate
 
-90 Hz is the best fit for Spacewarp. Without Spacewarp, 72 Hz is the easiest to hold, and 90 Hz is smoother but leaves less time
-for each frame. Set it in your headset app:
+With Spacewarp Auto, any refresh rate works, including 120 Hz, and you can switch it during play. With Spacewarp Always, 90 Hz is the best fit.
+Without Spacewarp, 72 Hz is the easiest to hold, and 90 Hz is smoother but leaves less time for each frame. Set it in your
+headset app:
 - Virtual Desktop: Settings > Streaming > Frame rate.
 - Meta Link: Meta Quest Link app > Devices > Graphics Preferences > Refresh rate.
 - SteamVR: Settings > Video > Refresh rate.
@@ -130,23 +148,25 @@ for each frame. Set it in your headset app:
 
 Streaming to a Quest adds its own limits on top of the game's frame rate.
 - **Steam Link:** a Quest 2 can decode frames more slowly than 90 Hz allows, and Wi-Fi drops pause the stream. If it stutters,
-  set Steam Link's Target Bandwidth to a fixed value (about 150 Mbit/s) instead of automatic.
+  set Steam Link's Target Bandwidth to a fixed value (about 150 Mbit/s) instead of automatic. Keep SteamVR's resolution at its
+  recommended value: the encoder needs graphics card time too.
 - **Virtual Desktop** copes best. Its runtime (VDXR) is also the smoothest for Spacewarp.
 
 ### Save diagnostic logs (Features page)
 
 Keep it off unless you are recording a bug. It costs frame time and causes hitches.
 
-## Why you see 36 or 45 fps
+## Why the game's frame rate is below the headset's
 
-A late frame waits for the next refresh, so the headset shows half the refresh rate: 36 fps at 72 Hz, 45 fps at 90 Hz. The game
-is usually only slightly too slow, not twice too slow, so lowering one setting can bring back the full 72 or 90 fps. With
-Spacewarp on, 45 real frames a second is the plan, not a problem: the frames in between are generated.
+With Spacewarp Auto that is expected: the game runs as fast as it can, and the headset still gets a frame every refresh, real or
+generated. With Spacewarp Always the game runs at exactly half the refresh rate by design. Without Spacewarp, a late frame
+waits for the next refresh, so the headset shows half the refresh rate: 36 fps at 72 Hz, 45 fps at 90 Hz. The game is usually
+only slightly too slow, not twice too slow, so lowering one setting can bring back the full 72 or 90 fps.
 
 ## If lowering Resolution changes nothing
 
-The processor is the limit, and graphics settings will not help. Use Spacewarp (Auto, or Always if Auto switches often). Without
-Spacewarp, drop from 90 Hz to 72 Hz or turn on Performance mode.
+The processor is the limit, and graphics settings will not help. Use Spacewarp (Auto, or Always if the game's rate jumps a
+lot). Without Spacewarp, drop from 90 Hz to 72 Hz or turn on Performance mode.
 
 ## Game options that do nothing in VR
 
