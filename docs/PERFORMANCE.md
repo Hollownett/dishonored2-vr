@@ -14,9 +14,9 @@ in the launcher only and applies after Stop, then Launch VR.
 Start the game once without VR (flat), and in its video options set **Display mode: Windowed** and **Resolution: 1280x720 or
 1920x1080**. A large or fullscreen desktop resolution costs GPU time while you play in VR and can make the first VR start slow.
 
-## Aim for a stable half refresh rate (SteamVR, Meta and other runtimes)
+## Aim for a stable half refresh rate (Spacewarp on; SteamVR, Meta and other runtimes)
 
-On every runtime except Virtual Desktop, set the mod's **Resolution** and the game's graphics settings so the game holds
+With Spacewarp on, on every runtime except Virtual Desktop, set the mod's **Resolution** and the game's graphics settings so the game holds
 **half the headset's refresh rate** steadily:
 
 | Headset | Target game fps |
