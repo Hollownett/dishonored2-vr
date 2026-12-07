@@ -43,8 +43,9 @@ struct Forecast {
         if(miss.size()<8) return period/2;
         return std::clamp<std::int64_t>(miss.pct(guard_pct),1'000'000,std::max<std::int64_t>(period,1'000'000));
     }
-    // Finished time of a frame located at `now` and submitted two Presents later (no guard).
-    std::int64_t ready(std::int64_t now) const noexcept {return now+2*frame_interval()+gpu_lag();}
+    // Finished time of a frame located at `now` and submitted `depth` Presents later (no guard). The game: 2 (located, rendered in the next interval,
+    // submitted at the Present after); measured per frame by the caller, never assumed.
+    std::int64_t ready(std::int64_t now,int depth=2) const noexcept {return now+depth*frame_interval()+gpu_lag();}
 };
 
 // The runtime's slot grid, from the frame thread's last xrWaitFrame: a slot is named by its display time. `open_off`: when the runtime opens a slot
@@ -68,8 +69,8 @@ struct Grid {
 };
 
 // Rule 2: the slot for the frame located now. `previous`: the last reservation (0: none).
-inline std::int64_t reserve(const Forecast& f,const Grid& g,std::int64_t now,std::int64_t previous) noexcept {
-    return g.first_slot(f.ready(now)+f.guard(g.period),previous);
+inline std::int64_t reserve(const Forecast& f,const Grid& g,std::int64_t now,std::int64_t previous,int depth=2) noexcept {
+    return g.first_slot(f.ready(now,depth)+f.guard(g.period),previous);
 }
 
 // Step 3: faster than the display, the Present sleeps the excess: the frame would be finished more than a period plus the guard before its slot closes.

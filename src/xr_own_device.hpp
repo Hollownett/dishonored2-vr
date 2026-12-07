@@ -118,6 +118,9 @@ public:
     std::uint64_t failures() const noexcept {return failures_.load(std::memory_order_relaxed);}
     std::uint64_t mirrored_chains() const noexcept {return mirrored_chains_.load(std::memory_order_relaxed);}
     std::size_t chains() const noexcept {return chain_count_.load(std::memory_order_relaxed);}
+    // 2026-12-08 (reserved slots): the copy fence and the value of the last copy queued (render thread), so a frame's images can be known finished
+    ID3D11Fence* copy_fence() const noexcept {return own_fence_.Get();}
+    std::uint64_t last_copy_value() const noexcept {return own_value_;}
 
 private:
     struct Image {Com<ID3D11Texture2D> runtime,game,game_on_own;std::uint64_t last_copy{};};

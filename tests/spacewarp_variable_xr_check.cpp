@@ -33,7 +33,7 @@ int failures=0;
 void require(bool ok,const std::string& what) {if(!ok) {std::printf("FAIL %s\n",what.c_str());++failures;}}
 struct Case {double end_block{},hz{72},work{12},jitter{1},gen{1.5},safe_gap{2},grace{0},deadline{.75},far_m{100},walk{0},clock_jitter{.0003};int depth{1};bool resize{},ramp{},switching{},variable{},retarget{true},steamvr{},stalls{},always{true},stress{},authored{},latch{};double seconds{5},warm_s{0},hitch_at{-1},hitch_ms{40},step_ms{0},step_from{-1},step_to{-1};const char* name="";};
 struct Result {double real_end_p50{-1},real_end_p95{-1},modal_pct{},mismatch_pct{},late_gen_pct{},after_hitch_ok{-1};int k_end{},modal_step{},flaps{},k_changes{};double recover_s{-1},cost_p50{},cost_p95{},stall_pct{};int excused{};std::uint64_t late_src{},misses{};std::string pin;double real_fps{},shown_fps{},yaw_rms{},yaw_p99{},pos_rms{},pos_p99{},worst_ms{},holes{},late_end{};
-    std::array<std::uint64_t,6> block{};double latch_off{-1},latch_back{-1},passes_per_real{};std::array<std::uint64_t,5> src{};std::uint64_t q_queued{},q_cancel{},q_press{},q_pdt{},q_same{},overlap_other{};std::array<std::uint64_t,5> q_wait{};std::string overlap_text;std::uint64_t generated{},submitted{},claimed{},late{},errors{},failures{},stuck{},finish_us{};std::size_t backwards{};std::uint64_t owner_violations{},ends_close{};std::string skip;};
+    std::array<std::uint64_t,6> block{};double latch_off{-1},latch_back{-1},passes_per_real{};std::array<std::uint64_t,5> src{};std::uint64_t q_queued{},q_cancel{},q_press{},q_pdt{},q_same{},overlap_other{};std::array<std::uint64_t,5> q_wait{};std::string overlap_text;std::uint64_t generated{},submitted{},claimed{},late{},errors{},failures{},stuck{},finish_us{};std::size_t backwards{};std::uint64_t owner_violations{},ends_close{},ends_close_counted{};std::string skip,slots;};
 std::mutex hooks;std::vector<std::pair<XrTime,std::int64_t>> ends;std::vector<char> end_main,end_real;std::vector<std::int64_t> wait_rets;std::thread::id main_thread;struct Call {char what;std::int64_t at;XrTime display;bool main;};std::vector<Call> calls;   // display time, when it was ended
 std::vector<std::pair<std::int64_t,std::int64_t>> rt_hitches;   // LAB_STEAM_COST: the injected runtime End hitches (wall from, to)
 std::int64_t open_off=INT64_MAX;std::vector<XrTime> waits;           // the earliest wait return before its display time: when a slot opens
@@ -57,6 +57,7 @@ std::atomic<std::int64_t> gpu_done_at{0};double gpu_tail_ms=0;
 double ours_anchor_ms=0;std::atomic<std::int64_t> ours_done_at{0};d2vr::GameXr* lab_xr=nullptr;
 std::int64_t lab_ours_done() {if(!lab_xr) return 0;const auto t=lab_xr->sw_prev_ret_+static_cast<std::int64_t>(std::max(lab_xr->pacer().k,1)-1)*lab_xr->pacer().base+static_cast<std::int64_t>(ours_anchor_ms*1e6);ours_done_at=t;return t;}
 bool lab_gpu_done() {return now_ns()>=gpu_done_at.load();}
+std::atomic<std::int64_t> slot_gpu_done{0};   // slots rows: the last real frame's GPU done (a serial GPU queue; the game waits for it before its next Present: one frame in flight)
 void wait_gpu() {if(d2vr::GameXr::lab_real_end.load()) while(!lab_gpu_done()) YieldProcessor();}
 // 2026-12-05 (step 2): which runtime calls overlap in time on different threads (SteamVR runs only; the v1421/v1583 invariant: the frame thread is idle
 // for a whole Present, bar its xrWaitFrame). kinds: wait begin end locate acquire image-wait release
@@ -161,9 +162,10 @@ Result run(const Case& k) {
         d2vr::GameXr xr(device.Get(),size,size,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,nullptr,true,true,true,true,1,{}, {},true,&dispatch);
         xr.spacewarp_force_inline=k.steamvr;xr.spacewarp_force_one_thread=xr.spacewarp_one_thread=k.steamvr && std::getenv("LAB_ONE_THREAD");d2vr::safe_mid::mask=d2vr::safe_mid::mask_all;d2vr::safe_mid::hooks_ok=true;d2vr::safe_mid::waits_ok=true;
         xr.spacewarp_per_slot=std::getenv("LAB_PER_SLOT")!=nullptr;xr.vd_pin_k3=std::getenv("LAB_VD_K3")!=nullptr;xr.steamvr_pinned_k_force=std::getenv("LAB_PIN_K")?std::atoi(std::getenv("LAB_PIN_K")):0;xr.steamvr_half_pinned=!std::getenv("LAB_AUTO_RATE");xr.steamvr_pacing=std::getenv("LAB_FLOW")!=nullptr;xr.steamvr_resize_recover=!std::getenv("LAB_LEGACY_RESIZE");xr.steamvr_queue_half_horizon=!std::getenv("LAB_QH_OLD_HORIZON");xr.steamvr_queue_half=std::getenv("LAB_QUEUE_HALF") && std::atoi(std::getenv("LAB_QUEUE_HALF"))==1;xr.steamvr_queued_real=!(std::getenv("LAB_QUEUED") && std::atoi(std::getenv("LAB_QUEUED"))==0);   // 2026-12-05 (step 2): LAB_QUEUED=0 the real frame waits for its slot, 1 (default) it is queued
+        xr.slot_pacing=std::getenv("LAB_SLOTS")!=nullptr;slot_gpu_done=0;d2vr::GameXr::lab_slot_done_ns=gpu_tail_ms>0?+[](std::int64_t posted) -> std::int64_t {const auto d=std::max(posted,slot_gpu_done.load())+static_cast<std::int64_t>(gpu_tail_ms*1e6);slot_gpu_done=d;return d;}:nullptr;   // slots: one GPU queue   // 2026-12-08 reserved slots
         xr.steamvr_finished_gate=k.steamvr && std::getenv("LAB_GATE");d2vr::GameXr::lab_gpu_done=gpu_tail_ms>0?&lab_gpu_done:nullptr;d2vr::GameXr::lab_gpu_done_ns=gpu_tail_ms>0?+[]() -> std::int64_t {return gpu_done_at.load();}:nullptr;ours_anchor_ms=std::getenv("LAB_OURS_ANCHOR")?std::atof(std::getenv("LAB_OURS_ANCHOR")):0;ours_done_at=0;lab_xr=&xr;d2vr::GameXr::lab_gpu_ours_done_ns=ours_anchor_ms>0 && gpu_tail_ms>0 && !std::getenv("LAB_NO_OURS_FENCE")?&lab_ours_done:nullptr;   /* LAB_NO_OURS_FENCE: the anchor without the second mark (v1668's cost) */xr.spacewarp_enabled=true;xr.spacewarp_variable=k.variable;xr.spacewarp_variable_auto=k.latch || !std::getenv("LAB_VARIABLE_ALWAYS");   /* 2026-12-05: variable stays on unless auto */ xr.spacewarp_retarget=k.retarget;xr.spacewarp_variable_grace_ns=static_cast<std::int64_t>(k.grace*1e6);
         std::vector<std::int64_t> rt;std::int64_t resize_t=0;int resize_spike=0;std::array<double,6> ph{};double phn=0;std::int64_t hitch_ns=0;std::uint64_t pin_changes0=0;
-        std::int64_t start=now_ns();const auto t0=start;std::uint64_t reals=0,frame=0,warm_generated=0,passes_before=0;bool counting=false;std::size_t ends0=0;
+        std::uint64_t ends_close0=0;std::int64_t start=now_ns();const auto t0=start;std::uint64_t reals=0,frame=0,warm_generated=0,passes_before=0;bool counting=false;std::size_t ends0=0;
         std::uint64_t g0=0,s0=0,c0=0,l0=0,e0=0;double game=0;
         std::array<std::uint64_t,6> block0{};std::array<std::uint64_t,5> src0{},qw0{};std::uint64_t q0=0,qc0=0,qp0=0,qd0=0,qs0=0,pass0=0;bool latch_off_seen=false,latch_back_seen=false;
         struct Sample {double yaw{},x{},y{};d2vr::GameClock clock{};};std::array<Sample,4> samples{};
@@ -220,6 +222,7 @@ Result run(const Case& k) {
                     xr.record_rendered_camera(eye,c,frame);xr.stale_eye_depth(eye,eye?dr.Get():dl.Get(),size,size,frame);
                 }
             }
+            if(std::getenv("LAB_SLOTS") && gpu_tail_ms>0) while(now_ns()<slot_gpu_done.load()) YieldProcessor();   // one frame in flight (gpu_queue_limit's fence)
             const auto p0=now_ns();gpu_done_at=std::max<std::int64_t>(p0+static_cast<std::int64_t>(gpu_tail_ms*1e6),ours_anchor_ms>0?ours_done_at.load():0);xr.present(left.Get(),right.Get(),1.6f,1.6f,true,authored,true);++reals;if(ours_anchor_ms>0) lab_ours_done();   /* the anchor holds with or without the second mark */
             if(counting) {const auto& tm=xr.timing;ph[0]+=tm.wait_ns;ph[1]+=tm.begin_ns;ph[2]+=tm.locate_input_ns;ph[3]+=tm.transfer_ns;ph[4]+=tm.submit_ns;ph[5]+=tm.end_ns-tm.start_ns;++phn;}
             if(std::getenv("LAB_KPATH")) {static int lk=-1;if(xr.pacer().k!=lk) {lk=xr.pacer().k;std::printf("   k -> %d at %.2f s (counting %d) why %d misses %u%c",lk,static_cast<double>(now_ns()-t0)*1e-9,counting?1:0,xr.pacer().pin_why,xr.pacer().pin_misses,10);}}
@@ -227,14 +230,14 @@ Result run(const Case& k) {
             if(!counting && (k.warm_s>0?frame>=120 && now_ns()-t0>=static_cast<std::int64_t>(k.warm_s*1e9):frame>=(k.always?300u:900u))) {  // auto leaves half rate 5 s after a lock
                 require(warm_generated>0,"the warm-up generated frames");
                 std::lock_guard<std::mutex> l(hooks);
-                counting=true;pin_changes0=xr.pacer().pin_changes;if(!k.steamvr) open_off=INT64_MAX;if(k.steamvr && k.stalls) steamvr_stall_at=now_ns()+1'000'000'000;start=now_ns();reals=0;ends0=ends.size();g0=xr.spacewarp_generated;s0=xr.spacewarp_submitted;c0=xr.spacewarp_claimed;l0=xr.spacewarp_late;e0=sim::summary.protocol_errors;
+                counting=true;ends_close0=ends_close;pin_changes0=xr.pacer().pin_changes;if(!k.steamvr) open_off=INT64_MAX;if(k.steamvr && k.stalls) steamvr_stall_at=now_ns()+1'000'000'000;start=now_ns();reals=0;ends0=ends.size();g0=xr.spacewarp_generated;s0=xr.spacewarp_submitted;c0=xr.spacewarp_claimed;l0=xr.spacewarp_late;e0=sim::summary.protocol_errors;
                 real_rd.clear();xr.sw_hold_n_=xr.sw_hold_ns_sum_=xr.sw_hold_ns_max_=xr.sw_direct_n_=0;block0=xr.spacewarp_block_hist;src0=xr.spacewarp_slot_src;qw0=xr.spacewarp_q_wait_hist;q0=xr.spacewarp_q_queued;qc0=xr.spacewarp_q_cancelled;qp0=xr.spacewarp_q_backpressure;qd0=xr.spacewarp_q_pdt_miss;qs0=xr.spacewarp_q_same_slot;pass0=xr.spacewarp_generated+xr.spacewarp_retargeted;
                 {std::lock_guard<std::mutex> ol(ov_mutex);overlaps={};}
             }
         }
         const double s=static_cast<double>(now_ns()-start)/1e9;std::lock_guard<std::mutex> l(hooks);
         out.real_fps=static_cast<double>(reals)/s;out.generated=xr.spacewarp_generated-g0;out.submitted=xr.spacewarp_submitted-s0;out.claimed=xr.spacewarp_claimed-c0;out.late=xr.spacewarp_late-l0;
-        out.errors=sim::summary.protocol_errors-e0;out.owner_violations=owner_violations;out.ends_close=ends_close;out.failures=xr.spacewarp_failures;out.skip=xr.spacewarp_skip;out.stuck=xr.spacewarp_stuck;
+        out.errors=sim::summary.protocol_errors-e0;out.owner_violations=owner_violations;out.ends_close=ends_close;out.ends_close_counted=ends_close-ends_close0;out.failures=xr.spacewarp_failures;out.skip=xr.spacewarp_skip;out.stuck=xr.spacewarp_stuck;{const auto b=xr.spacewarp_brief_json();const auto i=b.find("\"slots\":");out.slots=i==std::string::npos?"":b.substr(i+8,b.find('}',i)-i-7);}
         for(std::size_t i=0;i<6;++i) out.block[i]=xr.spacewarp_block_hist[i]-block0[i];
         for(std::size_t i=0;i<5;++i) {out.src[i]=xr.spacewarp_slot_src[i]-src0[i];out.q_wait[i]=xr.spacewarp_q_wait_hist[i]-qw0[i];}
         out.q_queued=xr.spacewarp_q_queued-q0;out.q_cancel=xr.spacewarp_q_cancelled-qc0;out.q_press=xr.spacewarp_q_backpressure-qp0;out.q_pdt=xr.spacewarp_q_pdt_miss-qd0;out.q_same=xr.spacewarp_q_same_slot-qs0;
@@ -404,6 +407,29 @@ int lab(int argc,char** argv) {
             cell(120,8,-1,20,"GPU-bound: CPU 8 ms, GPU 20 ms after the Present");
             cell(120,15,-1,0,"k transition: 15 ms, 33 ms from 2 s to 8 s, 15 ms",33);
             cell(120,24,-1,0,"k=3 turn (yaw rms)");cell(120,33,-1,0,"k=4 turn (yaw rms)");
+        }
+        gpu_tail_ms=0;std::puts(failures?"FAILED":"PASS");return failures?1:0;
+    }
+    if(mode=="slots") {   // 2026-12-08 reserved slots (docs/research/SLOT-PACING-DESIGN.md stage 3): SteamVR's one thread with the mode on (Spacewarp Auto). `slots <hz> <ms>`: one cell
+        _putenv_s("LAB_ONE_THREAD","1");_putenv_s("LAB_SLOTS","1");
+        const auto num=[](const std::string& j,const char* key) {const auto at=j.find(std::string("\"")+key+"\":");if(at==std::string::npos) return -1.;return std::atof(j.c_str()+at+std::strlen(key)+3);};
+        const auto cell=[&](double hz,double ms,double gpu_tail,const char* what) {
+            gpu_tail_ms=gpu_tail;Case c;c.name=what;c.steamvr=true;c.always=false;c.hz=hz;c.work=std::max(1.,ms-.4);c.gen=0;c.jitter=.5;c.walk=2;c.deadline=1.;c.seconds=10;c.warm_s=4;
+            const auto r=run(c);print(c,r);std::printf("   slots %s%c",r.slots.c_str(),10);safe(c,r);
+            const std::string n=std::string("slots ")+std::to_string(static_cast<int>(hz))+" Hz "+std::to_string(ms)+" ms "+what+": ";
+            const double T=1000./hz,slots=num(r.slots,"slots"),real=num(r.slots,"real"),on_time=num(r.slots,"on_time");
+            const double want=std::min(hz,1000./std::max(ms,gpu_tail));
+            require(num(r.slots,"mode")!=-1 && r.slots.find("\"mode\":true")!=std::string::npos,n+"the mode is on");
+            require(r.slots.find("\"off\":\"\"")!=std::string::npos,n+"no safety net taken");
+            require(r.ends_close_counted==0,n+"no two Ends within 3/4 period (counted run)");
+            require(slots>0 && real/slots*hz>=.95*want,n+"shown real fps >= 0.95 x min(Hz, 1000/work) ("+std::to_string(slots>0?real/slots*hz:0)+" vs "+std::to_string(want)+")");
+            require(real>0 && on_time/real>=.97,n+"shown in the reserved slot >= 97 % ("+std::to_string(real>0?100*on_time/real:0)+" %)");
+            require(num(r.slots,"end_after_open_us_max")<T*1000*.9,n+"every End within 0.9 T of its slot's opening");
+            (void)T;return r;};
+        if(only_hz>0) cell(only_hz,only_work>0?only_work:16,std::getenv("LAB_GPU_TAIL")?std::atof(std::getenv("LAB_GPU_TAIL")):0,"cell");
+        else {
+            for(double hz:{72.,90.,120.}) for(double ms:{8.,12.,16.,22.,30.}) cell(hz,ms,0,"cpu");
+            cell(90,8,14,"CPU 8 + GPU 14");cell(90,8,20,"CPU 8 + GPU 20");
         }
         gpu_tail_ms=0;std::puts(failures?"FAILED":"PASS");return failures?1:0;
     }
