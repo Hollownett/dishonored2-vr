@@ -37,7 +37,7 @@ struct Result {double real_end_p50{-1},real_end_p95{-1},modal_pct{},mismatch_pct
 std::mutex hooks;std::vector<std::pair<XrTime,std::int64_t>> ends;std::vector<char> end_main,end_real;std::vector<std::int64_t> wait_rets;std::thread::id main_thread;struct Call {char what;std::int64_t at;XrTime display;bool main;};std::vector<Call> calls;   // display time, when it was ended
 std::vector<std::pair<std::int64_t,std::int64_t>> rt_hitches;   // LAB_STEAM_COST: the injected runtime End hitches (wall from, to)
 std::int64_t open_off=INT64_MAX;std::vector<XrTime> waits;           // the earliest wait return before its display time: when a slot opens
-struct Shown {double yaw,x,y;};std::map<XrTime,Shown> shown;         // what the frame of a display time shows
+struct Shown {double yaw,x,y;bool gen{};};std::map<XrTime,Shown> shown;         // what the frame of a display time shows
 double end_block=0;   // SteamVR: the share of xrEndFrame calls that block 5-12 ms (user 2026-12-01: 16 % of due times fell inside the Present hook, calls up to 39 ms)
 // SteamVR's rules (v1453 broke the session with each): every frame call from ONE thread for the session's life; never two ends within 3/4 of a
 // period (two submits in one compositor frame). Counted per run; each is a protocol error in safe().
@@ -126,9 +126,9 @@ XrResult XRAPI_CALL dispatch(XrInstance i,const char* name,PFN_xrVoidFunction* o
 }
 std::vector<std::pair<XrTime,XrTime>> real_rd;   // SV round 5: per real frame (rendered-for, displayed-at)
 void observe_real(XrTime rendered,XrTime displayed) {std::lock_guard<std::mutex> l(hooks);real_rd.push_back({rendered,displayed});}
-void observe(XrTime at,const d2vr::SwRigid& O,bool) {
+void observe(XrTime at,const d2vr::SwRigid& O,bool gen) {
     const auto p=O.apply({0.,1.65,0.});   // the player's head (still in the play space), in the world
-    std::lock_guard<std::mutex> l(hooks);shown[at]={std::atan2(O.r[3],O.r[0])*180/3.14159265358979,p[0],p[1]};
+    std::lock_guard<std::mutex> l(hooks);shown[at]={std::atan2(O.r[3],O.r[0])*180/3.14159265358979,p[0],p[1],gen};
 }
 // rms and 99th percentile of the distance to the least-squares line
 std::pair<double,double> off_line(const std::vector<std::pair<double,double>>& pts) {
@@ -162,7 +162,7 @@ Result run(const Case& k) {
         d2vr::GameXr xr(device.Get(),size,size,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,nullptr,true,true,true,true,1,{}, {},true,&dispatch);
         xr.spacewarp_force_inline=k.steamvr;xr.spacewarp_force_one_thread=xr.spacewarp_one_thread=k.steamvr && std::getenv("LAB_ONE_THREAD");d2vr::safe_mid::mask=d2vr::safe_mid::mask_all;d2vr::safe_mid::hooks_ok=true;d2vr::safe_mid::waits_ok=true;
         xr.spacewarp_per_slot=std::getenv("LAB_PER_SLOT")!=nullptr;xr.vd_pin_k3=std::getenv("LAB_VD_K3")!=nullptr;xr.steamvr_pinned_k_force=std::getenv("LAB_PIN_K")?std::atoi(std::getenv("LAB_PIN_K")):0;xr.steamvr_half_pinned=!std::getenv("LAB_AUTO_RATE");xr.steamvr_pacing=std::getenv("LAB_FLOW")!=nullptr;xr.steamvr_resize_recover=!std::getenv("LAB_LEGACY_RESIZE");xr.steamvr_queue_half_horizon=!std::getenv("LAB_QH_OLD_HORIZON");xr.steamvr_queue_half=std::getenv("LAB_QUEUE_HALF") && std::atoi(std::getenv("LAB_QUEUE_HALF"))==1;xr.steamvr_queued_real=!(std::getenv("LAB_QUEUED") && std::atoi(std::getenv("LAB_QUEUED"))==0);   // 2026-12-05 (step 2): LAB_QUEUED=0 the real frame waits for its slot, 1 (default) it is queued
-        xr.slot_pacing=std::getenv("LAB_SLOTS")!=nullptr;slot_gpu_done=0;d2vr::GameXr::lab_slot_done_ns=gpu_tail_ms>0?+[](std::int64_t posted) -> std::int64_t {const auto d=std::max(posted,slot_gpu_done.load())+static_cast<std::int64_t>(gpu_tail_ms*1e6);slot_gpu_done=d;return d;}:nullptr;   // slots: one GPU queue   // 2026-12-08 reserved slots
+        xr.slot_pacing=std::getenv("LAB_SLOTS")!=nullptr;xr.slot_replace=std::getenv("LAB_SLOT_NO_REPLACE")==nullptr;slot_gpu_done=0;d2vr::GameXr::lab_slot_done_ns=gpu_tail_ms>0?+[](std::int64_t posted) -> std::int64_t {const auto d=std::max(posted,slot_gpu_done.load())+static_cast<std::int64_t>(gpu_tail_ms*1e6);slot_gpu_done=d;return d;}:nullptr;   // slots: one GPU queue   // 2026-12-08 reserved slots
         xr.steamvr_finished_gate=k.steamvr && std::getenv("LAB_GATE");d2vr::GameXr::lab_gpu_done=gpu_tail_ms>0?&lab_gpu_done:nullptr;d2vr::GameXr::lab_gpu_done_ns=gpu_tail_ms>0?+[]() -> std::int64_t {return gpu_done_at.load();}:nullptr;ours_anchor_ms=std::getenv("LAB_OURS_ANCHOR")?std::atof(std::getenv("LAB_OURS_ANCHOR")):0;ours_done_at=0;lab_xr=&xr;d2vr::GameXr::lab_gpu_ours_done_ns=ours_anchor_ms>0 && gpu_tail_ms>0 && !std::getenv("LAB_NO_OURS_FENCE")?&lab_ours_done:nullptr;   /* LAB_NO_OURS_FENCE: the anchor without the second mark (v1668's cost) */xr.spacewarp_enabled=true;xr.spacewarp_variable=k.variable;xr.spacewarp_variable_auto=k.latch || !std::getenv("LAB_VARIABLE_ALWAYS");   /* 2026-12-05: variable stays on unless auto */ xr.spacewarp_retarget=k.retarget;xr.spacewarp_variable_grace_ns=static_cast<std::int64_t>(k.grace*1e6);
         std::vector<std::int64_t> rt;std::int64_t resize_t=0;int resize_spike=0;std::array<double,6> ph{};double phn=0;std::int64_t hitch_ns=0;std::uint64_t pin_changes0=0;
         std::uint64_t ends_close0=0;std::int64_t start=now_ns();const auto t0=start;std::uint64_t reals=0,frame=0,warm_generated=0,passes_before=0;bool counting=false;std::size_t ends0=0;
@@ -225,6 +225,7 @@ Result run(const Case& k) {
             if(std::getenv("LAB_SLOTS") && gpu_tail_ms>0) while(now_ns()<slot_gpu_done.load()) YieldProcessor();   // one frame in flight (gpu_queue_limit's fence)
             const auto p0=now_ns();gpu_done_at=std::max<std::int64_t>(p0+static_cast<std::int64_t>(gpu_tail_ms*1e6),ours_anchor_ms>0?ours_done_at.load():0);xr.present(left.Get(),right.Get(),1.6f,1.6f,true,authored,true);++reals;if(ours_anchor_ms>0) lab_ours_done();   /* the anchor holds with or without the second mark */
             if(counting) {const auto& tm=xr.timing;ph[0]+=tm.wait_ns;ph[1]+=tm.begin_ns;ph[2]+=tm.locate_input_ns;ph[3]+=tm.transfer_ns;ph[4]+=tm.submit_ns;ph[5]+=tm.end_ns-tm.start_ns;++phn;}
+            if(std::getenv("LAB_CLASS") && (frame%9)==0) {static bool lm=false;const bool m=xr.spacewarp_brief_json().find("\"mode\":true")!=std::string::npos;if(m!=lm) {lm=m;std::printf("   slot mode %d at %.2f s (counting %d)%c",m?1:0,static_cast<double>(now_ns()-t0)*1e-9,counting?1:0,10);}}
             if(std::getenv("LAB_KPATH")) {static int lk=-1;if(xr.pacer().k!=lk) {lk=xr.pacer().k;std::printf("   k -> %d at %.2f s (counting %d) why %d misses %u%c",lk,static_cast<double>(now_ns()-t0)*1e-9,counting?1:0,xr.pacer().pin_why,xr.pacer().pin_misses,10);}}
             if(counting) {out.worst_ms=std::max(out.worst_ms,static_cast<double>(now_ns()-p0)/1e6);if(k.resize) rt.push_back(now_ns());}
             if(!counting && (k.warm_s>0?frame>=120 && now_ns()-t0>=static_cast<std::int64_t>(k.warm_s*1e9):frame>=(k.always?300u:900u))) {  // auto leaves half rate 5 s after a lock
@@ -237,7 +238,7 @@ Result run(const Case& k) {
         }
         const double s=static_cast<double>(now_ns()-start)/1e9;std::lock_guard<std::mutex> l(hooks);
         out.real_fps=static_cast<double>(reals)/s;out.generated=xr.spacewarp_generated-g0;out.submitted=xr.spacewarp_submitted-s0;out.claimed=xr.spacewarp_claimed-c0;out.late=xr.spacewarp_late-l0;
-        out.errors=sim::summary.protocol_errors-e0;out.owner_violations=owner_violations;out.ends_close=ends_close;out.ends_close_counted=ends_close-ends_close0;out.failures=xr.spacewarp_failures;out.skip=xr.spacewarp_skip;out.stuck=xr.spacewarp_stuck;{const auto b=xr.spacewarp_brief_json();const auto i=b.find("\"slots\":");out.slots=i==std::string::npos?"":b.substr(i+8,b.find('}',i)-i-7);}
+        out.errors=sim::summary.protocol_errors-e0;out.owner_violations=owner_violations;out.ends_close=ends_close;out.ends_close_counted=ends_close-ends_close0;out.failures=xr.spacewarp_failures;out.skip=xr.spacewarp_skip;out.stuck=xr.spacewarp_stuck;{const auto b=xr.spacewarp_brief_json();const auto i=b.find("\"slots\":");if(i!=std::string::npos) {int depth=0;std::size_t z=i+8;for(;z<b.size();++z) {if(b[z]=='{') ++depth;else if(b[z]=='}' && --depth==0) break;}out.slots=b.substr(i+8,z-i-7);}}
         for(std::size_t i=0;i<6;++i) out.block[i]=xr.spacewarp_block_hist[i]-block0[i];
         for(std::size_t i=0;i<5;++i) {out.src[i]=xr.spacewarp_slot_src[i]-src0[i];out.q_wait[i]=xr.spacewarp_q_wait_hist[i]-qw0[i];}
         out.q_queued=xr.spacewarp_q_queued-q0;out.q_cancel=xr.spacewarp_q_cancelled-qc0;out.q_press=xr.spacewarp_q_backpressure-qp0;out.q_pdt=xr.spacewarp_q_pdt_miss-qd0;out.q_same=xr.spacewarp_q_same_slot-qs0;
@@ -302,14 +303,20 @@ Result run(const Case& k) {
         if(slots.size()>30) {
             const XrTime first=slots.begin()->first,last=slots.rbegin()->first;const double all=static_cast<double>((last-first+period/2)/period+1);
             out.holes=1-static_cast<double>(slots.size())/all;out.shown_fps=static_cast<double>(slots.size())/(static_cast<double>(last-first)*1e-9);
-            std::vector<std::pair<double,double>> yaw,x,y;double prev=0,turns=0;bool any=false;
+            std::vector<std::pair<double,double>> yaw,x,y;std::vector<bool> gens;double prev=0,turns=0;bool any=false;
             for(const auto& [at,q]:slots) {
                 if(!q) continue;
                 if(any && q->yaw-prev>180) turns-=360;else if(any && q->yaw-prev<-180) turns+=360;
-                prev=q->yaw;any=true;const double t=static_cast<double>(at-first)*1e-9;yaw.push_back({t,q->yaw+turns});x.push_back({t,q->x});y.push_back({t,q->y});
+                prev=q->yaw;any=true;const double t=static_cast<double>(at-first)*1e-9;yaw.push_back({t,q->yaw+turns});gens.push_back(q->gen);x.push_back({t,q->x});y.push_back({t,q->y});
             }
             {std::size_t adj=0,stall=0;for(std::size_t i=1;i<x.size();++i) if(x[i].first-x[i-1].first<1.5*static_cast<double>(period)*1e-9) {++adj;if(x[i].second<=x[i-1].second+1e-6) ++stall;}
              out.stall_pct=adj?100.*static_cast<double>(stall)/static_cast<double>(adj):0;}   // per-slot motion: the walk does not advance between adjacent shown slots
+            if(yaw.size()>30 && std::getenv("LAB_CLASS")) {   // the turn's distance to the line by class: real / generated (signed means show an offset between them)
+                double sx=0,sy=0,sxx=0,sxy=0;for(const auto& [t,v]:yaw) {sx+=t;sy+=v;sxx+=t*t;sxy+=t*v;}const double nn=static_cast<double>(yaw.size()),b=(nn*sxy-sx*sy)/(nn*sxx-sx*sx),a=(sy-b*sx)/nn;
+                double m[2]{},q2[2]{};int c[2]{};for(std::size_t i=0;i<yaw.size();++i) {const double e=yaw[i].second-a-b*yaw[i].first;const int g=gens[i]?1:0;m[g]+=e;q2[g]+=e*e;++c[g];}
+                std::printf("   class: real n %d mean %+.3f rms %.3f | gen n %d mean %+.3f rms %.3f deg%c",c[0],c[0]?m[0]/c[0]:0,c[0]?std::sqrt(q2[0]/c[0]):0,c[1],c[1]?m[1]/c[1]:0,c[1]?std::sqrt(q2[1]/c[1]):0,10);
+                for(std::size_t i=1;i<yaw.size();++i) {const double e=yaw[i].second-a-b*yaw[i].first;if(std::abs(e)>1.5) std::printf("%s%.2fs:%+.1f(step %+.2f) ",gens[i]?"g":"r",yaw[i].first,e,yaw[i].second-yaw[i-1].second);}std::printf("%c",10);
+            }
             if(yaw.size()>30) {std::tie(out.yaw_rms,out.yaw_p99)=off_line(yaw);const auto a=off_line(x),b=off_line(y);out.pos_rms=std::hypot(a.first,b.first)*1000;out.pos_p99=std::max(a.second,b.second)*1000;}
         }
     }
@@ -414,13 +421,15 @@ int lab(int argc,char** argv) {
         _putenv_s("LAB_ONE_THREAD","1");_putenv_s("LAB_SLOTS","1");
         const auto num=[](const std::string& j,const char* key) {const auto at=j.find(std::string("\"")+key+"\":");if(at==std::string::npos) return -1.;return std::atof(j.c_str()+at+std::strlen(key)+3);};
         const auto cell=[&](double hz,double ms,double gpu_tail,const char* what) {
-            gpu_tail_ms=gpu_tail;Case c;c.name=what;c.steamvr=true;c.always=false;c.hz=hz;c.work=std::max(1.,ms-.4);c.gen=0;c.jitter=.5;c.walk=2;c.deadline=1.;c.seconds=10;c.warm_s=4;
+            gpu_tail_ms=gpu_tail;Case c;c.name=what;c.steamvr=true;c.always=false;c.hz=hz;c.work=std::max(1.,ms-.4);c.gen=0;c.jitter=.5;c.walk=2;c.deadline=1.;c.seconds=10;c.warm_s=5.5;   /* the mode enters about 4.3 s in; its first 8 real frames, drawn for the old pacer, wait for the display-time line (a one-time entry blip, not steady state) */
             const auto r=run(c);print(c,r);std::printf("   slots %s%c",r.slots.c_str(),10);safe(c,r);
             const std::string n=std::string("slots ")+std::to_string(static_cast<int>(hz))+" Hz "+std::to_string(ms)+" ms "+what+": ";
             const double T=1000./hz,slots=num(r.slots,"slots"),real=num(r.slots,"real"),on_time=num(r.slots,"on_time");
-            const double want=std::min(hz,1000./std::max(ms,gpu_tail));
+            const double gen_per_real=real>0?num(r.slots,"shown")/real:0;   // generated frames shown per real one ("generated":{.."shown"}; the first "shown" key in slots{})
+            const double want=std::min(hz,1000./(std::max(ms,gpu_tail)+1.5*gen_per_real));   // as the SteamVR rows: 1.5 ms of the game thread per generated pass
             require(num(r.slots,"mode")!=-1 && r.slots.find("\"mode\":true")!=std::string::npos,n+"the mode is on");
             require(r.slots.find("\"off\":\"\"")!=std::string::npos,n+"no safety net taken");
+            if(!std::getenv("LAB_SLOT_NO_REPLACE")) {require(r.yaw_rms<.6,n+"a smooth turn (as the SteamVR rows)");require(r.pos_rms<25,n+"the player does not shake (as the SteamVR rows)");}
             require(r.ends_close_counted==0,n+"no two Ends within 3/4 period (counted run)");
             require(slots>0 && real/slots*hz>=.95*want,n+"shown real fps >= 0.95 x min(Hz, 1000/work) ("+std::to_string(slots>0?real/slots*hz:0)+" vs "+std::to_string(want)+")");
             require(real>0 && on_time/real>=.97,n+"shown in the reserved slot >= 97 % ("+std::to_string(real>0?100*on_time/real:0)+" %)");

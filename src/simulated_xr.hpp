@@ -28,6 +28,8 @@ struct Chain {
     std::array<ComPtr<ID3D11Texture2D>,3> textures;
     unsigned next{},current{},shown{};
     bool acquired{},ready{},released{};
+    // strict mode: real OpenXR queues. Images are acquired in order, waited oldest-first, released oldest-first; shown = last released.
+    std::deque<unsigned> pending,waited_q;std::array<XrTime,3> finish{}; // finish: fake own-device fence per image (0 = already finished)
     XrSwapchainCreateInfo info{};
 };
 struct Control {
@@ -46,9 +48,15 @@ struct Control {
     // the slots it missed, as a real runtime does. Unpaced, the sim game runs at its own rate (7 ms frames for 11.1 ms display periods) and
     // its game step per frame varies with the frame's CPU time, which a spacewarp truth run then counts as warp error.
     bool paced=false;
+    // Strict runtime (opt-in, default off: every existing row is unchanged). Time base = a fake wall clock in ns that the test moves (now_ns):
+    // xrWaitFrame stamps the slot opening = now_ns; an End blocks (now_ns jumps) until the fences of the images it shows are finished; an End
+    // whose time after blocking is more than late_fraction * period after the slot opening is late, and the next xrWaitFrame returns display
+    // time two periods on. skip_waits: skip that many slots regardless of timing (injection).
+    bool strict=false;XrTime now_ns{};double late_fraction=.5;unsigned skip_waits{};
 };
 struct Summary {
-    std::uint64_t waits{},begins{},ends{},layers{},protocol_errors{},chain_ops_in_frame{},subrect_layers{}; // chain_ops_in_frame: create/destroy swapchain between begin and end (SteamVR rejects the frame)
+    std::uint64_t waits{},begins{},ends{},layers{},protocol_errors{},chain_ops_in_frame{},subrect_layers{},call_order_errors{},late_ends{},injected_skips{},slots_skipped{},blocked_ends{}; // chain_ops_in_frame: create/destroy swapchain between begin and end (SteamVR rejects the frame)
+    XrTime end_block_ns{},end_block_max_ns{}; // strict: total / worst time an End waited for the fences of the images it shows
     XrTime display_time{};
     XrStructureType layer_type{};
     std::array<XrCompositionLayerProjectionView,2> eyes{};
@@ -67,6 +75,7 @@ inline int instance_token{},session_token{},actionset_token{};
 inline XrInstance instance=reinterpret_cast<XrInstance>(&instance_token);
 inline XrSession session=reinterpret_cast<XrSession>(&session_token);
 inline XrActionSet actionset=reinterpret_cast<XrActionSet>(&actionset_token);
+inline XrTime slot_open{};inline bool skip_next{};
 inline bool instantiated{},session_created{},running{},waited{},begun{};
 inline XrSessionState state=XR_SESSION_STATE_UNKNOWN;
 inline XrTime display_time=1'000'000'000;
@@ -112,6 +121,8 @@ struct Suggestion {std::string profile;std::vector<std::pair<std::string,std::st
 inline std::vector<Suggestion> suggestions;
 inline bool reject_touch{},fail_touch_create{}; // test switches: refuse any /touch binding path; fail creating the *_touch actions
 inline XrResult invalid() {++summary.protocol_errors;return XR_ERROR_CALL_ORDER_INVALID;}
+inline XrResult chain_invalid() {if(control.strict) ++summary.call_order_errors;return invalid();} // a swapchain call out of order (strict: counted)
+inline void sim_fence_finish(XrSwapchain chain,unsigned image_index,XrTime time_ns) {chains.at(chain)->finish[image_index%3]=time_ns;} // test API: the copy for this image finishes at time_ns
 inline void configure(ID3D11Device* source,bool scripted=false) {
     if(instantiated || session_created || !spaces.empty() || !chains.empty()) throw std::runtime_error("Simulator still owns XR resources");
     device=source;ComPtr<IDXGIDevice> dxgi;ComPtr<IDXGIAdapter> adapter;DXGI_ADAPTER_DESC desc{};
@@ -119,7 +130,7 @@ inline void configure(ID3D11Device* source,bool scripted=false) {
         throw std::runtime_error("Cannot select simulator device");
     luid=desc.AdapterLuid;control={};control.input.active=true;control.scripted=scripted;summary={};
     display_time=1'000'000'000;state=XR_SESSION_STATE_UNKNOWN;events.clear();paths.clear();actions.clear();suggestions.clear();reject_touch=fail_touch_create=false;
-    running=waited=begun=false;
+    running=waited=begun=false;slot_open=0;skip_next=false;
 }
 inline void push_state(XrSessionState value) {
     XrEventDataSessionStateChanged event{};event.type=XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED;
@@ -189,7 +200,8 @@ inline XrResult XRAPI_CALL poll_event(XrInstance,XrEventDataBuffer* out) {
 }
 inline XrResult XRAPI_CALL wait_frame(XrSession,const XrFrameWaitInfo*,XrFrameState* out) {
     if(!running) return XR_ERROR_SESSION_NOT_RUNNING;if(waited || begun) return invalid();
-    waited=true;++summary.waits;display_time+=control.advance;
+    waited=true;++summary.waits;slot_open=control.now_ns;display_time+=control.advance;
+    if(control.strict && (skip_next || control.skip_waits)) {display_time+=control.advance;++summary.slots_skipped;if(!skip_next) {--control.skip_waits;++summary.injected_skips;}skip_next=false;}
     if(control.paced && control.period>0) {
         static LARGE_INTEGER f{},due{};static HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/,TIMER_ALL_ACCESS);
         if(!f.QuadPart) QueryPerformanceFrequency(&f);
@@ -253,7 +265,7 @@ inline XrResult XRAPI_CALL create_chain(XrSession,const XrSwapchainCreateInfo* i
 inline XrResult XRAPI_CALL destroy_chain(XrSwapchain chain) {
     if(begun) ++summary.chain_ops_in_frame;
     const auto at=chains.find(chain);if(at==chains.end()) return XR_ERROR_HANDLE_INVALID;
-    if(at->second->acquired) return invalid();chains.erase(at);return XR_SUCCESS;
+    if(at->second->acquired) return chain_invalid();chains.erase(at);return XR_SUCCESS;
 }
 inline XrResult XRAPI_CALL chain_images(XrSwapchain chain,uint32_t capacity,uint32_t* count,XrSwapchainImageBaseHeader* out) {
     const auto at=chains.find(chain);if(at==chains.end()) return XR_ERROR_HANDLE_INVALID;
@@ -263,22 +275,30 @@ inline XrResult XRAPI_CALL chain_images(XrSwapchain chain,uint32_t capacity,uint
 }
 inline XrResult XRAPI_CALL acquire(XrSwapchain chain,const XrSwapchainImageAcquireInfo*,uint32_t* index) {
     const auto at=chains.find(chain);if(at==chains.end()) return XR_ERROR_HANDLE_INVALID;
-    auto& c=*at->second;if(c.acquired) return invalid();c.acquired=true;c.ready=false;if(!keep_last_released) c.released=false;c.current=c.next++%3;*index=c.current;return XR_SUCCESS;
+    auto& c=*at->second;
+    if(control.strict) {if(c.pending.size()+c.waited_q.size()>=3) return chain_invalid();c.current=c.next++%3;c.pending.push_back(c.current);c.acquired=true;*index=c.current;return XR_SUCCESS;}
+    if(c.acquired) return invalid();c.acquired=true;c.ready=false;if(!keep_last_released) c.released=false;c.current=c.next++%3;*index=c.current;return XR_SUCCESS;
 }
 inline XrResult XRAPI_CALL wait_image(XrSwapchain chain,const XrSwapchainImageWaitInfo*) {
     const auto at=chains.find(chain);if(at==chains.end()) return XR_ERROR_HANDLE_INVALID;
-    auto& c=*at->second;if(!c.acquired || c.ready) return invalid();c.ready=true;return XR_SUCCESS;
+    auto& c=*at->second;
+    if(control.strict) {if(c.pending.empty() || !c.waited_q.empty()) return chain_invalid();c.waited_q.push_back(c.pending.front());c.pending.pop_front();return XR_SUCCESS;}
+    if(!c.acquired || c.ready) return invalid();c.ready=true;return XR_SUCCESS;
 }
 inline XrResult XRAPI_CALL release(XrSwapchain chain,const XrSwapchainImageReleaseInfo*) {
     const auto at=chains.find(chain);if(at==chains.end()) return XR_ERROR_HANDLE_INVALID;
-    auto& c=*at->second;if(!c.acquired || !c.ready) return invalid();c.acquired=false;c.ready=false;c.released=true;c.shown=c.current;return XR_SUCCESS;
+    auto& c=*at->second;
+    if(control.strict) {if(c.waited_q.empty()) return chain_invalid();c.shown=c.waited_q.front();c.waited_q.pop_front();c.released=true;c.acquired=!c.pending.empty();return XR_SUCCESS;}
+    if(!c.acquired || !c.ready) return invalid();c.acquired=false;c.ready=false;c.released=true;c.shown=c.current;return XR_SUCCESS;
 }
+inline XrTime fence_need{}; // strict: latest fence among the images the End being validated shows
 inline bool image(const XrSwapchainSubImage& sub,unsigned side) {
     const auto at=chains.find(sub.swapchain);if(at==chains.end() || !at->second->released) return false;
     const auto& c=*at->second;const auto& r=sub.imageRect;
     if(r.offset.x<0 || r.offset.y<0 || r.extent.width<=0 || r.extent.height<=0 ||
        r.offset.x+r.extent.width>static_cast<int>(c.info.width) || r.offset.y+r.extent.height>static_cast<int>(c.info.height)) return false;
-    if(side<2) summary.images[side]=c.textures[keep_last_released?c.shown:c.current];return true;
+    if(control.strict) fence_need=std::max(fence_need,c.finish[c.shown]);
+    if(side<2) summary.images[side]=c.textures[keep_last_released||control.strict?c.shown:c.current];return true;
 }
 // SteamVR rejects frames whose quad/cylinder shows less than its whole swapchain.
 inline bool full_extent(const XrSwapchainSubImage& sub) {
@@ -290,7 +310,7 @@ inline XrResult XRAPI_CALL end_frame(XrSession,const XrFrameEndInfo* info) {
     if(!begun || info->displayTime!=display_time) return invalid();
     // An acquired, not-yet-ready OPTIONAL surface may remain pending across
     // frames. Only submitted layers must reference a released image.
-    summary.images={};summary.overlays.clear();summary.layer_type=XR_TYPE_UNKNOWN;summary.display_time=info->displayTime;
+    fence_need=0;summary.images={};summary.overlays.clear();summary.layer_type=XR_TYPE_UNKNOWN;summary.display_time=info->displayTime;
     for(unsigned i=0;i<info->layerCount;++i) {
         const auto* layer=info->layers[i];
         if(layer->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
@@ -309,6 +329,10 @@ inline XrResult XRAPI_CALL end_frame(XrSession,const XrFrameEndInfo* info) {
             else {if(!image(p->subImage,2)) return invalid();summary.overlays.push_back(*p);}
         } else return XR_ERROR_LAYER_INVALID;
         if(i==0) summary.layer_type=layer->type;
+    }
+    if(control.strict) {
+        if(fence_need>control.now_ns) {const XrTime b=fence_need-control.now_ns;summary.end_block_ns+=b;summary.end_block_max_ns=std::max(summary.end_block_max_ns,b);++summary.blocked_ends;control.now_ns=fence_need;}
+        if(static_cast<double>(control.now_ns-slot_open)>control.late_fraction*static_cast<double>(control.period)) {++summary.late_ends;skip_next=true;}
     }
     begun=false;++summary.ends;summary.layers+=info->layerCount;return XR_SUCCESS;
 }
