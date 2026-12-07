@@ -390,7 +390,7 @@ The solver then handles everything Bonelab gets from its joints:
 * **Feel.**
   * Recommended variant: a dynamic body with the servo above, plus the query clamp as an anti-tunnel guard. This feels
     like (B).
-  * HIGGS variant: a keyframed body plus the query clamp for the visual.
+  * the reference grab design variant: a keyframed body plus the query clamp for the visual.
     * It pushes everything with infinite mass and is never held back by heavy things.
     * Moving it with `applyHardKeyFrame` 0xc86420 is trivial.
 * **Risks.** The same as (B). In the dynamic variant the clamp also bounds visual error when the body is stuck or

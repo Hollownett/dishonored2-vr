@@ -26,7 +26,7 @@ Dishonored 2 **v1575** and Death of the Outsider **v145880**. Everything below i
 ## Performance mode now uses AFW (both games)
 
 - **Performance mode is an alternative to the default Spacewarp.**
-  - The game draws one eye per frame and **AFW**, VR Stereo Hub's open-source warp (added by Indurhra), rebuilds the other.
+  - The game draws one eye per frame and **AFW**, the open-source warp (added by Indurhra), rebuilds the other.
   - Arms and hands stay steady in motion; the image is slightly softer.
   - Try it if Spacewarp shows artifacts you notice or causes freezes on SteamVR.
 - **The launcher's Performance mode row is now Off / On (AFW).** The older built-in warp is gone from the launcher; if you had it selected, you now get AFW.

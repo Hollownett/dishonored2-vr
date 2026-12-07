@@ -300,7 +300,7 @@ observer now separates them. Existing B/X close buttons remain native.
 The existing native ownership/ABI evidence remains in
 [world-ui-native-ownership.md](world-ui-native-ownership.md). The v657 gate audit
 is retained in `artifacts/note-activation-20261028/native-arm-update*.txt`.
-The primary [Dishonored VR menu implementation](https://github.com/VR-Stereo-Hub/Dishonored-VR/blob/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec/src/game/dishonored/menu_immersion.cpp)
+The primary Dishonored VR menu implementation
 was consulted; Dishonored 2 ownership still comes from this checkout's evidence.
 
 ## Hand/page visibility repair

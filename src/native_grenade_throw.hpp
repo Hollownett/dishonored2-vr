@@ -4,6 +4,8 @@
 // arkCpntWeaponThrowable::Throw (return address exe+0x633341) and the thrown entity carries an arkCpntGrenade component
 // (GetComponent exe+0x877720, flags 0, typeinfo exe+0x39E28E0: Throw itself asks for it at exe+0x633455). The velocity vector is Throw's
 // local at [rsp+0x50] (= rdx) and the launch point is the local 0x20 bytes after it ([rsp+0x70], passed to the launch exe+0x639970).
+// Death of the Outsider (Throw 0x691320, translated pins): velocity [rsp+0x78] (z [rbp-0x80], rbp = rsp+0x100), launch point r8 = [rsp+0x68],
+// 0x10 bytes BEFORE it; game_traits::grenade_spawn_float_delta carries the difference (+8 D2, -4 DOTO).
 // Both are rewritten in place from ThrowGesture. Any mismatch (bytes, hook, no gesture) leaves the native throw alone.
 #include "seh_copy.hpp"
 #include <windows.h>
@@ -29,7 +31,7 @@ namespace d2vr {
 // v691 (user, headset v690: the grenade leaves ~0.3 s after the hand opens; it must leave at once, like any thrown object).
 // The launch is the ARK_MSG_WEAPON_FIRE (200) event at 293 ms in the throw scene gadget_grenade_throw_high.midnightscene
 // (302 ms low/slide), not a timer or data delay. Both throw states (arkPlayerStateFireWeapon 0x866DC0, quick-use
-// arkPlayerStateThrowWeapon 0x84AA20) take the scene AND its play rate from arkCpntWeaponThrowable slot 0x120 = 0x633810
+// arkPlayerStateThrowWeapon 0x84AA20) take the scene AND its play rate from arkCpntWeaponThrowable slot 0x120 = 0x633810 (DOTO: own override at slot 0x128 = 0x688130)
 // (vtable 0x1B9D9D8 only; grenades only: mines/razors are cpntWeaponPlaceable) and pass that rate to the scene-rate setter
 // 0x7D8FE0, which stores it unclamped (0x7D1740 -> scene+0x16C). Hooking 0x633810 to scale its rate plays the throw scene
 // (event, sound, ammo, the switch to reload) K times faster: x8 puts the launch at ~37 ms. The reload scene (slot 0x128) is
@@ -51,11 +53,6 @@ public:
     static bool installed() noexcept {return target_!=nullptr;}
     static bool install(std::uintptr_t base) noexcept {
         if(!base) return false;
-        // v145728: write() puts the spawn point 0x20 bytes past the velocity the setter receives (D2's Throw frame: velocity [rsp+0x50],
-        // launch point [rsp+0x70]). Death of the Outsider's Throw keeps the launch point 0x10 bytes BEFORE the velocity (velocity
-        // [rsp+0x78], launch r8=&[rsp+0x68]; tools/doto/reviews/combat-port.md section 6), so velocity[8+i] would overwrite another local
-        // of the game's stack. Until that frame is confirmed the hand throw stays off there and the game throws its own way.
-        if constexpr(!game_traits::grenade_spawn_follows_velocity) return false;
         if(!target_) {
             static const unsigned char want[8]{0x8b,0x02,0x89,0x81,0x3c,0x03,0x00,0x00};   // mov eax,[rdx]; mov [rcx+0x33c],eax
             unsigned char got[8]{};
@@ -96,16 +93,19 @@ private:
     }
     inline static void (__fastcall *original_)(void*,const float*){};
     inline static std::mutex mutex_;inline static ThrowGesture gesture_;inline static std::array<double,3> player_v_{};
+public:
+    // The game's Throw frame (game_traits::grenade_spawn_float_delta): the velocity vector and, `delta` floats from it, the launch point.
+    static bool write(float* velocity,const ThrowGestureResult& r,int delta=game_traits::grenade_spawn_float_delta) noexcept {
+        __try {
+            for(unsigned i=0;i<3;++i) {velocity[i]=static_cast<float>(r.velocity[i]);velocity[delta+static_cast<int>(i)]=static_cast<float>(r.spawn[i]);}
+            return true;
+        } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
+    }
+private:
     static bool is_grenade(void* entity) noexcept {
         __try {
             using Get=void* (__fastcall*)(void*,const void*,unsigned);
             return reinterpret_cast<Get>(base_+get_component_rva)(entity,reinterpret_cast<const void*>(base_+grenade_type_rva),0)!=nullptr;
-        } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
-    }
-    static bool write(float* velocity,const ThrowGestureResult& r) noexcept {
-        __try {
-            for(unsigned i=0;i<3;++i) {velocity[i]=static_cast<float>(r.velocity[i]);velocity[8+i]=static_cast<float>(r.spawn[i]);}   // +0x20 bytes = 8 floats
-            return true;
         } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
     }
     static void __fastcall hook(void* entity,float* velocity) {

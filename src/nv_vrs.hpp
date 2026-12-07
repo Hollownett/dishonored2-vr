@@ -1,7 +1,7 @@
 #pragma once
 // v1403 (docs/PERF-PLAN-90HZ-2026-11-19.md 2A.5): NVIDIA fixed foveated shading through NVAPI's D3D11 Variable Rate Shading, opt-in
-// (build/nvidia-vrs). The same technique as BetterVR 1.0 (on by default there, Vulkan fragment shading rate), Metro Exodus VR and
-// vrperfkit (D3D11 + NVAPI): full-rate shading around each eye's optical centre, coarser shading in the periphery the lens blurs.
+// (build/nvidia-vrs). The same technique other VR renderers use (Vulkan fragment shading rate; D3D11 + NVAPI):
+// full-rate shading around each eye's optical centre, coarser shading in the periphery the lens blurs.
 //
 // - One R8_UINT shading-rate surface per eye, one texel per 16x16 pixel tile of the engine's full-size scene target (the engine renders
 //   into the top-left render rectangle of that target at the current render fraction, fsr_taa.hpp). Texel = index into the viewport's

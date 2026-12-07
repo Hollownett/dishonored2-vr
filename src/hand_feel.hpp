@@ -1,6 +1,6 @@
 #pragma once
 // Native-hands "feel" layer (docs/NATIVE-HANDS-PLAN.md, phase 1): contact haptics, weight slowdown, speed-gated hits.
-// Pure math, no engine reads; formulas follow HIGGS (docs/research-bonelab-alyx-hands.md section 3.5). Cost: a few flops per event.
+// Pure math, no engine reads; formulas follow the research notes (docs/research-bonelab-alyx-hands.md section 3.5). Cost: a few flops per event.
 #include <algorithm>
 #include <cmath>
 
@@ -9,7 +9,7 @@ namespace d2vr {
 enum class HandFeelEvent {touch,hit,grab,release};
 struct HapticPulse {float amplitude{};float seconds{};};
 
-// Haptic strength grows with contact speed and mass^0.6 (HIGGS). Below 0.2 m/s a touch is silent (no buzz while resting on things).
+// Haptic strength grows with contact speed and mass^0.6. Below 0.2 m/s a touch is silent (no buzz while resting on things).
 inline HapticPulse hand_haptic(HandFeelEvent e,double speed_mps,double kg) noexcept {
     const double mass=std::pow(std::clamp(kg,.1,100.),.6)/std::pow(10.,.6);          // 1 at 10 kg
     switch(e) {
@@ -22,7 +22,7 @@ inline HapticPulse hand_haptic(HandFeelEvent e,double speed_mps,double kg) noexc
     return {};
 }
 
-// Walk speed scale while holding `held_kg` in total (both hands). HIGGS: 0.675 % per kg, at most 75% slower.
+// Walk speed scale while holding `held_kg` in total (both hands). 0.675 % per kg, at most 75% slower.
 // Light things (< 3 kg: bottles, limbs, weapons) do not slow the player.
 inline float held_move_scale(double held_kg) noexcept {
     if(!(held_kg>3.)) return 1.f;

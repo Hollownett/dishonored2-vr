@@ -47,5 +47,5 @@ If a Spacewarp change looks worse to you, each one can be undone with an empty f
 surfaces). Turning Spacewarp off on the Settings page undoes all of it. Say what you saw.
 
 Tested by the author in the headset over Virtual Desktop and SteamVR up to v1438 (Spacewarp, hands, weapons, HUD). The leg changes
-(v1439), the SteamVR timing (v1440-v1442) and performance mode without PureDark (v1443) are tested in the lab, the simulator and one
+(v1439), the SteamVR timing (v1440-v1442) and performance mode without the closed plugin (v1443) are tested in the lab, the simulator and one
 SteamVR session. v1445's SteamVR frame timing is tested in the lab and the simulator only.

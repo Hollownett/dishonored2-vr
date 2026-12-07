@@ -1,5 +1,5 @@
 #pragma once
-// Full-body VR pose from head + two hands (Boneworks/VRIK-style), pure math.
+// Full-body VR pose from head + two hands (Boneworks-style), pure math.
 // World: Z up, metres; the avatar faces +X at yaw 0 (+Y is its left), matching the
 // native body skeleton's bind frame. Inputs are the HMD eye pose (camera_jnt) and
 // the target world pose of each hand_attachment_jnt. Output is rigid world
@@ -208,9 +208,19 @@ struct Output {
 // target's frame (inverse(hand)·wrist_target).
 struct ArmReachState {Vec3 shoulder{};double full{};Xf hand_to_wrist{};bool valid{};};
 
+// 2026-12-05 (H5; user, headset v1641: "my forearm can jump from one point to another ... there should be a kind of block mechanism ... block
+// my arm from jumping in such different directions"): with the shoulder and the wrist fixed the elbow has one freedom, its swivel about the
+// shoulder->wrist axis, and every source of it (the pole hint's branches, the arm collision's swivel, a pole that turned past the reach)
+// is now followed through one limiter: at most elbow_swivel_rate, reached and left at most at elbow_swivel_accel, slowing in time to stop
+// on its target (no overshoot from the limiter itself). A shoulder or wrist that moved more than elbow_teleport in one solve (a teleport,
+// a level load) is taken at once. build/legacy-elbow-continuity: off.
+inline bool legacy_elbow_continuity=false;
+inline constexpr double elbow_swivel_rate=20.,elbow_swivel_accel=400.,elbow_teleport=.25;   // rad/s, rad/s^2, m
+
 class BodySolver {
     struct ArmState {
         Vec3 pole{};
+        Vec3 bend{},last_shoulder{},last_wrist{};double swivel_rate{};bool has_bend{};   // H5 elbow continuity (elbow_block)
         double swivel{},swivel_residual{};bool swivel_constrained{};
         double roll{},hold_steady{},thumb_applied[3]{},reverse_weight{};
         double roll_ease_from{},roll_ease_t{1e9};   // a forearm roll jump (> 90 deg in one step) eased out over roll_ease_seconds
@@ -373,7 +383,7 @@ public:
     void reset_hold(int i) {arm_state_[i].has_hold=false;}
     void reset() {
         chest_={};feet_valid_=false;has_eye_=false;walk_=0;walk_on_=false;velocity_={};last_native_={};
-        for(int i=0;i<2;++i) {foot_[i]={};arm_state_[i].has_pole=false;arm_state_[i].swivel=0;arm_state_[i].swivel_residual=0;arm_state_[i].swivel_constrained=false;arm_state_[i].has_roll=false;arm_state_[i].roll_ease_from=0;arm_state_[i].roll_ease_t=1e9;dragged_[i]=false;arm_state_[i].has_hold=false;arm_state_[i].socket_token=0;arm_state_[i].hold_key=0;arm_state_[i].reach={};}
+        for(int i=0;i<2;++i) {foot_[i]={};arm_state_[i].has_pole=false;arm_state_[i].swivel=0;arm_state_[i].swivel_residual=0;arm_state_[i].swivel_constrained=false;arm_state_[i].has_roll=false;arm_state_[i].roll_ease_from=0;arm_state_[i].roll_ease_t=1e9;dragged_[i]=false;arm_state_[i].has_hold=false;arm_state_[i].socket_token=0;arm_state_[i].hold_key=0;arm_state_[i].reach={};arm_state_[i].has_bend=false;arm_state_[i].swivel_rate=0;}
         for(auto& p:progress_) p=0;
         for(auto& p:path_) p.clear();
     }
@@ -388,7 +398,8 @@ public:
         if(chest_.valid) chest_.yaw=wrap_pi(chest_.yaw+turn);
         for(auto& f:foot_) {f.at=at(f.at);f.from=at(f.from);f.to=at(f.to);f.yaw=wrap_pi(f.yaw+turn);f.from_yaw=wrap_pi(f.from_yaw+turn);f.to_yaw=wrap_pi(f.to_yaw+turn);}
         velocity_=rotated(q,velocity_);if(has_eye_) last_eye_=at(last_eye_);
-        for(auto& a:arm_state_) {if(a.has_pole) a.pole=rotated(q,a.pole);if(a.reach.valid) a.reach.shoulder=at(a.reach.shoulder);}
+        for(auto& a:arm_state_) {if(a.has_pole) a.pole=rotated(q,a.pole);if(a.reach.valid) a.reach.shoulder=at(a.reach.shoulder);
+            if(a.has_bend) {a.bend=rotated(q,a.bend);a.last_shoulder=at(a.last_shoulder);a.last_wrist=at(a.last_wrist);}}
     }
 
     Output solve(const Inputs& in) {
@@ -888,6 +899,34 @@ private:
         const auto qb=frame_map(b2.p-b1.p,bind_hinge,c-bpos,hinge);
         w[j0]={mul(qa,b0.q),a};w[j1]={mul(qb,b1.q),bpos};
     }
+    // The elbow's swivel about the shoulder->wrist axis through the rate/acceleration limiter (see elbow_swivel_rate). Turns the solved elbow
+    // and the drawn pole by the same angle: the wrist and both bone lengths are unchanged.
+    static void elbow_block(ArmState& st,Vec3 shoulder,ArmPose& solved,Vec3& drawn_pole,double dt) {
+        const Vec3 axis=solved.wrist-shoulder;const double al=length(axis);
+        if(!(al>1e-6) || !finite(solved.elbow) || !finite(axis)) {st.has_bend=false;st.swivel_rate=0;return;}
+        const Vec3 u=axis*(1./al);
+        const auto perp=[&](Vec3 v) {return v-u*dot(v,u);};
+        const Vec3 cur=perp(solved.elbow-shoulder);const double h=length(cur);
+        const bool jump=!st.has_bend || length(shoulder-st.last_shoulder)>elbow_teleport || length(solved.wrist-st.last_wrist)>elbow_teleport;
+        const Vec3 pb=st.has_bend?perp(st.bend):Vec3{};
+        if(jump || !(dt>0) || h<1e-4 || length(pb)<1e-6) st.swivel_rate=0;
+        else {
+            const Vec3 a=unit(pb),c=cur*(1./h);
+            const double ang=std::atan2(dot(cross(a,c),u),dot(a,c));
+            const double want=std::copysign(std::min(elbow_swivel_rate,std::sqrt(2*elbow_swivel_accel*std::abs(ang))),ang);
+            const double dv=elbow_swivel_accel*std::min(dt,.1);
+            st.swivel_rate=std::clamp(want,st.swivel_rate-dv,st.swivel_rate+dv);
+            double step=st.swivel_rate*dt;
+            if(step*ang>0 && std::abs(step)>std::abs(ang)) {step=ang;st.swivel_rate=ang/dt;}
+            const double turn=step-ang;   // from the solved swivel back to the limited one
+            if(std::abs(turn)>1e-9) {
+                const auto q=axis_angle(u,turn);
+                solved.elbow=shoulder+rotated(q,solved.elbow-shoulder);drawn_pole=rotated(q,drawn_pole);
+            }
+        }
+        const Vec3 nb=perp(solved.elbow-shoulder);
+        st.bend=length(nb)>1e-4?nb:perp(drawn_pole);st.has_bend=length(st.bend)>1e-9;st.last_shoulder=shoulder;st.last_wrist=solved.wrist;
+    }
     // Hinge axis = cross(bend direction, root->end direction); pole decides a straight limb.
     static Vec3 hinge_of(Vec3 a,Vec3 b,Vec3 c,Vec3 pole) {
         const auto dir=unit(c-a);
@@ -1097,6 +1136,7 @@ private:
                 }
             }
         }
+        if(!legacy_elbow_continuity) elbow_block(state,shoulder,solved,drawn_pole,dt);else state.has_bend=false;
         reached=length(solved.wrist-wrist_target.p)<1e-5;
         const auto hinge=hinge_of(shoulder,solved.elbow,solved.wrist,drawn_pole);
         // Bind hinge: T-pose arm flexes forward, so the elbow points back (-X).

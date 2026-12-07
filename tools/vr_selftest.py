@@ -132,6 +132,7 @@ SCENARIOS['holdup'] = [[0, 1500, NEUTRAL, _HU], [1500, 2700, {"right_grip": 1.0}
 # fixed spot in XR space, so the head pitch that points at it follows from the offsets) and eye pairs are requested at the key moments.
 # PAIR_PLAN: scenario -> {script segment (scenario segment + 1): eye-pair label}; a pair is requested PAIR_DELAY s into the segment.
 PAIR_PLAN, PAIR_DELAY = {}, {}
+PAIR_PLAN['fistbottle'] = {1: 'fist-ready', 22: 'fist-after-1', 26: 'fist-after-2'}
 
 
 def glide_look(t0, t1, a, b, steps, inp, pitch0, pitch1, extra):
@@ -151,6 +152,13 @@ SCENARIOS['showbottle'] = ([[0, 2000, NEUTRAL, _HA, _SBL(-75)], [2000, 3300, {"r
                            glide_look(4600, 5600, _HA, _HC, 20, _GRIP, -75, -61, _SB) + [[5600, 7600, _GRIP, _HC, _SBL(-61)]] +
                            glide(7600, 7850, _HC, _HD, 8, _GRIP, _SBL(-61)) + [[7850, 10500, NEUTRAL, _HD, _SBL(-61)]])
 PAIR_PLAN['showbottle'] = {1: 'bottle-open-approach', 2: 'bottle-fist-closing', 3: 'bottle-fist-held-low', 24: 'bottle-held-chest'}  # scenario segments 0, 1, 2, 23
+# v1620 fist push: a closed fist (grip + trigger) waits 35 cm right of the bottle, then sweeps 0.6 m through it in 200 ms (3 m/s), twice.
+_FR, _FL = [0.15, -0.35, -0.30], [-0.45, -0.35, -0.30]  # counter height (~0.75 m below the eye), 0.7 m ahead (--bottle-back 0.75)
+SCENARIOS['fistbottle'] = ([[0, 1500, NEUTRAL, _FR, _SBL(-45)], [1500, 2500, {"right_grip": 1.0, "right_trigger": 1.0}, _FR, _SBL(-45)]] +
+                           glide(2500, 2700, _FR, _FL, 20, {"right_grip": 1.0, "right_trigger": 1.0}, _SBL(-45)) +
+                           [[2700, 4500, {"right_grip": 1.0, "right_trigger": 1.0}, _FL, _SBL(-45)], [4500, 5500, NEUTRAL, _FR, _SBL(-45)],
+                            [5500, 6500, {"right_grip": 1.0, "right_trigger": 1.0}, _FR, _SBL(-45)]] +
+                           glide(6500, 6700, _FR, _FL, 20, {"right_grip": 1.0, "right_trigger": 1.0}, _SBL(-45)) + [[6700, 9000, NEUTRAL, _FL, _SBL(-45)]])
 # v1072 (user: "a carried object is out of sync with the hand and flickers when running"): take the bottle like showbottle, hold it still at the
 # chest for 2 s (the draw binding learns the hold), run forward 5 s with it, stop, let go. Pairs: still, running early/late, stopped.
 SCENARIOS['holdrun'] = (SCENARIOS['showbottle'][:3] + glide_look(4600, 5600, _HA, _HC, 20, _GRIP, -75, -61, _SB) +
@@ -441,6 +449,16 @@ def limbhold_scenario(reach):
 
 
 SCENARIOS['limbhold'] = limbhold_scenario([-0.2, -1.15, -0.35])
+# Open-hand push across a corpse's wrist (use with --near corpse): crouch, sweep the open hand sideways through the limb twice at ~0.45 m/s.
+_CP_A, _CP_B = [-0.4, -0.5, -0.15], [0.2, -0.5, -0.15]   # game-crouched (flick) beside the torso: the chest ~0.85 m below the eye, 0.55 m ahead
+_CP_P = {"head_pitch_degrees": -50}
+def _corpsepush(first=None):
+    return ([[0, 300, {"turn_y": -1.0}, [0.0, 0.0, 0.0], first or {}], [300, 1500, NEUTRAL, [0.0, 0.0, 0.0]]] + glide(1500, 2500, [0.0, 0.0, 0.0], _CP_A, 10, None, _CP_P) +
+            [[2500, 3000, NEUTRAL, _CP_A, _CP_P]] + glide(3000, 4800, _CP_A, _CP_B, 24, None, _CP_P) +
+            glide(4800, 6600, _CP_B, _CP_A, 24, None, _CP_P) + glide(6600, 8400, _CP_A, _CP_B, 24, None, _CP_P) +
+            [[8400, 10000, NEUTRAL, _CP_B, _CP_P]])
+SCENARIOS['corpsepush'] = _corpsepush()
+SCENARIOS['corpsepushgun'] = _corpsepush({"command": "extra right pistol"})
 SCENARIOS['limbhold20'] = limbhold_scenario([-0.2, -0.95, -0.35])
 for _name in ('limbhold', 'limbhold20'):
     PAIR_TIMES[_name] = [(4200, _name + '-gripped'), (5700, _name + '-lifted'), (7500, _name + '-walking'), (9200, _name + '-after-turn')]
@@ -500,7 +518,7 @@ SCENARIOS['shoulderdropfree'] = ([[0, 1000, NEUTRAL, None, {"command": "extra ri
 SCENARIOS['ringaim'] = [[0, 1500, NEUTRAL, None, {"command": "extra right pistol"}], [1500, 5500, NEUTRAL, None, {"hand_pitch_degrees": -50}],
                         [5500, 9500, NEUTRAL, None, {"hand_pitch_degrees": -80}], [9500, 13000, NEUTRAL, None, dict(_AIM_GUN)]]
 PAIR_PLAN['shoulderdropleft'] = PAIR_PLAN['shoulderdrop']
-TORSO_SCENARIOS = ('carrydrop', 'carrythrow', 'shoulderdrop', 'shoulderthrow', 'shoulderdrop_armed', 'shoulderthrow_armed', 'shoulderdropleft', 'shoulderdropfree')
+TORSO_SCENARIOS = ('corpsepush', 'corpsepushgun', 'carrydrop', 'carrythrow', 'shoulderdrop', 'shoulderthrow', 'shoulderdrop_armed', 'shoulderthrow_armed', 'shoulderdropleft', 'shoulderdropfree')
 # v1046 (user, headset v1045: the Heart "quite often just picking up randomly when I squeeze my hand ... should behave as a normal weapon,
 # same as gun or crossbow"; dual wield). The Heart is equipped by name (slot-1 arm, the left), held by the left grip, let go in front: it
 # falls as its pickup and the right hand, squeezing right next to it, takes it (into the RIGHT hand). Held by the right grip, carried to the
@@ -617,10 +635,15 @@ _CHEST, _BACK, _LG2 = [0.15, 0.05, -0.45], [-0.1, 0.0, 0.25], {"left_grip": 1.0}
 SCENARIOS['yank'] = ([[0, 400, NEUTRAL, [0.0, 0.0, 0.0]], [400, 700, _LG2, [0.0, 0.0, 0.0]], [700, 1300, NEUTRAL, [0.0, 0.0, 0.0]]] +
                      glide(1300, 1900, [0.0, 0.0, 0.0], _CHEST, 6) + [[1900, 2050, {"left_grip": 1.0, "left_trigger": 1.0}, _CHEST]] +
                      glide(2050, 2150, _CHEST, _BACK, 10, {"left_grip": 1.0, "left_trigger": 1.0}) + [[2150, 5200, _LG2, _BACK], [5200, 9000, NEUTRAL, _BACK]])  # with --near npc: the "shove" test command tries each push decl on the guard
+# Live pose (2026-12-05): grip-alone hold of a living guard's collar (use with --near npc-front), hold 3 s, lift 25 cm / out 20 cm slowly, release.
+_COLLAR, _COLLAR_UP = [0.15, 0.18, -0.45], [0.35, 0.43, -0.45]
+SCENARIOS['livehold'] = ([[0, 400, NEUTRAL, _LHIP], [400, 700, _LG2, _LHIP], [700, 1300, NEUTRAL, [0.0, 0.0, 0.0]]] +
+                         glide(1300, 1900, [0.0, 0.0, 0.0], _COLLAR, 6) + [[1900, 5000, _LG2, _COLLAR]] +
+                         glide(5000, 7000, _COLLAR, _COLLAR_UP, 10, _LG2) + [[7000, 8500, _LG2, _COLLAR_UP], [8500, 10000, NEUTRAL, _COLLAR_UP]])
 # Native hands phase 1 (v1050): a closed empty left fist punches a guard's chest three times at ~5 m/s (use with --near npc-front).
 # Expect combat_log "fist_hit" (one per punch, 0.3 s gate) and the guard reacting/alerted. The opening squeeze sends the save's pistol to the hip.
 _FIST = {"left_grip": 1.0}
-SCENARIOS['punch'] = [[0, 400, NEUTRAL, [0.0, 0.0, 0.0]], [400, 700, _LG2, [0.0, 0.0, 0.0]], [700, 1300, NEUTRAL, [0.0, 0.0, 0.0]],
+SCENARIOS['punch'] = [[0, 400, NEUTRAL, _LHIP], [400, 700, _LG2, _LHIP], [700, 1300, NEUTRAL, [0.0, 0.0, 0.0]],   # holster the save's pistol AT the hip (a squeeze at rest left it armed: sim v1626)
                       [1300, 2000, _FIST, _BACK]]
 for _k in range(3):
     _t = 2000 + _k * 2000
@@ -862,6 +885,19 @@ def apply_background_cvars(timeout=30):
                                              'com_loadScreenUserConfirmationDisabled=1 ok'), timeout)
 
 
+def _entities_json(cmd):
+    """entities.py --json, retried: right after a load its first scan can print nothing (2026-12-05: two runs died on JSONDecodeError)."""
+    for _ in range(15):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            return json.loads(r.stdout)
+        except ValueError:
+            err = r.stderr.strip().splitlines()[-1:] if r.stderr else []
+            time.sleep(3)
+    print('entities.py gave no JSON after 15 tries:', err)
+    return json.loads(r.stdout)
+
+
 def set_god(pid, on, buddha=False):
     """`god player` toggles ark_god_player (int at +0x28 of the cvar at 0x398d500): send it only when the state differs."""
     import struct
@@ -912,8 +948,7 @@ def npc_stand(pid, behind, civilian=False, beside=False, skip=(), dist=.9):
     import struct
     from entities import World
     def live():
-        out = json.loads(subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'],
-                                        capture_output=True, text=True).stdout)
+        out = _entities_json([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'])
         return out, [e for e in out['entities'] if (e.get('health') or {}).get('cur', 0) > 0 and not (e.get('health') or {}).get('dead')]
     listing, first = live()
     time.sleep(.8)
@@ -1062,8 +1097,7 @@ def corpse_stand(pid, torso=False):
     """Eye position and yaw 0.55 m past the right wrist (ragdoll body 10) of the nearest corpse with dynamic ragdoll bodies,
     facing the wrist, plus (corpse entity, pelvis position). torso: 0.55 m beside the pelvis instead, across the body axis."""
     import math
-    out = json.loads(subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'],
-                                    capture_output=True, text=True).stdout)
+    out = _entities_json([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'])
     dead = sorted([e for e in out['entities'] if (e.get('health') or {}).get('dead')], key=lambda e: e['dist'])
     for e in dead[:12]:
         bodies = ragdoll(pid, int(e['addr'], 16))
@@ -1089,8 +1123,7 @@ def old_corpse_stand(pid):
     import math
     import struct
     from entities import World
-    out = json.loads(subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'],
-                                    capture_output=True, text=True).stdout)
+    out = _entities_json([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'])
     feet = out['player']['pos']
     dead = sorted([e for e in out['entities'] if (e.get('health') or {}).get('dead')], key=lambda e: e['dist'])
     base, read = attach(pid)
@@ -1112,8 +1145,7 @@ def old_corpse_stand(pid):
 def target_hp(pid, npc):
     """(hp when chosen, hp now) of the scenario's target NPC: a takedown or a kill between watcher polls still counts."""
     try:
-        out = json.loads(subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'],
-                                        capture_output=True, text=True).stdout)
+        out = _entities_json([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'])
         now = next(e for e in out['entities'] if e['addr'] == npc['addr'])
         return ((npc.get('health') or {}).get('cur'), (now.get('health') or {}).get('cur'))
     except Exception:
@@ -1200,7 +1232,7 @@ def write_scenario(name):
     for start, end, inp, hand, *more in SCENARIOS[name]:
         seg = {"start_ms": start + LEAD_MS, "end_ms": end + LEAD_MS, "head_pitch_degrees": -40 if name == 'pickup' else 0, "input": inp}
         if hand:
-            seg["left_hand_offset" if name in ('potion', 'hide', 'floorleft', 'waist', 'pistolhip', 'yank', 'punch') else "right_hand_offset"] = hand  # the wheel cursor belongs to the X (left) hand
+            seg["left_hand_offset" if name in ('potion', 'hide', 'floorleft', 'waist', 'pistolhip', 'yank', 'livehold', 'punch') else "right_hand_offset"] = hand  # the wheel cursor belongs to the X (left) hand
         if name in ('pickup', 'pickuplook', 'reach', 'hold', 'holdup', 'bottlepistol', 'deathreload', 'deathreloadpush'):
             seg["hand_pitch_degrees"] = -50  # point the hands at the floor item
             seg["head_pitch_degrees"] = -40
@@ -1251,6 +1283,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--dll', required=True)
     ap.add_argument('--scenario', default='all', choices=sorted(SCENARIOS))
+    ap.add_argument('--bottle-back', type=float, default=.6, metavar='M', help='--near bottle: stand this far back from the item (default 0.6 m)')
     ap.add_argument('--load-save', action='store_true', help='game is at the title screen: load the last save')
     ap.add_argument('--launch', action='store_true', help='start the game from Steam (background) and load the last save')
     ap.add_argument('--no-menu-drive', action='store_true', help='with --inject-at-title: send no menu keys or pad presses; wait for gameplay while the menus are driven from outside')
@@ -1333,7 +1366,7 @@ def main():
     open(knob, 'w').close()
     # Combat scenarios: the player ignores damage (engine god/buddha are not honoured) so a fight can run to the end.
     invulnerable = os.path.join(ROOT, 'build', 'sim-invulnerable')
-    if a.script or a.scenario in ('duel', 'blockduel', 'swarm', 'swordthrow', 'stealththrow', 'shove', 'yank', 'soak') or a.near in ('item', 'corpse', 'oldcorpse', 'door'):  # guards near teleport spots killed the player (sim v404)
+    if a.script or a.scenario in ('duel', 'blockduel', 'swarm', 'swordthrow', 'stealththrow', 'shove', 'yank', 'livehold', 'punch', 'soak') or a.near in ('item', 'corpse', 'oldcorpse', 'door'):  # guards near teleport spots killed the player (sim v404)
         open(invulnerable, 'w').close()
     dump_dir = os.path.join(ART, 'ui-dump')
     for f in glob.glob(os.path.join(dump_dir, '*')):
@@ -1398,8 +1431,7 @@ def main():
         sampler_stop = None
         if reached and a.near == 'bottle':  # a native carryable (HoldObject), on the floor or a low table
             import math, re
-            listing = json.loads(subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'all', '--json', '--limit', '400'],
-                                                capture_output=True, text=True).stdout)
+            listing = _entities_json([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'all', '--json', '--limit', '400'])
             player = listing['player']['pos']
             items = [e for e in listing['entities'] if e.get('cls') == 'arkMovable' and e.get('pickable') and re.search(a.bottle_name or 'bottle|glass|cup|mug', e['name'], re.I)
                      and ((-6 < e['pos'][2] - player[2] < 12 and e['dist'] < 16) if a.bottle_name else (-0.2 < e['pos'][2] - player[2] < 1.0 and e['dist'] < 8))]
@@ -1411,7 +1443,8 @@ def main():
                 item = items[0]['pos']
                 dx, dy = item[0] - player[0], item[1] - player[1]
                 d = max(1e-6, math.hypot(dx, dy))
-                stand = (item[0] - dx / d * .6, item[1] - dy / d * .6, (item[2] + .8) if a.bottle_name else (player[2] + 1.3))
+                back = a.bottle_back  # 2026-12-05: 0.6 m put the player into a table-top item's table (pushed 1.4 m away, item out of view)
+                stand = (item[0] - dx / d * back, item[1] - dy / d * back, (item[2] + .8) if a.bottle_name else (player[2] + 1.3))
                 yaw = math.degrees(math.atan2(dy, dx))
                 print('near bottle', items[0]['name'], item, 'stand', [round(v, 2) for v in stand])
                 set_god(pid, True)
@@ -1430,8 +1463,7 @@ def main():
                     print('eye read failed', ex)
         if reached and a.near == 'item':
             import math
-            listing = json.loads(subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'all', '--json', '--limit', '600'],
-                                                capture_output=True, text=True).stdout)
+            listing = _entities_json([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'all', '--json', '--limit', '600'])
             player = listing['player']['pos']
             # Same floor as the player (feet z within 0.5 m): a teleport beside a raised item can drop the player off a ledge.
             # On the player's floor or a table on it (up to 1.2 m above the feet): the eye goes 1.3 m above the item.
@@ -1479,7 +1511,11 @@ def main():
             else:
                 print('no closed free door on this floor within 30 m')
         if reached and a.near in ('corpse', 'oldcorpse'):
-            stand, corpse = corpse_stand(pid, a.scenario in TORSO_SCENARIOS) if a.near == 'corpse' else old_corpse_stand(pid)
+            for _try in range(4):  # 2026-12-05: right after a load the ragdolls may not be dynamic yet (one SLOT37 run found none)
+                stand, corpse = corpse_stand(pid, a.scenario in TORSO_SCENARIOS) if a.near == 'corpse' else old_corpse_stand(pid)
+                if stand:
+                    break
+                time.sleep(3)
             if stand:
                 print('near corpse', hex(corpse[0]), 'pelvis', [round(v, 2) for v in corpse[1]], 'stand', [round(v, 2) for v in stand])
                 set_god(pid, True)
@@ -1509,8 +1545,7 @@ def main():
                 return sorted(found)
             limbs = find_limbs()
             if not limbs:  # make some: a grenade's damage on a living guard severs limbs (a loaded corpse can no longer be cut)
-                out = json.loads(subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'],
-                                                capture_output=True, text=True).stdout)
+                out = _entities_json([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'])
                 for g in sorted([e for e in out['entities'] if e.get('guard') and not (e.get('health') or {}).get('dead')], key=lambda e: e['dist'])[:3]:
                     print('grenade damage on', g['name'], g['pos'])
                     command('console damage %s damage/explosion_grenade' % g['name'])
@@ -1530,8 +1565,7 @@ def main():
                 print('no severed limb found')
         if reached and a.near == 'shop':  # face the nearest living NPC (the Black Market keeper behind his window) from where the save stands
             import math
-            out = json.loads(subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'],
-                                            capture_output=True, text=True).stdout)
+            out = _entities_json([sys.executable, os.path.join(ROOT, 'tools', 'entities.py'), '--pid', str(pid), '--kind', 'npc', '--health', '--json'])
             eye = (37.88, 96.52, 14.52)  # the test save's spot in front of the Black Market (the live camera read drifted, sim v453)
             alive = [e for e in out['entities'] if not (e.get('health') or {}).get('dead')]
             if eye and alive:
@@ -1601,9 +1635,9 @@ def main():
         except Exception:
             machine = None
         while proc.poll() is None:
-            if a.scenario in ('swordthrow', 'stealththrow', 'gunthrow', 'yank') and npc and not getattr(main, 'aimed', False) and script_segment() >= 7:  # the throw's wind-up begins: a console teleport lands 0.3-0.5 s later (at the hold it landed after the throw, sim v470)
+            if a.scenario in ('swordthrow', 'stealththrow', 'gunthrow', 'yank', 'livehold', 'punch') and npc and not getattr(main, 'aimed', False) and script_segment() >= 7:  # the throw's wind-up begins: a console teleport lands 0.3-0.5 s later (at the hold it landed after the throw, sim v470)
                 main.aimed = True  # the guard walked off since the arrival (sim v418, v431): face him again just before the throw / the grab
-                reach = {'swordthrow': 2.0, 'gunthrow': 2.0, 'stealththrow': 2.5}.get(a.scenario, .9)  # 3 m: an alert guard ran out of the throw (sim v469)
+                reach = {'swordthrow': 2.0, 'gunthrow': 2.0, 'stealththrow': 2.5, 'livehold': .6, 'punch': .6}.get(a.scenario, .9)  # 3 m: an alert guard ran out of the throw (sim v469)
                 try:
                     import math
                     import struct
@@ -2052,7 +2086,7 @@ def main():
         check('door stays ajar, never closes by itself', held and angles and all(smp[1] == 1 for smp in held) and 8 <= min(angles) and max(angles) <= 75 and max(angles) - min(angles) <= 6,
               f'held samples {held}')
         check('fast push opens it fully', door_samples and door_samples[-1][1] == 2 and (door_samples[-1][3] or 0) >= 80, f'last sample {door_samples[-1:] }')
-    if a.near in ('npc', 'npc-front', 'npc-side', 'civ-front') and a.scenario not in ('yank', 'shove'):  # those do no damage by design
+    if a.near in ('npc', 'npc-front', 'npc-side', 'civ-front') and a.scenario not in ('yank', 'livehold', 'shove'):  # those do no damage by design
         combat_latency(check, target_hp(pid, npc) if npc else None)
     if a.scenario in ('potion', 'hide'):
         print('wheel zone trace:', wheel_trace[-8:])

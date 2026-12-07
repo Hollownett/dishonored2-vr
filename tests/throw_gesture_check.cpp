@@ -1,5 +1,6 @@
 #include "../src/throw_gesture.hpp"
 #include "../src/gadget_aim.hpp"
+#include "../src/native_grenade_throw.hpp"
 #include <cstdio>
 static int failures=0;
 static void expect(bool ok,const char* what) {if(!ok) {std::printf("FAIL %s\n",what);++failures;}}
@@ -38,6 +39,27 @@ int main() {
         expect(!f.take(20,{}).ok,"non-finite");
         ThrowGesture s;s.note_trigger(0,1);s.note_hand(5,{0,0,0},{0,0,-3});s.note_trigger(10,0);
         expect(!s.take(900,{}).ok,"hand position older than 250 ms");
+    }
+    {   // the Throw frame rewrite: velocity at [0..2], launch point `delta` floats from it, nothing else of the frame touched
+        using d2vr::NativeGrenadeThrow;using d2vr::ThrowGestureResult;
+        ThrowGestureResult r{};r.ok=true;r.velocity={1,2,3};r.spawn={4,5,6};
+        {   // D2: velocity [rsp+0x50], launch [rsp+0x70] (+8 floats)
+            float f[16];for(float& x:f) x=-1;
+            expect(NativeGrenadeThrow::write(f,r,8),"D2 write");
+            expect(f[0]==1&&f[1]==2&&f[2]==3&&f[8]==4&&f[9]==5&&f[10]==6,"D2 velocity + launch");
+            expect(f[3]==-1&&f[7]==-1&&f[11]==-1,"D2 neighbours intact");
+        }
+        {   // DOTO: velocity [rsp+0x78], launch [rsp+0x68] (-4 floats), the float between ([rsp+0x74]) is not ours
+            float f[16];for(float& x:f) x=-1;float* v=f+4;
+            expect(NativeGrenadeThrow::write(v,r,-4),"DOTO write");
+            expect(v[0]==1&&v[1]==2&&v[2]==3&&f[0]==4&&f[1]==5&&f[2]==6,"DOTO velocity + launch");
+            expect(f[3]==-1&&f[7]==-1&&v[3]==-1,"DOTO neighbours intact");
+        }
+#if defined(D2VR_GAME_DOTO)
+        expect(d2vr::game_traits::grenade_spawn_float_delta==-4,"DOTO profile delta");
+#else
+        expect(d2vr::game_traits::grenade_spawn_float_delta==8,"D2 profile delta");
+#endif
     }
     {   // hysteresis: a trigger wobble between the thresholds is not a release; a new squeeze discards an unused release
         ThrowGesture g;g.note_trigger(0,1);g.note_hand(5,{0,0,0},{0,0,-3});

@@ -618,7 +618,10 @@ public:
         } else lost_=0;
         if(out.action==Action::none && in.drawn && !held_ && !pending_ && !in.busy && in.now-drawn_since_>150 &&
            (!sheathe_sent_ || in.now-sheathe_sent_>1500)) {out.action=Action::sheathe;sheathe_sent_=in.now;}
-        out.reversed=reversed_;out.owns=held_ || pending_ || in.zone || (!in.use_target && in.copy && in.copy_reach);
+        // 2026-12-05 (user, headset v1642: "all my grip actions were rejected, near a body and picking up props"; log: 30 right presses gate
+        // native_use while the grab chose a corpse bone): a dropped sword within 45 cm claimed the grip on every frame it was not the pickup,
+        // so the press went to the game's Use (blocked at a body) and nothing happened. Only the pickup itself (held_/pending_) owns it now.
+        out.reversed=reversed_;out.owns=held_ || pending_ || in.zone;
         return out;
     }
     bool held() const noexcept {return held_;}

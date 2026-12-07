@@ -1,4 +1,4 @@
-"""Compare rebuilt-eye captures of two warps (e.g. the built-in warp and PureDark's AFW) with the capture sheet's metrics.
+"""Compare rebuilt-eye captures of two warps (e.g. the built-in warp and a closed cross-eye warp plugin) with the capture sheet's metrics.
 
 Each folder holds `afw-capture-NN-{rebuilt,native,held}.rgba` + `.json` (the mod's `afw capture N` command; v1414 also captures the
 built-in warp). Per triple, against the eye's NEXT native frame (one alternation later, so even a perfect rebuild differs by one

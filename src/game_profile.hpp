@@ -26,9 +26,9 @@ inline constexpr unsigned note_hand_first_character = 2, note_hand_character_end
 // The standalone world model the mod spawns for a dropped/thrown/second-hand blade (no physics, no audio): DOTO has no
 // dunwall/midnightassets; its bank mission's cinematic knife is Billie's blade as a plain entity (resource index 2026-11-22).
 inline constexpr const char* sword_copy_def = "models/campaign/dlc01/bank/midnight_props/knife_midnight.def";
-// The grenade Throw frame keeps the launch point 0x20 bytes past the velocity the mod's setter hook receives (D2). DOTO's Throw keeps
-// it 0x10 bytes before (native_grenade_throw.hpp): the hand-throw rewrite stays off until that frame is confirmed.
-inline constexpr bool grenade_spawn_follows_velocity = false;
+// Where arkCpntWeaponThrowable::Throw keeps the launch point, in floats from the velocity the mod's setter hook receives
+// (native_grenade_throw.hpp). DOTO 0x691320: velocity [rsp+0x78] (z at [rbp-0x80], rbp = rsp+0x100), launch r8 = [rsp+0x68] = 4 floats BEFORE it.
+inline constexpr int grenade_spawn_float_delta = -4;
 inline constexpr bool has_foresight = true;
 inline constexpr const char* wrist_energy_meter = "_masterHUD._artefactMeter";   // 2026-11-27: DOTO hud.iggy hides _manaMeter at setup; Billie's charges live here   // 2026-11-27: Billie's Foresight (the prompt glyphs A/B/X/RT change meaning in its spirit)
 inline constexpr bool has_heart = false;   // 2026-11-26: DOTO has no Heart (native_gadget_drop.hpp): the body holsters' Heart pocket is off
@@ -86,6 +86,16 @@ inline constexpr std::uintptr_t placeable_reach_decl = 0x2b0;
 inline constexpr std::uintptr_t entity_spawn_name = 0x28;
 // v145832 (Fable 5.2 design): the Placeable's sensor acquisition (update 0x49f480 calls it first; the Hook Mine's slot-0x190 override 0x3b1b80 wraps it)
 inline constexpr std::uintptr_t placeable_acquire_rva = 0x49ec20;
+// Hand-driven valves (native_crank_hold.hpp; research: crank-re.md). arkPlayerStateCrank: pool id, vtable, the cached crankable pointer (its id u32 is 8 bytes before);
+// arkStateCrankable_Up: vtable, update RVA (vtable slot 3); crankable: midnight handle, isReverse byte, position float; the midnight manager = [game+0x39a5290]+mgr offset,
+// IsPaused / Pause RVAs; PlayMidnight(crankable, reverse) RVA (0 = the game resumes the timeline itself in the Up update); entity hub / axis-row offsets.
+inline constexpr std::uintptr_t crank_hook_update_rva = 0x4eb590, crank_up_vtable = 0x1c6df68, crank_state_vtable = 0x1cbe908, crank_state_cache = 0xe8,
+    crank_off_handle = 0x11c, crank_off_reverse = 0x111, crank_off_pos = 0x100, crank_midnight_mgr = 0x1f5a68, crank_is_paused_rva = 0x83c5a0, crank_pause_rva = 0x83d5a0,
+    crank_play_midnight_rva = 0x4eacc0, crank_resume_rva = 0, entity_hub_offset = 0x310, entity_axis_offset = 0x31c; inline constexpr unsigned crank_state_id = 86;
+// Live grab of a living guard (native_live_pose.hpp; physical-play-notes/live-grab-design.md): 0 = not mapped in this game, the feature stays off.
+// DOTO: apply 0x58b5e0 / AddJointMod_Full 0x58fa60 (unique byte-signature matches of D2 0x53bcd0 / 0x53fbe0; bodies identical to D2 apart from model +0x1fd8 and entity hub +0x310),
+// arkCpntAnimEvolved vtable 0x1c8ff18 (RTTI COL; D2's same method gives 0x1b80408). Comp field offsets (+0x10/+0x1c/+0x28/+0x30/+0x198/+0x1b8/+0x1e0) are identical in both.
+inline constexpr std::uintptr_t live_pose_apply_rva = 0x58b5e0, live_pose_adder_rva = 0x58fa60, live_pose_comp_vtable = 0x1c8ff18;
 // v145835 (Fable 5.2): idEntity SetModel by name, vtable 0x1d0dd88 slot +0x68 (the game's FindModel(name,1,1) at game vtable +0x98, then the
 // swap 0x8e9620(ent, model, 1, 1)): the belt stand-in's model and the blade copy's.
 inline constexpr std::uintptr_t entity_set_model_by_name = 0x8e90b0;
@@ -116,7 +126,8 @@ inline constexpr bool optional_native_consumers = false;    // every verified co
 inline constexpr bool billie_avatar = false;
 inline constexpr unsigned note_hand_first_character = 0, note_hand_character_end = 2;   // Corvo (0), Emily (1)
 inline constexpr const char* sword_copy_def = "models/campaign/dunwall/midnightassets/sword_player_midnight.def";
-inline constexpr bool grenade_spawn_follows_velocity = true;
+// D2 0x6332d0: velocity [rsp+0x50], launch point [rsp+0x70] = 8 floats past it.
+inline constexpr int grenade_spawn_float_delta = 8;
 inline constexpr bool has_foresight = false;
 inline constexpr const char* wrist_energy_meter = "_masterHUD._manaMeter";
 inline constexpr bool has_heart = true;    // the Heart (heart.inventoryitem): the body holsters' chest pocket (holster_rig.hpp)
@@ -151,6 +162,14 @@ inline constexpr std::uintptr_t placeable_reach_decl = 0x230;
 inline constexpr std::uintptr_t entity_spawn_name = 0x20;
 // v1528 (Fable 5.2 design): the Placeable's sensor acquisition (update 0x4518b0 calls it first; true skips the range/cone check 0x451430)
 inline constexpr std::uintptr_t placeable_acquire_rva = 0x451040;
+// Hand-driven valves (native_crank_hold.hpp; research: crank-re.md). arkPlayerStateCrank: pool id, vtable, the cached crankable pointer (its id u32 is 8 bytes before);
+// arkStateCrankable_Up: vtable, update RVA (vtable slot 3); crankable: midnight handle, isReverse byte, position float; the midnight manager = [game+0x39a5290]+mgr offset,
+// IsPaused / Pause RVAs; PlayMidnight(crankable, reverse) RVA (0 = the game resumes the timeline itself in the Up update); entity hub / axis-row offsets.
+inline constexpr std::uintptr_t crank_hook_update_rva = 0x49d150, crank_up_vtable = 0x1b5e258, crank_state_vtable = 0x1c3c9c8, crank_state_cache = 0xd8,
+    crank_off_handle = 0xfc, crank_off_reverse = 0xf1, crank_off_pos = 0xe0, crank_midnight_mgr = 0x1f5338, crank_is_paused_rva = 0x7d6280, crank_pause_rva = 0x7d71f0,
+    crank_play_midnight_rva = 0, crank_resume_rva = 0x7d8950, entity_hub_offset = 0x300, entity_axis_offset = 0x30c; inline constexpr unsigned crank_state_id = 85;
+// Live grab of a living guard (native_live_pose.hpp; live-grab-design.md): the anim component's apply 0x53bcd0(comp, askerMask), AddJointMod_Full 0x53fbe0, arkCpntAnimEvolved vtable.
+inline constexpr std::uintptr_t live_pose_apply_rva = 0x53bcd0, live_pose_adder_rva = 0x53fbe0, live_pose_comp_vtable = 0x1b80408;
 // v1530 (Fable 5.2): idEntity SetModel by name, vtable 0x1c87d58 slot +0x68 (FindModel at [0x39a5290] vtable +0x98, then 0x87bcb0(ent, model, 1))
 inline constexpr std::uintptr_t entity_set_model_by_name = 0x87b720;
 inline constexpr bool sword_copy_takes_player_model = false;   // the copy def shows sword_player.md6, the player's own sword

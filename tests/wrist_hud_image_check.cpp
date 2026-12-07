@@ -203,7 +203,7 @@ int main() {
      assert(std::abs(state.update(away,true,false,false,.11).alpha-.5)<1e-9); // 0.11 s of the 0.22 s fade-out
      assert(state.update(away,true,false,false,.11).alpha==0);}
 
-    // --- v1015 crop math: the rival's measured cluster centre at its five resolutions and the live v1014 eye size.
+    // --- v1015 crop math: the measured cluster centre at its five resolutions and the live v1014 eye size.
     // The expected centres/sides are the constants evaluated independently: 0.1465*Hs right of the centred 16:9
     // frame's left edge, 0.133*Hs + 0.0327*(H-Hs) down, side 0.33*Hs.
     struct CropCase {unsigned width,height;double left,top,right,bottom;};
@@ -260,7 +260,7 @@ int main() {
 
     // --- v1015 preview from a real archived/live HUD capture. The three child .rgba files are the game's own
     // health, mana and equipment draws; the JSON crop is their measured surface rectangle. The preview composites
-    // them at those original positions inside the rival's cluster crop, then scales the cluster to the 512-pixel watch.
+    // them at those original positions inside the cluster crop, then scales the cluster to the 512-pixel watch.
     {
         struct Candidate {std::filesystem::path directory;unsigned surface_width,surface_height;const char* name;};
         std::vector<Candidate> candidates;
@@ -319,5 +319,5 @@ int main() {
         if(!rendered) std::cout<<"PREVIEW unavailable: no native-hud-child-1/2/3 rgba/json pairs in the live or repo artifacts\n";
     }
 
-    std::cout<<"PASS: legacy watch gates, left back-of-hand pose, 48/65 and 40/55 hysteresis, 0.85 m limit, trigger/menu hide, fade timing, cluster crop at the rival's measured resolutions and the live 2316x2476 eye size, original child positions, clipped edges, and a preview from real native HUD child captures\n";
+    std::cout<<"PASS: legacy watch gates, left back-of-hand pose, 48/65 and 40/55 hysteresis, 0.85 m limit, trigger/menu hide, fade timing, cluster crop at the measured resolutions and the live 2316x2476 eye size, original child positions, clipped edges, and a preview from real native HUD child captures\n";
 }

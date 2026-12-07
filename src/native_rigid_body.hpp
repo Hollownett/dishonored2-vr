@@ -432,8 +432,11 @@ template<class Read> std::optional<LivingBone> living_bone(Read& read,std::uintp
     if(!finite(at) || value<std::uint32_t>(read,*data+bone*4)!=handle) return {};
     return LivingBone{entity,*id,bone,at,ragdoll_bone_radius[static_cast<std::size_t>(bone)]};
 }
-// The living bones a hand may hold (spec G6): the collar (chest 2, neck 3), the upper arms (5, 8) and the forearms (6, 9).
-inline constexpr bool living_hold_bone(int bone) {return bone==2 || bone==3 || bone==5 || bone==6 || bone==8 || bone==9;}
+// The living bones a hand may hold (spec G6): the collar (chest 2, neck 3), the upper arms (5, 8) and the forearms (6, 9); with `head` (the live pose hook
+// is installed, live-grab-design.md) also the head (4): a read-only hold of the head would only be a second collar.
+// 2026-12-05 (user, headset v1639: "grip an NPC hand and move it around, as in other VR games"): his hands (7, 10) too; the live pose drives them as the forearm.
+// v1655 (user, headset v1653: grab NPC joints): also the thighs and calves (11, 12, 14, 15): a read-only seat; pulled past the topple distance he ragdolls (yank).
+inline constexpr bool living_hold_bone(int bone,bool head=false) {return bone==11 || bone==12 || bone==14 || bone==15 || bone==2 || bone==3 || bone==5 || bone==6 || bone==7 || bone==8 || bone==9 || bone==10 || (head && bone==4);}
 // The grabbable limb of this body nearest the hand (with allow_collar: the chest and neck too, dead or unconscious guards only).
 template<class Read> std::optional<NativeRigidBody> nearest_ragdoll_body(Read& read,std::uintptr_t base,std::uintptr_t entity,Vec3 hand,bool allow_collar=false) {
     std::optional<NativeRigidBody> best;

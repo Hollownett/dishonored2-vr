@@ -4,8 +4,9 @@ using System.Text.Json;
 namespace DishonoredVR;
 
 /// <summary>One default feature knob from tools/default_features.json. Kind "enable": file present = on. Kind "disable": file present = off.
+/// Group: the Settings tab the row is listed under ("logs" = the Logs page; none = Advanced).
 /// MainSettings: the switch lives on the main Settings page, so the Features list does not show a row for it. Default says whether Apply turns it on for a fresh home. RequiresDllKnob: skipped while the DLL does not contain that knob name.</summary>
-public sealed record Feature(string Id, string File, string Kind, string Label, string Help, bool Default, string? RequiresDllKnob = null, bool MainSettings = false)
+public sealed record Feature(string Id, string File, string Kind, string Label, string Help, bool Default, string? RequiresDllKnob = null, bool MainSettings = false, string Group = "")
 {
     public bool IsEnable => Kind == "enable";
 }
@@ -45,7 +46,7 @@ public static class Features
             string? req = null;
             if (e.TryGetProperty("requires_dll_knob", out _)) req = Name(e, "requires_dll_knob");
             bool main = e.TryGetProperty("main_settings", out var ms) && ms.ValueKind == JsonValueKind.True;
-            list.Add(new Feature(Name(e, "id"), Name(e, "file"), kind, S("label"), S("help"), def.GetBoolean(), req, main));
+            list.Add(new Feature(Name(e, "id"), Name(e, "file"), kind, S("label"), S("help"), def.GetBoolean(), req, main, e.TryGetProperty("group", out _) ? Name(e, "group") : ""));
         }
         if (list.Select(f => f.Id).Distinct().Count() != list.Count) throw new InvalidDataException("Duplicate feature id");
         if (list.Select(f => f.File).Distinct().Count() != list.Count) throw new InvalidDataException("Duplicate feature file");
@@ -214,7 +215,7 @@ public static class Features
     /// <summary>"Save diagnostic logs" (build\diagnostics, src/diagnostics.hpp) is on. Plan 1.5 (docs/PERF-PLAN-90HZ-2026-11-19.md E12):
     /// its writers cost frame time and cause hitches, so Launch VR warns while it is on. Off by default (tools/default_features.json).</summary>
     public static bool DiagnosticsOn(string buildDir) => File.Exists(Path.Combine(buildDir, "diagnostics"));
-    public const string DiagnosticsWarning = "Save diagnostic logs is on (Settings > Features): it costs frame time and can cause hitches. Turn it off unless you are recording a bug.";
+    public const string DiagnosticsWarning = "Save diagnostic logs is on (Logs page): it costs frame time and can cause hitches. Turn it off unless you are recording a bug.";
 
     /// <summary>On: the feature is in effect. Adopted: the id is in the state's off list (user switch or a hand-made no-knob).</summary>
     public static FeatureState State(string buildDir, IReadOnlyList<Feature> list, string id) => State(buildDir, list)[id];
@@ -328,7 +329,7 @@ public static class Features
 public static class DlssProvider
 {
     public const string DllName = "nvngx_dlss.dll", KnobName = "dlss-dll-path";
-    public const string Attribution = "DLAA and DLSS Quality are powered by NVIDIA DLSS. NVIDIA DLSS is a trademark of NVIDIA Corporation; nvngx_dlss.dll is not included: point the launcher to a copy from one of your games. The mod re-checks for an NVIDIA GPU and the DLL when VR starts and otherwise renders the mode with FSR 3.";
+    public const string Attribution = "DLAA and DLSS Quality are powered by NVIDIA DLSS. NVIDIA DLSS is a trademark of NVIDIA Corporation. nvngx_dlss.dll is not included: use DLSS File to point to a copy from one of your games.";
     public const string Prompt = "DLSS: point to nvngx_dlss.dll from one of your games";
     public sealed record Location(string Path, string Source);
 

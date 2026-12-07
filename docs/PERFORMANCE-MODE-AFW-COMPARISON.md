@@ -1,33 +1,33 @@
-# Performance mode vs Dying Light VR's Alternate Frame Warp (2026-11-19)
+# Performance mode vs another engine's VR port's Alternate Frame Warp (2026-11-19)
 
 Plan item 3.2 of `docs/PERF-PLAN-90HZ-2026-11-19.md`. Read-only research: nothing was built, launched or run on a GPU. It compares our
-rebuilt eye (performance mode: one eye rendered per frame, the other rebuilt from its kept image) with Dying Light VR 1.04's Alternate
+rebuilt eye (performance mode: one eye rendered per frame, the other rebuilt from its kept image) with another engine's VR port 1.04's Alternate
 Frame Warp (AFW), and lists what to change in ours.
 
 Sources:
 - Ours: `src/afw2.hpp` (the rebuild, AFW v2, default since v1216), `src/stale_eye_warp.hpp` (layers, the older gather warp, the
   dispatch into AFW v2), `src/rig_mask.hpp`, `src/rig_target.hpp`, `src/eye_motion_pass.hpp`, `src/object_motion.hpp`,
-  `src/alternate_eye.hpp`, `src/game_xr.hpp`; `docs/AER-REFERENCE-RESEARCH-2026-11-11.md` (Metro Exodus VR's AER+, which AFW v2 follows);
+  `src/alternate_eye.hpp`, `src/game_xr.hpp`; `docs/AER-REFERENCE-RESEARCH-2026-11-11.md` (a shipped VR port's AER+, which AFW v2 follows);
   sim runs `artifacts/perf-night/r1-baseline` and `r5-performance-mode` (local, v1393, 2246x2419, FSR 3 at 0.77).
-- Dying Light VR 1.04 source (GPL-3.0). Paths below are relative to its `src/`: `bootstrap/dlssflat.cpp` (the rebuild, namespace
+- another engine's VR port 1.04 source (GPL-3.0). Paths below are relative to its `src/`: `bootstrap/dlssflat.cpp` (the rebuild, namespace
   `afwrb`, and the upscaler motion vectors), `ovr2xr/camhook.cpp` (the dependency list with each switch's status and measurements),
   `ovr2xr/ovr2xr.cpp` (settings and defaults).
 
-**Licence: Dying Light VR is GPL-3.0. Nothing from it is copied here or should be copied into this repository. Techniques are described
+**Licence: another engine's VR port is GPL-3.0. Nothing from it is copied here or should be copied into this repository. Techniques are described
 in our own words; any implementation must be written from these descriptions, not from their code.**
 
 ## 1. Summary
 
 - Both rebuild the held eye at the fresh eye's moment for the held eye's own camera there (fresh pose + eye separation), and both
-  draw the HUD after the rebuild. The designs differ: Dying Light rasterises a depth-tested grid mesh per source (one point every 2
+  draw the HUD after the rebuild. The designs differ: that port rasterises a depth-tested grid mesh per source (one point every 2
   depth texels, into half-resolution seed maps), then refines each output pixel by fixed-point steps and picks from **two colour
   sources** (held first, fresh second). Ours is Metro's compute **forward splat** of the kept eye at render resolution with
   per-texel 3D motion confirmed by the fresh eye, a jump-flood fill and a two-stage resolve, and shows **the kept eye's own colour**
   almost everywhere.
-- What Dying Light has that we lack or only partly have: **exact current-pose motion for the held weapon** (and the body and NPCs)
+- What that port has that we lack or only partly have: **exact current-pose motion for the held weapon** (and the body and NPCs)
   through a "held-pose map" redrawn during the fresh render; an **edge ring** that stops the hand's old anti-aliased outline from
   being carried as world; a **stale test** for every held texel at any depth; a **lens-mask marker** the rebuild ignores.
-- What we have that Dying Light lacks: per-texel object motion with fresh-eye confirmation and consensus repair (moving NPCs without
+- What we have that that port lacks: per-texel object motion with fresh-eye confirmation and consensus repair (moving NPCs without
   a redraw budget), the exact rig silhouette in the target camera (rig target), camera-cut handling, and exact per-eye upscaler
   vectors (eye-previous matrices, rows and palettes instead of "object vector x2").
 - **Cost: ours 2.04 ms p50 (mean 2.09, p95 2.38) at 2246x2419 on an RTX 5070; theirs 1.01-1.06 ms at 2688x2880 (DLAA) on an
@@ -42,7 +42,7 @@ in our own words; any implementation must be written from these descriptions, no
 Status is ours against theirs: **present** (same effect, possibly by other means), **partial**, **missing**, **n/a** (does not apply to
 our design).
 
-| # | Technique | Dying Light AFW 1.04 | Ours | Status |
+| # | Technique | that port AFW 1.04 | Ours | Status |
 |---|---|---|---|---|
 | 1 | Target view | Held eye's camera now = the fresh matrix shifted by the eye separation along view-right; held eye then declared with the fresh orientation (`dlssflat.cpp:13192-13203`, `camhook.cpp:665`) | The other eye's view at the fresh eye's Setup (companion view); both layers carry one head pose (`alternate_eye.hpp:53-74`, `stale_eye_warp.hpp:239-272`, `game_xr.hpp:3072-3077`) | present |
 | 2 | Inputs and adjacency gate | Held image + depth and fresh image + depth, proven adjacent by tonemap serials, else no rebuild (`dlssflat.cpp:13175-13181`) | Kept/fresh image + depth, both motion textures, both rig masks, rig target, each checked for this Present (`game_xr.hpp:3084-3117`, `stale_eye_warp.hpp:1064-1116`) | present |
@@ -68,7 +68,7 @@ our design).
 
 ## 3. GPU cost
 
-| | Dying Light AFW 1.04 | Ours (R5 sim, v1393) |
+| | that port AFW 1.04 | Ours (R5 sim, v1393) |
 |---|---|---|
 | Rebuilt eye output | 2688x2880 (DLAA), 7.74 Mpx | 2246x2419, 5.43 Mpx |
 | Depth / work grid | depth 2688x2880; seed grid 1344x1440 cells, 2 x 11.6 M indexed vertices, seed maps at half output | render grid 1729x1863 (FSR 3 at 0.77), 3.22 M texels, ~10 compute stages + 10 fill passes + display-resolution resolve |
@@ -78,7 +78,7 @@ our design).
 | Per output Mpx | ~0.13-0.14 ms | ~0.38 ms (~2.8x; ~1.4x if their GPU is about twice a 5070) |
 | Per depth texel | ~0.13 ms/M | ~0.63 ms/M (~4.8x) |
 
-Note: the brief's "1344x1440" is Dying Light's seed grid (half of its 2688x2880 DLAA depth), not the output size.
+Note: the brief's "1344x1440" is that port seed grid (half of its 2688x2880 DLAA depth), not the output size.
 
 Where our time goes is not known. The in-game stage split (`afw2.hpp:1084-1156`) puts 1.10 ms in "crack+copies" and 0.84 ms in
 "resolve" while 8 of the 10 stages read ~0 (p95 0): the timestamps do not separate the dispatches (the two `CopyResource` calls and the
@@ -96,7 +96,7 @@ overlapped helper compiles, so treat as indicative):
 
 The one view saves 1.64 ms of engine GPU, the mod adds 1.30 ms: net ~0.34 ms. Two things eat the saving: the warp, and the one view
 costing 1.28 ms more than stereo's eye 0 (sun-cascade time slicing is forced off in performance mode since v1160,
-`dxgi_probe.cpp:6562-6566`, and the rig mask / rig target replays run in its lists). At Dying Light's cost per pixel the net would be
+`dxgi_probe.cpp:6562-6566`, and the rig mask / rig target replays run in its lists). At that port cost per pixel the net would be
 ~1.4 ms.
 
 ## 4. What the CPU-bound result means for priority
@@ -128,7 +128,7 @@ replayed checks do not establish headset image quality or comfort.
   largest hole (the largest motion in texels is already in `handVotes[8]`, `:463`). (d) Fold the rebuilt eye's uncant into
   `ResolvePS`: compute the canted target position of each straight-view pixel and look up the decision there, removing one
   display-resolution Catmull-Rom pass and one resample per frame (`game_xr.hpp:3132-3146`). (e) Only if (a) shows `Splat`/`Decide`
-  dominating: splat a still, flat 2x2 block of the static world as one quad (Dying Light's every-2-texels grid), full resolution at
+  dominating: splat a still, flat 2x2 block of the static world as one quad (that port every-2-texels grid), full resolution at
   edges, movers and the rig.
 - **Effect.** Estimate ~0.8-1.0 ms off at 2246x2419 (not measured); the net GPU saving of the mode would rise from ~0.3 to ~1.2 ms at
   R5's setup, more at higher resolutions. (d) also sharpens the rebuilt eye slightly (one resample less).
@@ -137,7 +137,7 @@ replayed checks do not establish headset image quality or comfort.
   within noise for (d) and (e); sim R5 with `native-gpu-timing`: `stale_warp` p50/p95 and the frame's mod GPU sum; the R1/R5 accounting
   above repeated in a GPU-bound setup.
 
-### 2. Exact forward motion for held items (Dying Light's held-pose map, in our terms)
+### 2. Exact forward motion for held items (that port held-pose map, in our terms)
 
 - **What.** Today held texels move by their palm's rigid layer and stand or fall by outline votes (table rows 11-12). A part the
   engine moves relative to the weapon (bolts, rings, v1304) is wrong under one rigid layer, and a failed vote hands the whole held
@@ -182,7 +182,7 @@ replayed checks do not establish headset image quality or comfort.
 - **Effect.** Objects whose vectors are missing or wrong (props outside the rig mask, v1152: ~300 px off; doors, debris, NPC parts
   without own rows) stop leaving their old image in the rebuilt eye.
 - **Risk.** Medium: false drops at thin silhouettes (the 5x3 nearest guards it), and if the lens stamp ever runs without item 5's
-  marker (Dying Light's U-59 bug).
+  marker (that port U-59 bug).
 - **Verify.** A drop counter beside `votes_`; a still scene must drop ~0; replay of dumps with walking NPCs and doors: `rest` region F
   and B4; lab: a box moved with zero vectors.
 
@@ -203,7 +203,7 @@ replayed checks do not establish headset image quality or comfort.
 
 - **What.** For a filled texel far from its seed (more than ~4 texels) and not beside the rig: if the fresh eye's surface on the ray
   (the 2-step fixed point at `afw2.hpp:926-934`) has the seed's depth within tolerance, take the fresh colour scaled by the kept/fresh
-  ratio measured on that surface where both eyes see it. Dying Light takes fresh colour unscaled; v805 measured 10-25 % shading
+  ratio measured on that surface where both eyes see it. that port takes fresh colour unscaled; v805 measured 10-25 % shading
   differences, hence the gain.
 - **Effect.** Fewer stretch smears behind a walking guard or an opening door.
 - **Risk.** Medium (bands if the gain is wrong; view-dependent highlights).
@@ -221,16 +221,16 @@ replayed checks do not establish headset image quality or comfort.
 
 ## 6. Not adopted
 
-- Dying Light's broad use of the fresh eye's colour (rung 2 of its ladder): our own measurement (v805) found the other eye's shading
+- that port broad use of the fresh eye's colour (rung 2 of its ladder): our own measurement (v805) found the other eye's shading
   10-25 % off; item 6 takes it only for disocclusions and gain-matched.
 - Edge hold and edge rescue: they fix flips and refine failures our single-source splat does not have.
 - Object vectors x2: ours are exact over each eye's interval (table row 19).
-- Rebuilding the core as a seed mesh plus refine: only if item 1 cannot reach ~1.2 ms. Dying Light also ruled out a bicubic colour read
+- Rebuilding the core as a seed mesh plus refine: only if item 1 cannot reach ~1.2 ms. that port also ruled out a bicubic colour read
   (`dlssflat.cpp:11799-11800`); we keep Catmull-Rom because v803 measured an 11-16 % detail loss without it.
 
 ## 7. Open questions
 
-- Dying Light's GPU for the 1.0 ms figure (not in the source).
+- that port GPU for the 1.0 ms figure (not in the source).
 - Where our 2.04 ms goes (item 1a).
 - Whether the per-eye FSR dispatch falls inside the engine-list span in performance mode; if so the R1/R5 net saving is larger by up
   to ~1 ms.

@@ -84,7 +84,8 @@ int main() {
       // radius rest ON the surface with no overlap, and the contact model, which pushes only on an overlap, never fires. A body must reach
       // past it by its skin (dxgi_probe.cpp weapon_body_skin) - the sword already did, because its blade is swept as a line (radius 0).
         const auto held_off=weapon_body(grip_at({.09,0,0}),WeaponBodyShape{0,0,.36,.035}); // the segment held .035 off the +x face
-        const auto no_touch=hand_contact(held_off.proxies,bottle(),{-1,0,0},{},.5,HandContactConfig{},ContactInput{});
+        ContactInput w;w.rigid=true;   // a weapon is solved rigid (no kinematic hand skin, hand_contact.hpp)
+        const auto no_touch=hand_contact(held_off.proxies,bottle(),{-1,0,0},{},.5,HandContactConfig{},w);
         CHECK(!no_touch.push && !no_touch.driving && no_touch.depth==0); // it touches at most: no overlap, nothing driven
         const auto skinned=weapon_body(grip_at({.09,0,0}),WeaponBodyShape{0,0,.36,.035+.015});
         const auto pushed=hand_contact(skinned.proxies,bottle(),{-1,0,0},{},.5,HandContactConfig{},ContactInput{});
@@ -94,8 +95,8 @@ int main() {
       // hands' model ramps a fresh contact (write_step per write) and scales the drive by strength_kg/mass, which is why a barrel moved at
       // aiming or walking speed only made a bottle twitch while a 3-5 m/s sword swing passed the swat threshold and shoved.
         const auto body=weapon_body(grip_at({0,0,0}),pistol); // the barrel through the bottle's near side
-        ContactInput soft;soft.dt=1./90;
-        const auto ride=hand_contact(body.proxies,bottle(),{0.5,0,0},{},.5,HandContactConfig{},soft);
+        ContactInput soft;soft.dt=1./90;HandContactConfig old;old.kinematic=false;   // the v1026 soft hand (build/soft-hand-contact) for the contrast
+        const auto ride=hand_contact(body.proxies,bottle(),{0.5,0,0},{},.5,old,soft);
         ContactInput rigid=soft;rigid.rigid=true;
         const auto strike=hand_contact(body.proxies,bottle(),{0.5,0,0},{},.5,HandContactConfig{},rigid);
         CHECK(ride.push && strike.push);
@@ -104,7 +105,7 @@ int main() {
         CHECK(length(strike.velocity)<=length(ride.velocity)+1); // sanity: both bounded
         // A 20 kg limb (the service gives a corpse limb heavy_kg 40): the soft hand takes a tenth of the drive (strength_kg/mass), the rigid
         // weapon takes what its 200 N force cap allows.
-        HandContactConfig limb;limb.heavy_kg=40.;
+        HandContactConfig limb=old;limb.heavy_kg=40.;
         const auto heavy_ride=hand_contact(body.proxies,bottle(),{0.5,0,0},{},20.,limb,soft);
         const auto heavy_strike=hand_contact(body.proxies,bottle(),{0.5,0,0},{},20.,limb,rigid);
         CHECK(heavy_ride.push && heavy_strike.push);
@@ -116,9 +117,9 @@ int main() {
         const auto rest=hand_contact(body.proxies,bottle(),{},{},.5,HandContactConfig{},ContactInput{});
         CHECK(length(rest.outward)>0 && !rest.push && !rest.driving);
     }
-    { // Heavy things are refused by the same mass rule the hands use (a 20 kg barrel takes nothing from a gun at 1 m/s).
+    { // Heavy things are refused by the same mass rule the hands use (a 200 kg barrel takes nothing from a gun at 1 m/s).
         const auto body=weapon_body(grip_at({0,0,0}),pistol);
-        const auto heavy=hand_contact(body.proxies,bottle(),{1,0,0},{},20.,HandContactConfig{},ContactInput{});
+        const auto heavy=hand_contact(body.proxies,bottle(),{1,0,0},{},200.,HandContactConfig{},ContactInput{});
         CHECK(heavy.touching && !heavy.push);
     }
     return 0;

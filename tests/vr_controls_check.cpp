@@ -827,6 +827,8 @@ std::printf("PASS: X wheel open/close/cancel/no-reopen/late-press, "
         in.drawn=false;assert(step(2800).action==A::none);
         in.copy_reach=true;in.pickup_dot=-.5;in.grip=1;{const auto o=step(3000);assert(o.action==A::pickup && o.reversed);} // against the blade
         in.copy=in.copy_reach=false;in.drawn=true;assert(step(3400).action==A::none);
+        {d2vr::SwordGrip g{};d2vr::SwordGrip::In c{};c.gameplay=true;c.copy=true;c.copy_reach=true;c.copy_distance=.3;c.use_target=true;c.grip=1;c.now=100;
+         assert(!g.update(c).owns);c.now=200;assert(!g.update(c).owns);}   // headset v1642: a lying sword never claims a press it does not pick up
         in.zone=true;in.grip=0;assert(step(3500).action==A::sheathe);                     // released at the shoulder
         in.zone=false;in.drawn=false;assert(step(3600).action==A::none);
         in.zone=true;in.grip=1;in.draw_dot=-.8;assert(!step(4000).reversed);             // v1068: fist down at the shoulder is still a straight draw
@@ -1072,6 +1074,18 @@ std::printf("PASS: X wheel open/close/cancel/no-reopen/late-press, "
         r=run(false,true,1380,other,d2vr::NpcAction::loot);assert(!r.owned);
         r=run(true,true,1390,other,d2vr::NpcAction::loot);assert(r.owned && r.interact && r.consume_trigger);   // v1141 (user feedback 2026-11-11: "grabbing an enemy and a lying body are different controls"): loot offer + trigger = the game's Use
         r=run(true,true,1700,other,d2vr::NpcAction::loot);assert(r.owned && !r.interact);   // one 220 ms press, then only consumed
+        { // 2026-12-05 (headset v1627): Talk is the left Y. Talk offer + grip -> no Use; offer + Y -> one short Use and Y masked; no offer -> Y untouched (hold = pause)
+            d2vr::TalkYOwner y;const d2vr::TalkYOwner::Target npc{0x1100,5,41,0x2100};
+            assert(d2vr::npc_trigger_owns_hand(true,true,false,false));                      // grip's Use blocked on a Talk offer
+            assert(!d2vr::npc_trigger_owns_hand(true,false,false,false));                    // choke/carry/takedown offer: not Talk, the grip keeps it
+            auto q=y.update(false,true,3,2000,npc);assert(!q.owned && !q.interact && !q.consume_y);
+            q=y.update(true,true,3,2010,npc);assert(q.interact && q.owned && q.consume_y);   // Y press: native Use, Y masked from the hold
+            q=y.update(true,true,3,2300,npc);assert(!q.interact && q.owned && q.consume_y);   // one short press only, Y stays masked
+            q=y.update(false,true,3,2310,npc);assert(!q.owned && !q.consume_y);
+            q=y.update(true,true,3,2320,{});assert(!q.owned && !q.interact && !q.consume_y);   // no Talk offer: Y is the pause hold's
+            q=y.update(false,true,3,2330,{});
+            q=y.update(true,false,3,2340,npc);assert(!q.owned && !q.interact);   // menus/dialogue choices (not gameplay): Y untouched
+        }
         assert(d2vr::npc_trigger_owns_hand(true,false,false,false,true) && !d2vr::npc_trigger_owns_hand(true,false,false,true,true));   // a body's loot offer owns the trigger, never a weapon hand's
         {   // v1523: an offer that drops for a moment keeps the claim (grace 250 ms); one showing within 250 ms of the press is taken; the same NPC's
             // other offer component (loot -> carry) continues it; gone longer than the grace releases it

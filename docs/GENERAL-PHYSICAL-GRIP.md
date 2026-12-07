@@ -49,5 +49,5 @@ All three fixtures pass MSVC C++17 `/EHsc /W4 /WX /O2 /MT`; the reproducible com
 
 ## Primary public references
 
-- [HIGGS source](https://github.com/adamhynek/higgs/blob/master/src/hand.cpp): an independent design reference for local attachment frames, native grab constraints and owned creation/removal. Its GPL source was studied for contracts; no implementation was copied, and its Skyrim Havok ABI is not Dishonored's ABI.
+- A public hand-physics reference: an independent design reference for local attachment frames, native grab constraints and owned creation/removal. Its GPL source was studied for contracts; no implementation was copied, and its Havok ABI is not Dishonored's ABI.
 - [Jolt architecture](https://github.com/jrouwe/JoltPhysics/blob/master/Docs/Architecture.md): a primary reference for physics-body/constraint ownership and mutation synchronization. It is not evidence of a compatible native layout or safe call phase here.

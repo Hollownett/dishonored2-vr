@@ -1,5 +1,5 @@
 #pragma once
-// 2026-11-27 (user: "when I holster a weapon or put a mine in a pouch, draw a simple pouch symbol near my hip, like other VR mods"):
+// 2026-11-27 (user: "when I holster a weapon or put a mine in a pouch, draw a simple pouch symbol near my hip, like other VR games"):
 // a small head-facing pouch glyph at the body place a hand can use right now. Pure policy + the 32x32 image; game_xr draws it.
 // Shown while the hand is within approach_scale x the place's radius; faint on the approach, bright (gold) once inside the place.
 #include "holster_rig.hpp"

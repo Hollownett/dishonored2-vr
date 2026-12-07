@@ -13,7 +13,7 @@ cl /nologo /c /std:c++17 /utf-8 /EHsc /W3 /O2 /MD /Ithird_party\imgui third_part
 if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /c /std:c++17 /utf-8 /EHsc /W3 /O2 /MT /Ithird_party\imgui third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp third_party\imgui\backends\imgui_impl_dx11.cpp /Fo:build\imgui_mt\
 if not "%errorlevel%"=="0" exit /b 1
-rem VR Stereo Hub AFW (third_party\vsh_afw): /MT for the checks that include game_xr.hpp (src\afw_vsh.hpp calls it); the /MD one is built before the mod DLL
+rem the open AFW (third_party\vsh_afw): /MT for the checks that include game_xr.hpp (src\afw_vsh.hpp calls it); the /MD one is built before the mod DLL
 if not exist build\vsh_mt mkdir build\vsh_mt
 cl /nologo /c /std:c++20 /utf-8 /EHsc /W3 /O2 /MT /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Ithird_party\vsh_afw third_party\vsh_afw\core\gfx\afw_warp.cpp /Fo:build\vsh_mt\afw_warp.obj
 if not "%errorlevel%"=="0" exit /b 1
@@ -1349,7 +1349,7 @@ if "%~1"=="pipeline" set D2VR_DIAGNOSTIC_OUTPUT=build\d2vr_render_probe_pipeline
 if "%~1"=="paired" set D2VR_DIAGNOSTIC_OUTPUT=build\d2vr_render_probe_paired.dll
 if "%~1"=="view_setup" set D2VR_DIAGNOSTIC_OUTPUT=build\d2vr_render_probe_view_setup.dll
 if not "%~2"=="" set D2VR_DIAGNOSTIC_OUTPUT=build\%~2
-rem VR Stereo Hub AFW (third_party\vsh_afw, zlib license, modified): the AFW renderer's held-eye rebuild
+rem the open AFW (third_party\vsh_afw, zlib license, modified): the AFW renderer's held-eye rebuild
 if not exist build\vsh mkdir build\vsh
 cl /nologo /c /std:c++20 /utf-8 /EHsc /W3 /O2 /MD /DNOMINMAX /DWIN32_LEAN_AND_MEAN /Ithird_party\vsh_afw third_party\vsh_afw\core\gfx\afw_warp.cpp /Fo:build\vsh\afw_warp.obj
 if not "%errorlevel%"=="0" exit /b 1

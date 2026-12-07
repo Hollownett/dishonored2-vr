@@ -65,6 +65,16 @@ constexpr unsigned hand_bits(unsigned pk,unsigned slot_bits) noexcept {
     for(unsigned h=0;h<2;++h) if(copy_of(pk,h)!=Held::none) b|=1u<<h;
     return b;
 }
+// v1652 (B; user, headset v1651: a swapped or copied weapon, a left sword, had no collider): the hands that DRAW a weapon. The engine's models are per
+// SLOT (slot 1's gun model, slot 0's sword model); the physical hand a slot rides is the plan's slot1_arm / sword_arm, not a fixed left / right
+// (the old mask assumed slot 1 = left hand, sword = right, so a weapon on the other arm was dropped from the loadout), plus each arm's own copy.
+constexpr unsigned drawn_bits(unsigned pk,bool slot1_model,bool sword_model) noexcept {
+    unsigned d=0;
+    if(slot1_model) d|=1u<<slot1_arm_of(pk);
+    if(sword_model) d|=1u<<sword_arm_of(pk);
+    for(unsigned h=0;h<2;++h) if(copy_of(pk,h)!=Held::none) d|=1u<<h;
+    return d;
+}
 
 struct ArmSet {
     static constexpr std::uint64_t settle_ms=60,pend_ms=3500,same_fallback_ms=700,wheel_ctx_ms=3000,leave_ms=2500;

@@ -1,21 +1,21 @@
-# AER reference research: Metro Exodus VR "PERFORMANCE (AER+)" and the Indurhra / Cosmic Tangerine D2 mod (2026-11-11)
+# AER reference research: a shipped VR port's "PERFORMANCE (AER+)" mode and another D2 VR build (2026-11-11)
 
 Read-only research. Nothing was launched, injected or run on a GPU. Sources:
 
-- Metro: `Downloads/MetroExodusVR-0.9.0 (1)/MetroExodusVR/versions/0.9.0/MetroExodusVR.dll` (the only copy on this machine; Metro
+- Metro: `a local copy of that VR port's DLL` (the only copy on this machine; Metro
   Exodus itself is not installed, the zip packages hold the same files: exe, launcher, stub, dll, DLSS, bHaptics, licences,
   `version.json`). No `.hlsl/.fx/.cso/.ini/.md/.json` beyond `version.json`. Strings dumped with a Python script (ASCII + UTF-16,
   length >= 8, 22 883 strings); the AER shaders are **embedded as full HLSL source** (compiled at runtime, "Microsoft (R) HLSL Shader
   Compiler 10.1"), so most of part A rests on shader source, not on log strings. Offsets below are file offsets in the DLL.
-  The project is `https://github.com/RippeR37/MetroExodusVR` (string at W 0x5193d0); that repository holds only README/header image
+  The project is ` (string at W 0x5193d0); that repository holds only README/header image
   (checked with `gh api .../git/trees/master`), so `docs/AER_PLAN.md` is **not public**.
-- D2: `Indurhra/dishonored-2-vr` clone at commit 1fde823 (scratchpad `ind/repo`). File:line references are to that clone.
+- D2: a clone of another D2 VR build at commit 1fde823 (scratchpad `ind/repo`). File:line references are to that clone.
 
 Notation: **[E]** = directly in the evidence (quoted); **[I]** = my inference.
 
 ---
 
-## A. Metro Exodus VR: the AER / AER+ pipeline
+## A. a shipped VR port: the AER / AER+ pipeline
 
 ### A.0 What the menu and logs say
 
@@ -208,10 +208,10 @@ hole automatically and dumps the ring for offline inspection.
 
 ---
 
-## B. Dishonored 2: Indurhra / Cosmic Tangerine
+## B. Dishonored 2: that build
 
 Context: their default stereo is *synchronised* (both eyes at one game instant, the simulation held for the second eye); the old
-alternating mode is `Stereo3D = 2`; the AFW mode alternates the fresh eye and lets PureDark's plugin rebuild the other
+alternating mode is `Stereo3D = 2`; the AFW mode alternates the fresh eye and lets the closed plugin rebuild the other
 (docs/STATUS.md:340-344, docs/DLSS-AFW-IMPLEMENTATION.md:473-477).
 
 ### B.1 Per-eye motion vectors: engine fields and timing
@@ -276,7 +276,7 @@ alternating mode is `Stereo3D = 2`; the AFW mode alternates the fresh eye and le
 
 ### B.4 AFW inputs and findings
 
-- Plugin: PureDark `PDAFWPlugin.dll` (D3D12 only, bridged from D3D11 with shared textures/fences), `Mode = CombinedWarping`,
+- Plugin: the closed plugin `PDAFWPlugin.dll` (D3D12 only, bridged from D3D11 with shared textures/fences), `Mode = CombinedWarping`,
   `MotionVectorsType = Normal`, `InMotionScale = (-width, -height)`, `ClearBeforeWarping` on epoch or serial discontinuity
   (AfwPlugin.cpp:87; AfwLive.cpp:49, :57).
 - Camera: four matrix pairs (matrix + inverse): target view, target projection (the source projection re-fitted to the **target eye's
@@ -284,7 +284,7 @@ alternating mode is `Stereo3D = 2`; the AFW mode alternates the fresh eye and le
 - Jitter: colour comes **unjittered from DLSS**, so the jitter is removed from the source projection (`p[2] -= 2*jx`, `p[6] -= 2*jy`) and
   depth/MV are resampled at the raster jitter offset `(-jx*W, +jy*H)` with point sampling (AfwLive.cpp:46-48; AfwInputs.cpp:26-42;
   DLSS-AFW-IMPLEMENTATION.md:486-489). Depth is raw reversed-Z device depth (R24 from `ro_downsampling_depthbuffer`), MV normalised UV.
-- Findings: "PureDark CombinedWarping fills holes with temporal history. The initial fresh-only mode had obvious gaps and was rejected"
+- Findings: "the closed plugin CombinedWarping fills holes with temporal history. The initial fresh-only mode had obvious gaps and was rejected"
   (:479-480). Their own (non-live) prototype `AfwShader.h:70-83`: a held point in front of the newly visible fresh surface is stale;
   "Moving foreground comes from the fresh eye. Never retain a stale held weapon"; explicit holes. Replay with moving head and hands:
   4.19 % uncovered, of which foreground 25.2 %, world 0.29 % (DLSS-AFW-IMPLEMENTATION.md:99-103); the stencil value 1 isolated arms,
@@ -330,7 +330,7 @@ Compared with `src/stale_eye_warp.hpp` (v1176/v1177) and the two handovers of 20
    first-person draws).
 5. **Eye-previous for bones at the engine's builders, and eye-interval vectors** (A.7). Our rig motion slots never became valid
    (engine handover c-i: foreign palette buffers). Metro hooks the six previous-matrix builders (transforms and bones) so every
-   skinned mesh, not only the player rig, gets its own eye's previous; Indurhra's content-hash lookup (`PrevFind`, B.3) is a second
+   skinned mesh, not only the player rig, gets its own eye's previous; that build's content-hash lookup (`PrevFind`, B.3) is a second
    proven way to key a previous palette that survives multiple palette rings: key by **palette content**, not by model or buffer.
 6. **Cross-eye temporal leak census and per-eye clones** (A.7). Our engine handover (c-v) lists fog/volumetric history, SSAO, SSR,
    exposure, motion blur and the ocean as "not examined". Metro's approach finds them all mechanically: per frame, record per view the
@@ -341,11 +341,11 @@ Compared with `src/stale_eye_warp.hpp` (v1176/v1177) and the two handovers of 20
 7. **Motion-vector chaining for draws we cannot fix** (A.3 step 3). Draws that keep the other eye's rows (oversize cb2, unmatched
    shadows) are zeroed by our other-eye net. Metro instead extends such vectors with the other eye's step of the previous frame, keeping
    real object motion instead of dropping it.
-8. **Entity jitter step: probably already done, verify.** Indurhra writes `+0x7858` per eye (B.1); our `alternate_native_taa.hpp:100-126`
+8. **Entity jitter step: probably already done, verify.** that build writes `+0x7858` per eye (B.1); our `alternate_native_taa.hpp:100-126`
    seeds the current set (jitter included) so the engine's copy puts this eye's previous jitter at `+0x7858`, and checks it at `finish`
    (:124-126). The engine handover's open item (ii) says the view constant still carries the other eye's jitter. Read `+0x7858` at the
    motion-vector prepass against this eye's last `+0x7850` live before any more row-side corrections. Per-eye jitter phase: ours already
-   walks the whole sequence per eye (`alternate_taa_state.hpp:100`), as Indurhra's remap does.
+   walks the whole sequence per eye (`alternate_taa_state.hpp:100`), as that build's remap does.
 9. **Automatic glitch probe** (A.9): tile luminance per eye image in a ring, flag clusters that jump by N stops, dump the ring. A cheap
    in-game detector to find pops before the user does, complementing the F/B4 replay scores.
 10. **Depth submission to the runtime** (`XR_KHR_composition_layer_depth`, offered by VDXR per our v1105 probe): Metro uses it so late
@@ -360,5 +360,5 @@ Compared with `src/stale_eye_warp.hpp` (v1176/v1177) and the two handovers of 20
 - Whether plain AER differs from AER+ as a separate mode (only one menu string).
 - Whether the glitch probe compares against previous frames, the other eye, or spatial neighbours ("leaves its neighbours" is
   ambiguous).
-- Indurhra: no per-eye handling or analysis of SSAO, fog, SSR or eye adaptation exists in the repository; PureDark's warp is a closed
+- that build: no per-eye handling or analysis of SSAO, fog, SSR or eye adaptation exists in the repository; the closed plugin's warp is a closed
   binary, so its disocclusion handling is known only as "fills holes with temporal history".

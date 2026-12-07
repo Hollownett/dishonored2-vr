@@ -58,14 +58,14 @@ observed live. Detailed evidence index: `artifacts/claude/fullbody/native-sweep.
 
 ## 3. Public references
 
-- **VRIK (Skyrim VR)** calibrates height, body size and scale with an in-game power, plus an
+- **full-body IK (a flat Havok game)** calibrates height, body size and scale with an in-game power, plus an
   MCM menu. A head that sits too low stretches the forearms, so height is the main lever.
-  [Nexus](https://nexusmods.com/skyrimspecialedition/mods/23416).
+  Nexus.
   **FRIK (Fallout 4 VR)** is full-body IK in the same style.
-  [Nexus](https://nexusmods.com/fallout4/mods/53464). Players report that a VR scale change
+  Nexus. Players report that a VR scale change
   rescales the world, so scale the avatar, not the world.
   [Steam](https://steamcommunity.com/app/611660/discussions/0/1815422173040351155).
-- **Final IK VRIK** scales the avatar root by the head-target height divided by the avatar's
+- **Final IK full-body IK** scales the avatar root by the head-target height divided by the avatar's
   head-bone height, measured while the player stands straight. Elbow and knee bend direction
   comes from a slightly bent rest pose. Procedural feet are planted and step past a distance
   threshold. [Docs](http://www.root-motion.com/finalikdox/html/page16.html).

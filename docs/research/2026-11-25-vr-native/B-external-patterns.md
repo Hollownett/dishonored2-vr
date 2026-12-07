@@ -47,12 +47,12 @@ Already built in the mod (not repeated as recommendations): tracked hands + grab
 ## 2. MELEE
 
 **2.1 Physical parry/block with the weapon**
-- Source: Pseudo Physical Parry for Skyrim VR (community-recommended for melee builds) [F] https://steamcommunity.com/app/611670/discussions/0/4038104984936444224 ; Thief VR's blackjack: parry three guard hits in a row to stagger [R] Road to VR Thief link; Asgard's Wrath 2: blocks and parries are hard to time, but the melee is still among the most satisfying in a headset [R] Digital Trends via search summary https://digitaltrends.com/?p=3489721
+- Source: Thief VR's blackjack: parry three guard hits in a row to stagger [R] Road to VR Thief link; Asgard's Wrath 2: blocks and parries are hard to time, but the melee is still among the most satisfying in a headset [R] Digital Trends via search summary https://digitaltrends.com/?p=3489721
 - Why: Defence becomes a hand skill. Reviewers of AC Nexus report blocking/parrying is fun in principle but lacks game feel (https://roadtovr.com/assassins-creed-vr-nexus-review-meta-quest/). Lesson: tune timing windows generously and give strong feedback (see sections 9, 10).
 - Dishonored: real parry by sword position/velocity vs enemy swing, with a short timing window and a spark/sound/haptic hit. Show the enemy telegraph in animation clearly.
 
-**2.2 Hits tied to physics, not just swing animation** (PLANCK for Skyrim VR; Blade & Sorcery)
-- What: PLANCK adds physically accurate melee hit detection and decouples hits from swings; bashes cost stamina as in flat Skyrim. [P] https://www.nexusmods.com/skyrimspecialedition/mods/66025 . Blade & Sorcery's objects and weapons behave "as though they have heft" so "you can't simply tickle enemies". [R] VR Scout via search summary https://vrscout.com/news/hands-on-blade-sorcery/amp/
+**2.2 Hits tied to physics, not just swing animation** (Blade & Sorcery)
+- What: Physically accurate melee hit detection decouples hits from swings. Blade & Sorcery's objects and weapons behave "as though they have heft" so "you can't simply tickle enemies". [R] VR Scout via search summary https://vrscout.com/news/hands-on-blade-sorcery/amp/
 - Why: Weight and consequence make swings feel real. The fix for exhausting flailing is a stamina/effort meter: Saints & Sinners caps swinging with an in-game stamina meter, whereas Boneworks is limited only by the player's real energy. [R/P] Game Developer interview via search summary https://gamedeveloper.com/design/designing-around-panic-in-i-the-walking-dead-saints-sinners-i-
 - Dishonored: minimum swing speed for damage; a swing that is too slow glances. Sword-fighting should be a low-volume, high-consequence pattern. Dishonored is not a wave shooter, so avoid rewarding endless flailing (Nexus reviewer: enemies exploitable by swinging repeatedly, even on the hardest setting, https://roadtovr.com/assassins-creed-vr-nexus-review-meta-quest/).
 
@@ -93,8 +93,8 @@ Already built in the mod (not repeated as recommendations): tracked hands + grab
 - Why: Player and game agree on the target before commit; the world "responds" to the body. Valve (Robin Walker) said the gloves came from a discrete set of real problems, not a sandbox toy [R] PC Gamer via search summary https://pcgamer.com/the-gravity-gloves-are-the-real-star-of-half-life-alyx . Gloves are always on, not a separate weapon (Kerry Davis, DigiPen) https://www.digipen.edu/showcase/news/with-half-life-alyx-digipen-graduate-kerry-davis-helps-redefine-vr-games [R/P]. Also one search summary says they reduced the amount of teleporting needed, but treat as secondary [?].
 - Dishonored: Far Reach = point at a surface, lock the target, then pull gesture (or pull with the wrist flick for a mantle). Blink uses a lock-on target marker with a spectral "legs/feet" hint (see 7.3). Domino: link targets by pointing at each and "confirm" with a pinch. Possession: point + hold, with an eye-contact tone.
 
-**4.2 Skyrim VR: gesture cast + wheel for choosing** (VRIK, Spell Wheel VR, MageVR)
-- What: VRIK adds a full body, body-based holstering and gesture-based spellcasting/equipping. [R] UploadVR https://uploadvr.com/best-must-have-skyrim-vr-mods-more-immersive/ . Spell Wheel VR brings a Blade and Sorcery-style wheel for weapons/spells; some users say it is slower than VRIK gestures but balanced [F] https://steamcommunity.com/app/611670/discussions/0/4038104984936444224
+**4.2 Gesture cast + wheel for choosing**
+- What: a full body, body-based holstering and gesture-based spellcasting/equipping, next to a Blade and Sorcery-style wheel for weapons/spells; some users say the wheel is slower than gestures but balanced.
 - Why: Two selection paths (gesture + wheel) cover both fast and learned players.
 - Dishonored: already has a hand wheel. Add a favorites-on-body model (see 6.x) for 3-4 hot powers.
 
@@ -131,9 +131,9 @@ Already built in the mod (not repeated as recommendations): tracked hands + grab
 ---------------------------------------------------------------------------
 ## 6. INTERACTION / PHYSICS
 
-**6.1 Hand/object collision + grab instead of menu pickup** (HIGGS)
-- What: hand and item collisions, direct grabbing, gravity gloves, natural looting, pulling armor off bodies, over-the-shoulder inventory. [R] Road to VR https://roadtovr.com/skyrim-vr-mod-higgsvr-hand-gravity-gloves/ ; Nexus page for HIGGS https://www.nexusmods.com/skyrimspecialedition/mods/43930
-- Why: the article calls menus and point-and-click interaction "immersion killers". HIGGS+VRIK "makes the game feel almost native" (UploadVR best-mods link above).
+**6.1 Hand/object collision + grab instead of menu pickup** 
+- What: hand and item collisions, direct grabbing, gravity gloves, natural looting, pulling armor off bodies, over-the-shoulder inventory. 
+- Why: the article calls menus and point-and-click interaction "immersion killers". hand physics plus a full body "makes the game feel almost native".
 - Dishonored: looting corpses and shelves by grabbing coins, valuables, bone charms. Show loot as visible objects (not dissolving into a bag).
 
 **6.2 Per-object audio and sound that matches grabs** (Alyx)
@@ -166,7 +166,7 @@ Already built in the mod (not repeated as recommendations): tracked hands + grab
 - Why: information is where your hand already is; no HUD plane to fight with the world.
 - Dishonored: wrist = mana/health/ammo, light/visibility cue; open the journal/map on the off-hand (hold like a clipboard).
 
-**7.2 Body-worn holsters/slots** (Saints & Sinners, Into the Radius, VRIK)
+**7.2 Body-worn holsters/slots** (Saints & Sinners, Into the Radius)
 - S&S: players instinctively toss items over the shoulder into a backpack, so the team built that. [R] TechSpot interview via search summary https://www.techspot.com/article/2375-the-walking-dead-vr-interview/ . Into the Radius: gear on the body works, but one reviewer kept pulling the flashlight instead of the map; spatial-pack backpack clips items. [R] Road to VR https://roadtovr.com/into-the-radius-quest-2-review/
 - Dishonored: 4 holsters (sword hip, pistol thigh, crossbow back, gadget chest) plus over-the-shoulder "bone charm/spare bolts" pouch. Mind overlapping zones: keep them spatially distinct and give each a distinct haptic/sound "hover" cue; offer a "snap return" for dropped important items (Into the Radius's map auto-returns).
 
@@ -224,7 +224,7 @@ Already built in the mod (not repeated as recommendations): tracked hands + grab
 - Dishonored: define a small vocabulary. Examples: holster-hover tick, grab click, blade-contact thud (scaled by velocity), parry spark, Blink "charge" (rising), Far Reach "lock" (sharp tick), Dark Vision (low pulse), choke grip (sustained low). No source gave a standard "grab vs impact" vocabulary [?], so treat the list as my suggestion.
 
 **9.2 Spatial audio does reorientation work**
-- Meta: spatial sound changing position with the listener helps reorientation during teleports. [P] Locomotion comfort link above. UploadVR's Skyrim list includes True 3D Sound. [R] https://uploadvr.com/best-must-have-skyrim-vr-mods-more-immersive/
+- Meta: spatial sound changing position with the listener helps reorientation during teleports. [P] Locomotion comfort link above.
 - Thief VR has a bug where sound muffling through walls is inconsistent (Road to VR Thief link): in a stealth game, audio bugs are gameplay bugs.
 - Dishonored: positional guard footsteps with proper occlusion, and head-relative sound for Foresight.
 
@@ -249,7 +249,6 @@ Already built in the mod (not repeated as recommendations): tracked hands + grab
 - RE7 mod: 25-30 fps untuned, ~45 fps after settings tuning with motion smoothing to 90 [R] mixed-news link.
 - Meta: consistent frame rate is crucial; judder is uncomfortable (Meta locomotion best-practices link).
 - Hitman 3 VR (Quest 3): visuals "muddy textures, popping geometry, blocky copy-paste NPCs"; stability issues; the game scored 3/10 (Road to VR). Nexus on Quest 3 stutters during waves, objects pop in (UploadVR).
-- Thief VR / Skyrim VR: VR FPS Stabilizer is a "must have" for reducing reprojection spikes [R] UploadVR best-mods link.
 - Dishonored: expose per-effect toggles (SSAO, post-process, volumetrics, shadows); use dynamic resolution; keep a stable lower frame rate with motion smoothing instead of unstable high.
 
 ---------------------------------------------------------------------------
@@ -259,7 +258,6 @@ Already built in the mod (not repeated as recommendations): tracked hands + grab
 2. **2D menus/inventories and objective markers/pop-ups** left in: Hitman (Road to VR), Nexus (https://roadtovr.com/assassins-creed-vr-nexus-review-meta-quest/).
 3. **Simple button presses for throw/vault/reload.** UploadVR Hitman: https://www.uploadvr.com/hitman-3-vr-reloaded-review/
 4. **Full-screen scope or other flat modes.** Road to VR Hitman link.
-5. **Mod that is gamepad-only / no motion controls / no VR menus / no cutscene handling**: RE Requiem praydog mod ("basic, little VR-specific design") https://roadtovr.com/resident-evil-requiem-vr-mod-praydog/ ; Luke Ross R.E.A.L. mods criticised for no motion-controller support (comments on https://www.roadtovr.com/?p=126611 via search summary [F]), while defenders say presence matters more [F].
 6. **Cutscenes that take the camera**: RE7 VR mod (mixed-news link). No tunnel vision or virtual-screen option.
 7. **Pre-rendered interaction animations** (RE7 mod).
 8. **Jank, jitter, performance**: Titanfall 2 (UploadVR), Hitman 3 VR (Road to VR).
@@ -270,7 +268,6 @@ Already built in the mod (not repeated as recommendations): tracked hands + grab
 13. **Recharging health removes tension** (Nexus): suggestion discrete hit points as a difficulty option.
 14. **Physics body tangling/puppeteer feel**: Bonelab (Mixed-news / Gamingtrend via search summary).
 15. **Melee without force feedback** is an unavoidable limit: UploadVR on Asgard's Wrath 2 via search summary https://uploadvr.com/asgards-wrath-2-review/. Mitigate with haptics + stamina + audio (see 9.1).
-16. **Camera/UI placement and unintended camera angles** for UEVR conversions: MoguraVR (via search summary, Japanese) https://www.moguravr.com/?p=243731 [F/?].
 
 ---------------------------------------------------------------------------
 ## 12. PRIORITISED SHORTLIST FOR THE DISHONORED MOD (my synthesis)
@@ -279,7 +276,7 @@ High value / low-to-medium effort:
 1. Physical lean and keyhole peek via head offset (1.2).
 2. Hand-based chokes and body carry with free grab points (1.3, 1.7).
 3. Gravity-gloves-style lock + pull for Far Reach and targeted powers; Blink with destination preview, preserved facing, spatial audio (4.1, 5.4).
-4. Loot by grabbing (HIGGS model) and remove any menu-based pick-up (6.1).
+4. Loot by grabbing (physical grab model) and remove any menu-based pick-up (6.1).
 5. Body holsters/over-shoulder pouch with distinct hover haptics (7.2).
 6. Wrist-based visibility cue and objective hints; ability to disable all 2D markers (1.1, 7.1, 7.5).
 7. Haptic vocabulary + per-object sound (9.1, 6.2).
@@ -294,6 +291,5 @@ Medium:
 
 Gaps/uncertainty:
 - I found no primary source on a Foresight-like out-of-body mechanic, Semblance (face stealing), or Domino-like linking in other VR games.
-- Flat2VR Studios: confirmed titles include Trombone Champ: Unflattened, FlatOut, Roboquest, Wrath: Aeon of Ruin, Surviving Mars: Pioneer (https://roadtovr.com/flat2vr-announcement-port-wrath-aeon-ruin-roboquest-flatout-trombone-champ/). I could not confirm any Thief or Kingdom Come entry [?]. Half-Life 2 VR and Doom VR modders joined Flat2VR (https://www.androidcentral.com/gaming/virtual-reality/flat2vr-studios-hires-talented-vr-modders-for-licensed-quest-ports).
-- reference VR mod, Half-Life 2 VR mod, Into the Radius stealth, Red Matter and Asgard's Wrath 2 telekinesis details: not researched in depth.
+- reference VR mod, Source-engine VR ports, Into the Radius stealth, Red Matter and Asgard's Wrath 2 telekinesis details: not researched in depth.
 - Many items cite "via search summary" because the source page was only seen through search snippets; verify before quoting.

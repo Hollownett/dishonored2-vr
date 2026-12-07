@@ -220,6 +220,7 @@ public:
     inline static std::array<std::atomic<std::uint64_t>,3> glass_skips_{};   // legacy replay / no UAV kit, no target, no room (engine PS UAVs or > 6 RTVs)
     inline static std::atomic<std::uint64_t> glass_held_{},glass_body_items_{},glass_panes_{};
     inline static thread_local bool tl_glass_{},tl_glass_held_{},tl_glass_rows_{};
+    static std::uint64_t glass_held_count() {return glass_held_.load();}   // 2026-12-05 (v1603): held-glass draws replayed, for the brief status
     static std::string glass_json() {
         const auto a=[](const std::atomic<std::uint64_t>& v) {return std::to_string(v.load());};
         return "{\"mode\":"+std::to_string(glass_mode.load())+",\"lens\":"+(glass_lens.load()?"true":"false")+",\"seen\":["+a(glass_seen_[0])+","+a(glass_seen_[1])+"],\"replays\":["+a(glass_replays_[0])+","+a(glass_replays_[1])+

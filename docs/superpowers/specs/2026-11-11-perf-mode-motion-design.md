@@ -15,11 +15,11 @@ from the images (v810 photometric check, v812 tiles) put false motion on still f
 The v813 note says what is needed: "positive geometric evidence or engine motion vectors".
 
 Two references use exactly that:
-- Indurhra's D2 mod feeds colour, depth and engine motion vectors to PureDark's closed warp DLL.
-- Metro Exodus VR (strings only) reprojects the kept eye "with depth + motion vectors", lets the "fresh eye
+- the upstream port's D2 mod feeds colour, depth and engine motion vectors to the closed plugin's closed warp DLL.
+- a shipped VR port (strings only) reprojects the kept eye "with depth + motion vectors", lets the "fresh eye
   confirm", and renders each eye with "the eye's own previous transforms".
 
-We cannot ship PureDark's DLL (proprietary, D3D12, DLSS-only in their integration). We can do better with
+We cannot ship the closed plugin's DLL (proprietary, D3D12, DLSS-only in their integration). We can do better with
 what we own: the warp source, exact per-eye cameras, and the per-draw previous-MVP machinery.
 
 ## Goal

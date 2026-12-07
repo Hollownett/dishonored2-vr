@@ -1,6 +1,10 @@
 {
  "_doc": "Manual DOTO layout rules for tools/doto/port.py. lines: offset literals on matching lines; sites: one literal; global: every literal of a value; bytes: accepted semantic byte-check differences after review.",
  "lines": [
+  {"file": "src/game_profile.hpp", "contains": "live_pose_apply_rva = 0x58b5e0", "map": {"0x58b5e0": "0x58b5e0", "0x58fa60": "0x58fa60", "0x1c8ff18": "0x1c8ff18"}, "why": "already DOTO's live pose apply / AddJointMod_Full / arkCpntAnimEvolved vtable (capstone diff vs D2 0x53bcd0/0x53fbe0, RTTI COL): kept", "source": "review/doto-live-pose"},
+  {"file": "src/game_profile.hpp", "contains": "crank_hook_update_rva = 0x4eb590", "map": {"0x4eb590": "0x4eb590", "0x1c6df68": "0x1c6df68", "0x1cbe908": "0x1cbe908", "0xe8": "0xe8"}, "why": "DOTO-only literals of the hand-driven valve traits (crank-re.md: DOTO Up update 0x4eb590, state vtable 0x1cbe908, crankable +0x11c/+0x111/+0x100, midnight mgr +0x1f5a68, IsPaused 0x83c5a0, Pause 0x83d5a0, PlayMidnight 0x4eacc0, entity hub/axis +0x310/+0x31c): kept", "source": "review/crank-hand"},
+  {"file": "src/game_profile.hpp", "contains": "crank_off_handle = 0x11c", "map": {"0x11c": "0x11c", "0x111": "0x111", "0x100": "0x100", "0x1f5a68": "0x1f5a68", "0x83c5a0": "0x83c5a0", "0x83d5a0": "0x83d5a0"}, "why": "DOTO-only literals of the hand-driven valve traits (crank-re.md: DOTO Up update 0x4eb590, state vtable 0x1cbe908, crankable +0x11c/+0x111/+0x100, midnight mgr +0x1f5a68, IsPaused 0x83c5a0, Pause 0x83d5a0, PlayMidnight 0x4eacc0, entity hub/axis +0x310/+0x31c): kept", "source": "review/crank-hand"},
+  {"file": "src/game_profile.hpp", "contains": "crank_play_midnight_rva = 0x4eacc0", "map": {"0x4eacc0": "0x4eacc0", "0x310": "0x310", "0x31c": "0x31c"}, "why": "DOTO-only literals of the hand-driven valve traits (crank-re.md: DOTO Up update 0x4eb590, state vtable 0x1cbe908, crankable +0x11c/+0x111/+0x100, midnight mgr +0x1f5a68, IsPaused 0x83c5a0, Pause 0x83d5a0, PlayMidnight 0x4eacc0, entity hub/axis +0x310/+0x31c): kept", "source": "review/crank-hand"},
   {"file": "src/native_ranged_fire.hpp", "contains": "l.comp+0x68", "map": {"0x68": "0x70"}, "why": "weapon component inventory: spend 0x68e437 mov rcx,[rbx+0x70] (combat-port.md section 1)", "source": "review/combat-port"},
   {"file": "src/native_ranged_fire.hpp", "contains": "+0x98)", "map": {"0x98": "0xa0"}, "why": "current ammo entry: base getter 0x68e900 mov rax,[rcx+0xa0]; mov rax,[rax+0x10]", "source": "review/combat-port"},
   {"file": "src/native_ranged_fire.hpp", "contains": "+0xa4)", "map": {"0xa4": "0xac"}, "why": "magazine capacity: reload 0x68f2fc, handler 248 0x49cf20 cmp [rcx+0xac],4", "source": "review/combat-port"},
@@ -2876,8 +2880,8 @@
    "file": "src/native_grenade_throw.hpp",
    "contains": "fire_scene_rva=0x633810",
    "from": "0x633810",
-   "to": "0x690ff0",
-   "why": "arkCpntWeaponThrowable vtable slot 0x120 is DOTO slot 36 = 0x690ff0, but its prologue/body differ (48 89 5c 24 10 48 89 74 24 18 57 48): the throw-scene rate hook will fail its 12-byte pin and stay off (graceful)",
+   "to": "0x688130",
+   "why": "throw-scene getter: D2 Throwable slot 0x120 0x633810 -> DOTO Throwable slot 0x128 0x688130 (its own override; DOTO slot 0x120 = 0x690ff0 is the shared Ranged base). Same shape: calls the helper 0x690dc0, scene at [this+0x180], bytes [this+0x1a0]/float [this+0x190], returns rax=scene. Its caller 0x8aaaea (lea rdx,[rsp+0x40]; movss [rsp+0x40]=1.0; call [rax+0x128]) is the throw state like D2 0x866e9a",
    "source": "review/weapons-merged"
   },
   {
@@ -3634,6 +3638,7 @@
   }
  ],
  "text": [
+ {"file": "src/native_grenade_throw.hpp", "contains": "want[12]{0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x56,0x57}", "old": "0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x56,0x57", "new": "0x48,0x89,0x5c,0x24,0x10,0x57,0x48,0x83,0xec,0x20,0x48,0x8b", "why": "throw-scene getter 0x688130 prologue (exe bytes 48895c241057 4883ec20 488b)", "source": "review/grenade-scene"},
   {"file": "src/native_melee.hpp", "contains": "const auto decl=value<std::uintptr_t>(read,*wdecl+0x120);", "old": "*wdecl+0x120", "new": "*wdecl+0x128", "why": "weapon decl -> damage decl pointer +0x120 -> +0x128: D2 0x635090 'mov rax,[rcx+8]; mov rax,[rax+0x120]; ret' vs DOTO 0x689a70 '... [rax+0x128] ...' (weapon component vslot +0x100 default branch; checked 2026-11-22). Unported, NativeMelee::sword() never matched the blade: every physical contact was rejected (only swings where the game's own Slash landed hit) and the thrown blade never struck (user, DOTO headset v145734). tools/doto/reviews/sword-kill.md", "source": "review/sword-kill"},
   {"file": "src/native_sword_contact.hpp", "contains": "value<std::uintptr_t>(read,*weapon_decl+0x120)!=sword->decl", "old": "*weapon_decl+0x120", "new": "*weapon_decl+0x128", "why": "weapon decl -> damage decl pointer +0x120 -> +0x128: D2 0x635090 'mov rax,[rcx+8]; mov rax,[rax+0x120]; ret' vs DOTO 0x689a70 '... [rax+0x128] ...' (weapon component vslot +0x100 default branch; checked 2026-11-22). Unported, NativeMelee::sword() never matched the blade: every physical contact was rejected (only swings where the game's own Slash landed hit) and the thrown blade never struck (user, DOTO headset v145734). tools/doto/reviews/sword-kill.md", "source": "review/sword-kill"},
   {"file": "src/native_ranged_fire.hpp", "contains": "{0x63b5f0,{0x48,0x89,0x4c,0x24,0x08,0x53,0x56,0x41,0x55,0x48,0x81,0xec,0xb0,0x00,0x00,0x00}}", "old": "0x48,0x89,0x4c,0x24,0x08,0x53,0x56,0x41,0x55,0x48,0x81,0xec,0xb0,0x00,0x00,0x00", "new": "0x48,0x89,0x4c,0x24,0x08,0x53,0x56,0x57,0x41,0x55,0x48,0x81,0xec,0xa8,0x00,0x00", "why": "create 0x6906e0: push rdi added, sub rsp,0xa8 (exe bytes 48894c240853565741554881eca80000)", "source": "review/combat-port"},

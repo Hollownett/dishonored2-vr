@@ -357,7 +357,16 @@ sealed class ArtCheck : ArtControl
         SetStyle(ControlStyles.Selectable, true);
         AccessibleRole = AccessibleRole.CheckButton; AccessibleName = label; AccessibleDescription = help;
     }
-    public int RowHeight => S(54);
+    /// <summary>Label only (the page shows the help elsewhere). Otherwise the whole help is wrapped under the label and the row grows to fit it.</summary>
+    public bool Compact { get; init; }
+    const TextFormatFlags HelpFlags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak;
+    Font HelpFont => Ui.Font(this, 9.5f, FontStyle.Regular, Ui.Sans);
+    int TextX => S(28) + S(18) + S(16);
+    int TextW(int width) => Math.Max(10, width - TextX - S(14));
+    /// <summary>The row height that shows the whole help at this width.</summary>
+    public int HeightFor(int width) => Compact || Help == "" ? S(36)
+        : S(34) + TextRenderer.MeasureText(Help, HelpFont, new Size(TextW(width), 0), HelpFlags).Height + S(8);
+    public int RowHeight => HeightFor(Width);
     public bool Checked
     {
         get => isChecked;
@@ -390,18 +399,18 @@ sealed class ArtCheck : ArtControl
     {
         var g = e.Graphics; Ui.Quality(g);
         bool sel = Focused && Enabled;
-        var hl = new Rectangle(0, S(2), Width, Height - S(4));
+        int head = Math.Min(Height, S(36));  // the label line, which carries the highlight; the wrapped help follows below it
+        var hl = new Rectangle(0, S(2), Width, head - S(4));
         if (sel) Ui.Brush(g, hl); else if (hover && Enabled) Ui.Brush(g, hl, .12f);
-        int bs = S(18), bx = S(28), by = (Height - bs) / 2;
+        int bs = S(18), bx = S(28), by = (head - bs) / 2;
         var box = new Rectangle(bx, by, bs, bs);
         var ink = sel ? Ui.OnBrush : Enabled ? Ui.Soft : Ui.Faint;
         using (var pen = new Pen(ink, Math.Max(1.5f, S(1.5f)))) g.DrawRectangle(pen, box);
         if (isChecked) Ui.Diamond(g, box.X + bs / 2f, box.Y + bs / 2f, bs * .3f, sel ? Ui.OnBrush : Ui.Gold, true);
         const TextFormatFlags f = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter;
-        int tx = bx + bs + S(16), tw = Math.Max(10, Width - tx - S(14));
-        var lf = Ui.Font(this, 12f); var hf = Ui.Font(this, 9f, FontStyle.Regular, Ui.Sans);
-        TextRenderer.DrawText(g, Label, lf, new Rectangle(tx, S(6), tw, Height / 2 - S(6)), sel ? Ui.OnBrush : Enabled ? Ui.Text : Ui.Faint, f);
-        TextRenderer.DrawText(g, Help, hf, new Rectangle(tx, Height / 2, tw, Height / 2 - S(5)), sel ? Ui.OnBrush : Ui.Dim, f);
+        int tx = TextX, tw = TextW(Width);
+        TextRenderer.DrawText(g, Label, Ui.Font(this, 12f), new Rectangle(tx, 0, tw, head), sel ? Ui.OnBrush : Enabled ? Ui.Text : Ui.Faint, f);
+        if (!Compact) TextRenderer.DrawText(g, Help, HelpFont, new Rectangle(tx, S(34), tw, Math.Max(0, Height - S(34))), Ui.Mix(Ui.Soft, Ui.Dim, .5f), HelpFlags);
     }
 }
 
@@ -421,23 +430,35 @@ sealed class CheckList : ArtControl
         c.GotFocus += (_, _) => EnsureVisible(c);
         c.MouseWheel += (_, e) => Wheel(e.Delta);
     }
-    int Total => rows.Count == 0 ? 0 : rows.Sum(r => r.RowHeight);
+    Func<ArtCheck, bool>? filter;
+    /// <summary>Shows only the rows the filter accepts (a Settings tab, or a search); null shows every row.</summary>
+    public void SetFilter(Func<ArtCheck, bool>? f) { filter = f; scroll = 0; Relayout(); }
+    public IEnumerable<ArtCheck> Shown => rows.Where(r => filter == null || filter(r));
+    int Total;  // height of the shown rows, set by Relayout
+    bool laying;  // hiding the focused row moves the focus to another row: that must not scroll the list
     public void Relayout()
     {
+        int w = Math.Max(10, Width - S(10));
+        var shown = Shown.Select(r => (Row: r, H: r.HeightFor(w))).ToList();
+        Total = shown.Sum(r => r.H);
         scroll = Math.Clamp(scroll, 0, Math.Max(0, Total - Height));
         int y = -scroll;
         // one repaint for the whole move (WM_SETREDRAW), not one per row
         if (IsHandleCreated) SendMessage(Handle, 0x000B, IntPtr.Zero, IntPtr.Zero);
-        foreach (var r in rows) { r.Bounds = new Rectangle(0, y, Math.Max(10, Width - S(10)), r.RowHeight); y += r.RowHeight; }
+        laying = true;
+        foreach (var r in rows) r.Visible = filter == null || filter(r);
+        laying = false;
+        foreach (var (r, h) in shown) { r.Bounds = new Rectangle(0, y, w, h); y += h; }
         if (IsHandleCreated) SendMessage(Handle, 0x000B, (IntPtr)1, IntPtr.Zero);
         Invalidate(true);
     }
     /// <summary>One wheel notch scrolls three rows (the Windows default of three lines).</summary>
-    void Wheel(int delta) { int row = rows.Count > 0 ? rows[0].RowHeight : S(54); scroll = Math.Clamp(scroll - delta * 3 * row / 120, 0, Math.Max(0, Total - Height)); Relayout(); }
+    void Wheel(int delta) { scroll = Math.Clamp(scroll - delta * 3 * S(36) / 120, 0, Math.Max(0, Total - Height)); Relayout(); }
     void EnsureVisible(ArtCheck c)
     {
+        if (laying) return;
         int top = c.Top + scroll;  // top in content coordinates
-        if (top < scroll) scroll = top; else if (top + c.RowHeight > scroll + Height) scroll = top + c.RowHeight - Height;
+        if (top < scroll) scroll = top; else if (top + c.Height > scroll + Height) scroll = top + c.Height - Height;
         Relayout();
     }
     protected override void OnMouseWheel(MouseEventArgs e) { Wheel(e.Delta); base.OnMouseWheel(e); }

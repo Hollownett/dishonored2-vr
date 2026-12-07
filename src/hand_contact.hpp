@@ -8,6 +8,7 @@
 // Stability on a table: no downward push (the table holds the prop up), spin untouched by the push direction, a hand speed and a
 // depth term that are both capped, heavy bodies refused. Game metres, Z up.
 #include "finger_ik.hpp"
+#include "hull_contact.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -25,11 +26,19 @@ inline constexpr std::array<PalmSphere,hand_palm_spheres> hand_palm{{{-.0144,-.0
 inline constexpr double hand_knuckle_add=.0119,hand_joint_add=.0043,hand_thumb_joint_add=.0077,hand_thumb_base_radius=.0266,hand_tip_pull=1.2;
 
 struct HandContactConfig {
-    double strength_kg=2.;     // a hand moves a prop of this mass at full speed; heavier ones proportionally less
-    double heavy_kg=12.;       // a hand cannot push this much (a barrel, a crate)
+    double strength_kg=6.;     // a hand moves a prop of this mass at full speed; heavier ones proportionally less
+    double heavy_kg=150.;      // a hand cannot move this much (bodies below it move at strength_kg/mass of the hand's speed: a 40 kg crate creeps)
+    double fist_strength_kg=5.;// a closed fist's first contact (ContactInput::fist) sends a prop of this mass at the hand's full speed; heavier ones proportionally less
+    double fist_min_speed=2.;  // m/s: a slower fist is leaning or closing on a grab, not punching
+    double press_speed=1.;     // m/s: most a hand moving down presses a supported prop down (the floor under it holds it; a pressed bottle tips)
+    double press_rest=.5;      // m/s: a prop falling faster than this is not resting on anything, it is not pressed
     double max_speed=4.;       // m/s of the prop's driven speed for ordinary contact...
     double swat_hand_speed=1.2;// ...unless the hand itself is faster than this: a swat may reach swat_speed
     double swat_speed=6.;
+    // A rigid weapon (ContactInput::rigid; coordinator/H3 2026-12-05, tests/weapon_sweep_lab.cpp: a 6 m/s blade started one service late and ended past
+    // the slab): its first contact also takes the prop out of the overlap within one write (gap / dt on top of the weapon's speed, at most the weapon's
+    // own speed or depth_speed), and its cap is rigid_swat_speed, not swat_speed. push_force_n still limits a heavy prop.
+    double rigid_swat_speed=12.;
     double still_speed=.08;    // m/s: a hand slower than this is resting, not pushing
     double approach_cos=.2;    // a moving hand pushes only through proxies it is moving into (cosine of the angle to its heading)
     double shallow=.03;        // m: a resting hand eases out of overlaps this shallow; a deeper one is a finger inside the prop, left alone
@@ -62,7 +71,7 @@ struct HandContactConfig {
     // write (ContactInput::dt; 0 = not capped). 200 N (controller ruling, Task 6 R2): a forward push runs mostly along the forearm (Bonelab's forearm
     // drive is +-320-450 N; its lateral range 90-112 N, research Q4), and the brief's 120 N starting value sat on a knife-edge in the push lab (the 2.5 m/s
     // free swat's meet latch flipped between 90 and 160 N). It applies on top of strength_kg and heavy_kg above, so a push only gets weaker than without it.
-    double push_force_n=200.;
+    double push_force_n=400.;
     // A push never leaves the prop faster along the push than the hand moves along it by more than launch_margin (m/s, times the time factor; 0.3, controller
     // ruling Task 6 R3: 0.2 broke the lab's pinned-bottle wobble, and 0.3 equals depth_speed, so today it binds only where the goal exceeds the hand + the
     // spring, e.g. a lift's vertical part, and it holds if the spring is ever raised): the cap above
@@ -70,6 +79,22 @@ struct HandContactConfig {
     // ride's write also carries the friction it gives back (ContactInput friction + trim): the engine takes that off before the prop moves (a rough table's
     // ride, tests/hand_contact_check.cpp "ride mu 2", needs it, and a write into a wall must still grow past PropDrag::strong to be told from friction).
     double launch_margin=.3;
+    // Kinematic hands (user, headset v1639: "it pushes very lightly. I can't push forks and plates from a table with my bare hand"; tests/hand_push_props_check.cpp).
+    // false (the default here, every weapon solve, and the hands with build/soft-hand-contact): the soft model above, unchanged. true (the
+    // empty hands and forearms in the game: NativeHandContact::kinematic_hands):
+    //  - a contact drives the prop at the hand's own speed from its first write (the ramp's write_step is gone: 8 cm/s a write was eaten whole by
+    //    the table's friction, and a hand crossing a fork's 4 cm overlap in 2-3 writes left it where it lay); the gap spring still ramps;
+    //  - kinematic_strength_kg instead of strength_kg: a 20 kg limb or crate follows the hand, how fast it gets there is push_force_n's (F dt / m);
+    //  - contact_skin: a proxy touches within this of a surface, the hand clamp's own skin (the drawn hand rides 5 mm over the table, a 2-6 mm
+    //    fork under it was never overlapped);
+    //  - pressed hand: a tracked hand under its drawn one (pressed into the table the clamp holds it on) touches at the tracked height, at most
+    //    press_reach lower (the drawn pinky's 1.6-2.4 cm spheres rode over a plate's 1.5 cm rim, touching its top only);
+    //  - carry: a light prop (carry_kg) a moving hand overlaps from above (normal within carry_cos of up) is carried along at the hand's horizontal
+    //    speed, the friction of a hand on it (a fork under a sliding palm);
+    //  - a foreign lag (the drawn hand held off by a wall's clamp) no longer refuses the push: the hand's own speed drives, the gap spring does not;
+    //  - the forearm is a solid body too (native_hand_contact.hpp forearm_proxies).
+    bool kinematic=false;
+    double kinematic_strength_kg=40.,contact_skin=.005,press_reach=.02,carry_cos=.6,carry_kg=2.;
 };
 struct HandContact {
     bool touching{};     // a proxy overlaps the prop
@@ -107,6 +132,9 @@ struct ContactInput {
     // aiming or walking speed writes at most write_step (8 cm/s) a frame and a bottle only twitches - the v1026-v1030 gun report ("does not
     // collide at all"), while a sword swung at 3-5 m/s passed the swat threshold and shoved properly.
     bool rigid{};
+    const HullQuery* hull{}; // the prop's real hull (hull_contact.hpp): the proxies' distance and normal come from it, the fitted shape only culls (nullptr: the fitted shape)
+    // A closed empty fist: its first contact with a prop (not engaged) is a punch, one impulse of hand_speed * min(1, fist_strength_kg/mass), at most swat_speed.
+    bool fist{};
 };
 
 // The prop's deceleration while the hand drives it (table friction), from the velocity a write left it with and the velocity found at
@@ -196,6 +224,16 @@ inline HandProxies hand_proxies(const rig::HandGeometry& hand,const WorldTracked
     return hand_proxies(hand,palm,turns);
 }
 
+// The forearm (kinematic hands): spheres from just past the wrist (the palm's spheres cover the wrist itself) to the elbow, 2.8 cm thick at the
+// wrist and 4 cm at the elbow (Corvo's sleeve). wrist and elbow: the drawn joints, world.
+inline constexpr std::size_t forearm_sphere_count=5;
+using ForearmProxies=std::array<ContactSphere,forearm_sphere_count>;
+inline ForearmProxies forearm_proxies(Vec3 wrist,Vec3 elbow) {
+    ForearmProxies out{};
+    for(std::size_t i=0;i<forearm_sphere_count;++i) {const double t=.15+.2*static_cast<double>(i);out[i]={wrist+(elbow-wrist)*t,.028+(.04-.028)*t};}
+    return out;
+}
+
 // World velocity of a tracked point from timestamped samples (seconds): ~25 ms smoothing (70 ms below 0.4 m/s, where a slow hand's
 // stepwise samples would otherwise beat), restarts on a gap or a jump (snap turn,
 // teleport, tracking loss: more than 12 m/s or 0.35 m between samples). Two samples closer than 8 ms are one: the baseline stays, so the next one spans both.
@@ -258,42 +296,53 @@ inline double prop_mass(std::uint16_t inverse_mass_half,const NativeGrabBounds& 
 // within engage_slack of the hand, so contact survives pose jitter. Only the speed along the drive is raised, never lowered.
 // Which proxies drive: a moving hand drives through the proxies it moves into (a fingertip that the grip-only world cast left beyond the
 // prop's far side is behind its surface, not pushing it back); a resting hand eases out of shallow overlaps only.
-inline HandContact hand_contact(const HandProxies& proxies,const rig::HeldShape& shape,Vec3 hand_velocity,Vec3 body_velocity,double mass,
+template<class Proxies> inline HandContact hand_contact(const Proxies& proxies,const rig::HeldShape& shape,Vec3 hand_velocity,Vec3 body_velocity,double mass,
         const HandContactConfig& cfg={},const ContactInput& in={}) {
     HandContact out{};out.velocity=body_velocity;
     if(!finite(hand_velocity) || !finite(body_velocity)) return out;
     if(!std::isfinite(in.time_factor) || !(in.time_factor>0) || !std::isfinite(in.dt) || !(in.dt>=0)) return out; // a bad time input writes nothing
-    if(!in.held && !in.lag_known && length(Vec3{in.lag.x,in.lag.y,0})>cfg.lag_trust) return out; // moved by something else: its proxies say nothing about this prop
+    const bool kin=cfg.kinematic && !in.rigid; // HandContactConfig::kinematic (a rigid weapon keeps its own rules)
+    // moved by something else: its proxies say nothing about this prop (kinematic: they still push at the hand's speed, without the gap spring)
+    const bool foreign=!in.held && !in.lag_known && length(Vec3{in.lag.x,in.lag.y,0})>cfg.lag_trust;
+    if(foreign && !kin) return out;
     const double speed=length(hand_velocity);const bool moving=speed>=cfg.still_speed;
     const Vec3 heading=moving?hand_velocity*(1/speed):Vec3{};
     const Vec3 flat{hand_velocity.x,hand_velocity.y,0};const double flat_speed=length(flat);
     const Vec3 across=flat_speed>=cfg.still_speed?flat*(1/flat_speed):Vec3{}; // the hand's horizontal heading
     const double slack=in.engaged?cfg.engage_slack:0.;
     const double lag_size=length(in.lag);
-    const Vec3 offset=in.held && lag_size<=cfg.lag_limit?in.lag:Vec3{}; // where the player's hand is, when the cast held the drawn one at this prop
+    Vec3 offset=in.held && lag_size<=cfg.lag_limit?in.lag:Vec3{}; // where the player's hand is, when the cast held the drawn one at this prop
+    if(kin && !in.held && in.lag.z<0) offset.z=std::max(in.lag.z,-cfg.press_reach); // kinematic: a hand pressed into what holds the drawn one up touches lower
+    const double skin=kin?cfg.contact_skin:0.;
     const auto support=[&](Vec3 d) { // how far the shape reaches from its centre along d
         return std::abs(shape.half.x*dot(shape.frame.basis[0],d))+std::abs(shape.half.y*dot(shape.frame.basis[1],d))+std::abs(shape.half.z*dot(shape.frame.basis[2],d))+shape.radius;};
     Vec3 sum{};double depth=0,gap=-1e9,weight=0,hit_z=0,deepest=0;bool pushing=false,buried=false;Vec3 deepest_n{};
-    const double reach=length(shape.half)+shape.radius+slack; // a proxy touching the shape is within reach + its radius of the shape's centre
+    // a proxy touching the shape is within reach + its radius of the shape's centre (the real hull's own bound when it has one: the fitted shape is short of a box's corners)
+    const double reach=std::max(length(shape.half)+shape.radius,in.hull?in.hull->reach(shape.frame.position):0.)+slack;
     for(const auto& s:proxies) {
         const Vec3 at=s.centre+offset;
         const auto from=at-shape.frame.position;
-        if(dot(from,from)>(reach+s.radius)*(reach+s.radius)) continue;
-        const double d=rig::shape_distance(shape,at);
-        const double pen=s.radius-d;
+        if(dot(from,from)>(reach+s.radius+skin)*(reach+s.radius+skin)) continue;
+        Vec3 hull_n{};const double d=in.hull?in.hull->distance(at,hull_n):rig::shape_distance(shape,at);
+        const double pen=s.radius+skin-d;
         if(!(pen+slack>0)) continue;
-        auto n=shape_normal(shape,at);
+        auto n=in.hull?hull_n:shape_normal(shape,at);
         if(length(n)<.5) {n=at-shape.frame.position;if(length(n)<1e-6) continue;n=unit(n);}
         if(pen>0) out.touching=true;
         if(pen>deepest) {deepest=pen;deepest_n=n;}
         if(!moving && pen>cfg.shallow) buried=true; // a resting hand through the prop (fingers inside, palm beside): its shallow overlaps are not a push direction
-        if(moving?dot(n,heading)>-cfg.approach_cos:pen>cfg.shallow) continue;
+        bool carry=false; // kinematic: a light prop the moving hand overlaps from above is carried (no gap: its overlap is not along the heading)
+        if(moving && dot(n,heading)>-cfg.approach_cos) {
+            carry=kin && pen>0 && n.z>=cfg.carry_cos && mass<=cfg.carry_kg && flat_speed>=cfg.still_speed;
+            if(!carry) continue;
+        }
+        if(!moving && pen>cfg.shallow) continue;
         const double w=pen+slack;
         sum=sum+n*w;depth=std::max(depth,pen);pushing=true;weight+=w;hit_z+=w*at.z;
-        gap=std::max(gap,pen/std::max(-dot(n,across),.35)); // the overlap measured along the hand's heading, not along the surface normal
+        if(!carry) gap=std::max(gap,pen/std::max(-dot(n,across),.35)); // the overlap measured along the hand's heading, not along the surface normal
     }
-    out.outward=deepest_n*deepest;
-    if(!pushing || buried || length(sum)<1e-9 || !(mass>0) || mass>=cfg.heavy_kg) return out;
+    if(!foreign) out.outward=deepest_n*deepest;
+    if(!pushing || buried || length(sum)<1e-9 || !(mass>0) || mass>=cfg.heavy_kg) return out; // heavy_kg: a fixed or immovable body never gets here (the service only reads loose bodies)
     out.normal=unit(sum);out.depth=std::max(depth,0.);hit_z/=weight;
     out.driving=moving || out.depth>cfg.depth_deadband;
     // Uprighting: the base friction tips a prop pushed at its middle; turn its most vertical axis back toward the world's. Computed first:
@@ -313,36 +362,45 @@ inline HandContact hand_contact(const HandProxies& proxies,const rig::HeldShape&
     // Horizontal, unless the hand is under the prop (below its lowest point): a prop on a table is held up by it.
     const double base_z=shape.frame.position.z-support({0,0,1});
     const bool lifting=away.z>=.5 && proxies[0].centre.z+offset.z<base_z+.03;
+    // Pressing: the hand above a resting prop and moving down pushes it down (the floor holds it; off-centre it tips). Never when the prop is already falling.
+    const bool pressing=!lifting && away.z<=-.8 && hand_velocity.z<0 && body_velocity.z>-cfg.press_rest && body_velocity.z<=.05; // resting: not falling, not rising
     if(!lifting) {away.z=0;const double l=length(away);away=l<.25?Vec3{}:away*(1/l);}
-    const double gain=in.rigid?1.:std::min(1.,cfg.strength_kg/mass); // a rigid weapon shoves what its force cap allows, not what a soft hand does
-    const bool swat=speed>cfg.swat_hand_speed || in.rigid; // a rigid body (a held weapon) strikes at any speed: ContactInput::rigid
-    Vec3 goal{};
+    const bool punch=in.fist && !in.engaged && speed>=cfg.fist_min_speed;
+    if(punch) out.driving=true; // engages the contact (engage_ms), so one punch kicks once (review 2026-12-05)
+    const double gain=in.rigid?1.:std::min(1.,(in.fist?cfg.fist_strength_kg:kin?cfg.kinematic_strength_kg:cfg.strength_kg)/mass); // a rigid weapon shoves what its force cap allows, not what a soft hand does
+    const bool swat=speed>cfg.swat_hand_speed || in.rigid || punch; // a rigid body (a held weapon) strikes at any speed: ContactInput::rigid
+    Vec3 goal{};double depen=0; // a rigid weapon's depenetration speed (rigid_swat_speed above)
     if(length(across)>0) { // moving across: ride the hand's leading edge
-        out.gap=gap;out.has_gap=true;
-        out.error=gap-cfg.depth_deadband;
-        const double trim=swat?0.:in.trim,room=std::min(cfg.depth_speed,cfg.ramp*in.age); // what a fresh contact may add on top of the friction
-        const double extra=std::max(std::min(std::max(0.,out.error)*cfg.depth_gain+std::max(trim,0.),room)+std::min(trim,0.)+(swat?0.:in.friction),-.1);
+        const bool measured=gap>-1e8; // false: only carried (kinematic), nothing to hold a gap against
+        out.gap=measured?gap:0.;out.has_gap=measured;
+        out.error=measured?gap-cfg.depth_deadband:0.;
+        const double trim=swat || foreign?0.:in.trim,room=foreign?0.:std::min(cfg.depth_speed,cfg.ramp*in.age); // what a fresh contact may add on top of the friction
+        if(in.rigid && in.dt>0) depen=std::min(std::max(0.,out.error)/in.dt,std::max(cfg.depth_speed,flat_speed));
+        const double extra=in.rigid && in.dt>0?depen:
+            std::max(std::min(std::max(0.,out.error)*cfg.depth_gain+std::max(trim,0.),room)+std::min(trim,0.)+(swat?0.:in.friction),-.1);
         goal=across*std::max(0.,flat_speed+extra);
         if(lifting) goal.z=std::max(hand_velocity.z,0.);
     } else { // resting, or moving straight up or down: ease out of the overlap
-        if(in.stalled) return out;
+        if(in.stalled || foreign) return out;
         const double ease=out.depth>cfg.depth_deadband?std::min((out.depth-cfg.depth_deadband)*cfg.depth_gain,cfg.depth_speed):0.;
         goal=away*ease;
         if(lifting && moving) goal.z+=std::max(hand_velocity.z,0.);
     }
+    if(pressing) goal.z=std::max(hand_velocity.z,-cfg.press_speed);
     const double time_factor=std::min(in.time_factor,1.); // [0, 1]: slow motion weakens a push, nothing strengthens it
-    goal=goal*gain*time_factor;
-    const double cap=swat?cfg.swat_speed:cfg.max_speed,size=length(goal);
+    if(punch && length(goal)>1e-9) goal=unit(goal)*std::min(speed*gain,cfg.swat_speed)*time_factor; // the punch: the fist's own speed, mass-scaled (below: no ramp, no force cap)
+    else goal=goal*gain*time_factor;
+    const double cap=swat?(in.rigid?cfg.rigid_swat_speed:cfg.swat_speed):cfg.max_speed,size=length(goal);
     if(size<1e-9) return out;
     if(size>cap) goal=goal*(cap/size);
     const Vec3 direction=unit(goal);
     double target=length(goal);const double current=dot(body_velocity,direction);
     // A fresh contact adds a little per write: the first one is a ride, not a shove (what the friction costs is given on top).
-    if(!swat && in.age<cfg.ramp_time) target=std::min(target,std::max(current,0.)+cfg.write_step+std::max(0.,in.friction+in.trim));
+    if(!swat && !kin && in.age<cfg.ramp_time) target=std::min(target,std::max(current,0.)+cfg.write_step+std::max(0.,in.friction+in.trim));
     // Never faster than the hand moves along the push + launch_margin, once the engine has taken the step's friction off (what a ride's write gives back
     // for it, as the ramp above). In game time.
-    target=std::min(target,(std::max(0.,dot(hand_velocity,direction))+cfg.launch_margin+(swat?0.:std::max(0.,in.friction+in.trim)))*time_factor);
-    if(in.dt>0) { // mass-aware: one write adds at most F dt / m, dt in game time (the time factor's share of the real seconds)
+    target=std::min(target,(std::max(0.,dot(hand_velocity,direction))+cfg.launch_margin+depen+(swat?0.:std::max(0.,in.friction+in.trim)))*time_factor);
+    if(in.dt>0 && !punch) { // mass-aware (a punch is one impulse, not a force over time): one write adds at most F dt / m, dt in game time (the time factor's share of the real seconds)
         const double cap_target=std::max(current,0.)+cfg.push_force_n*time_factor*in.dt/mass;
         if(target>cap_target) {target=cap_target;out.capped=true;}
     }

@@ -5,7 +5,7 @@ cvar default and launcher fixes on top. Everything since v989 is in this build.
 
 ## 1. Rendering performance (v1105-v1109)
 
-Techniques taken from a study of the Metro Exodus VR mod (`docs/METRO-EXODUS-VR-PERF-RESEARCH.md`).
+Techniques taken from a study of a shipped VR port (`docs/VR-PORT-PERF-RESEARCH-LENS-MASK.md`).
 
 | change | measured |
 |---|---|

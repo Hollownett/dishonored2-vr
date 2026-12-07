@@ -190,6 +190,7 @@ inline NativeAvatarMeasurements native_avatar_measurements(const std::array<ArmB
 struct ArmTrackingFrame {
     std::uint64_t source_tick{}; // XR sample clock; tick below is native-world publication clock.
     std::uint64_t tick{},epoch{};
+    double steady_s{};   // 2026-12-05 (H1): steady-clock seconds of this frame; tick (GetTickCount64) moves in 15.6 ms steps, so dt from it is 0 on ~28% of 90 Hz frames
     unsigned hands{};
     std::array<WorldTrackedPose,2> grips{};
     std::array<float,2> curls{};
@@ -241,7 +242,7 @@ class ArmTracking {
     std::uint64_t mapping_revision_{};
     std::array<Vec3,2> elbow_poles_{};
     unsigned elbow_pole_hands_{};
-    ChestYaw chest_{};std::uint64_t chest_tick_{},chest_epoch_{};
+    ChestYaw chest_{};std::uint64_t chest_tick_{},chest_epoch_{};double chest_s_{};
     void advance_revision() {
         if(revision_==UINT64_MAX) throw std::overflow_error("Tracked publication revision exhausted");
         ++revision_;
@@ -300,11 +301,11 @@ public:
             const bool continuous=chest_.valid && chest_epoch_==frame.reference_epoch && frame_.has_head_anchor &&
                 frame.tick>=chest_tick_ && frame.tick-chest_tick_<1000;
             if(!continuous) chest_.valid=false;
-            const double dt=continuous?(frame.tick-chest_tick_)/1000.:0.;
+            const double dt=!continuous?0.:frame.steady_s>0 && chest_s_>0 && frame.steady_s>chest_s_?frame.steady_s-chest_s_:(frame.tick-chest_tick_)/1000.;
             double hand{};const bool hands=frame.hands==3 && both_hands_yaw(frame.head_anchor.position,frame.grips[0].position,
                 frame.grips[1].position,frame.head_anchor.basis[0],frame.units_per_metre,hand);
             chest_.step(yaw_of(frame.head_anchor.basis[0]),hands?&hand:nullptr,dt);
-            chest_tick_=frame.tick;chest_epoch_=frame.reference_epoch;
+            chest_tick_=frame.tick;chest_s_=frame.steady_s;chest_epoch_=frame.reference_epoch;
             for(unsigned side=0;side<2;++side) if(frame.hands&(1u<<side)) {
                 const auto shoulder=hand_shoulder(frame,calibration_,side,&chest_.yaw);
                 const auto reach=frame.grips[side].position-shoulder;

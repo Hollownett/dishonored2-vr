@@ -27,7 +27,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 HOME = ROOT / "build" / "doto-home"
 BUILD, ART = HOME / "build", HOME / "artifacts"
-GAME_DIR = Path(r"D:\Steam\steamapps\common\Dishonored_DeathOfTheOutsider")
+GAME_DIR = next((p for p in (Path(r"C:\Program Files (x86)\Steam\steamapps\common\Dishonored_DeathOfTheOutsider"),
+                                Path(r"D:\Steam\steamapps\common\Dishonored_DeathOfTheOutsider")) if p.exists()), None)
 EXE = "dishonored_do.exe"
 APP = "614570"
 SAVE_BASE = Path(os.environ["USERPROFILE"]) / "Saved Games" / "Arkane Studios" / "Dishonored_DO" / "base"

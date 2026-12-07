@@ -1,5 +1,5 @@
 #pragma once
-// v1107 foveated upscaling (Metro Exodus VR research, docs/METRO-EXODUS-VR-PERF-RESEARCH.md): FSR 4 upscales only a box around each eye's
+// v1107 foveated upscaling (a shipped VR port research, docs/VR-PORT-PERF-RESEARCH-LENS-MASK.md): FSR 4 upscales only a box around each eye's
 // optical centre; FSR 3 (measured near-free on the RX 9070 XT) upscales the whole eye underneath. Pure box math here, shared by the game
 // path (fsr_taa.hpp) and the GPU lab (tests/fsr4_fovea_lab.cpp).
 //

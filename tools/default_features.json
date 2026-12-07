@@ -5,6 +5,7 @@
    "id": "note-tablet",
    "file": "note-tablet",
    "kind": "enable",
+   "group": "interaction",
    "label": "Hold native notes and maps",
    "help": "Keep the original game page on your left controller. Touch and slide with your right index finger to scroll, or use the right stick. B closes the page.",
    "default": true,
@@ -14,6 +15,7 @@
    "id": "full-body",
    "file": "full-body",
    "kind": "enable",
+   "group": "hands",
    "label": "Full body and tracked arms",
    "help": "Shows your body and tracks both arms and legs in VR.",
    "default": true
@@ -22,6 +24,7 @@
    "id": "power-gestures",
    "file": "power-gestures",
    "kind": "enable",
+   "group": "experimental",
    "label": "Power gestures",
    "help": "Trigger powers with hand gestures. Leave off to use the controller trigger.",
    "default": false
@@ -30,6 +33,7 @@
    "id": "hand-body",
    "file": "hand-body",
    "kind": "enable",
+   "group": "experimental",
    "label": "Physical hand bodies (experimental, headset test)",
    "help": "Gives each hand a physical body that pushes against props and walls and lags when blocked; it never moves you. Experimental: not yet tested in a headset. The no-hand-body file always turns it off.",
    "default": true
@@ -38,6 +42,7 @@
    "id": "hand-clamp",
    "file": "no-hand-clamp",
    "kind": "disable",
+   "group": "hands",
    "label": "Hand reach clamp",
    "help": "Keeps your virtual hands from stretching away from your body.",
    "default": true
@@ -46,6 +51,7 @@
    "id": "held-clamp",
    "file": "no-held-clamp",
    "kind": "disable",
+   "group": "hands",
    "label": "Carried objects stop at walls and floors",
    "help": "A carried object (a tank, a crate) stops at walls and floors instead of passing through, your hand stays with it, and a dropped one is pushed clear before it falls. Turn off to carry as before.",
    "default": true
@@ -54,6 +60,7 @@
    "id": "finger-touch",
    "file": "legacy-finger-curl",
    "kind": "disable",
+   "group": "hands",
    "label": "Fingers follow the controller's touch sensors",
    "help": "Your fingers rest on the trigger and lift off the thumb buttons the way the sensors on Touch controllers see them (needs a runtime that supports touch sensing). Turn off to curl the fingers from the trigger and grip values alone.",
    "default": true
@@ -62,6 +69,7 @@
    "id": "hand-blink",
    "file": "no-hand-blink",
    "kind": "disable",
+   "group": "combat",
    "label": "Blink aimed by the left hand",
    "help": "Blink aims along your left hand instead of your head.",
    "default": true
@@ -70,6 +78,7 @@
    "id": "hand-shots",
    "file": "no-hand-shots",
    "kind": "disable",
+   "group": "combat",
    "label": "Shots from the hand",
    "help": "Firearms and crossbow shoot along your hand, not your head.",
    "default": true
@@ -78,6 +87,7 @@
    "id": "stealth-contact",
    "file": "no-stealth-contact",
    "kind": "disable",
+   "group": "combat",
    "label": "Stealth kills by sword contact",
    "help": "Touching an unaware enemy with the sword performs the stealth kill.",
    "default": true
@@ -86,6 +96,7 @@
    "id": "contact-damage",
    "file": "no-contact-damage",
    "kind": "disable",
+   "group": "combat",
    "label": "Sword contact damage",
    "help": "Sword hits you land physically deal damage.",
    "default": true
@@ -94,6 +105,7 @@
    "id": "weapon-collision",
    "file": "no-weapon-collision",
    "kind": "disable",
+   "group": "combat",
    "label": "Weapon collision",
    "help": "The sword collides with enemies and the world.",
    "default": true
@@ -102,6 +114,7 @@
    "id": "arm-collision",
    "file": "no-arm-collision",
    "kind": "disable",
+   "group": "hands",
    "label": "Arm collision",
    "help": "Your forearms and upper arms do not pass through walls, doors or tables: the elbow bends around what is there (your hand stays on the controller).",
    "default": true
@@ -110,6 +123,7 @@
    "id": "forearm-contact",
    "file": "no-forearm-contact",
    "kind": "disable",
+   "group": "hands",
    "label": "Arms block the other hand",
    "help": "A weapon or your other hand cannot pass through your forearm; crossing your arms stays free.",
    "default": true
@@ -118,6 +132,7 @@
    "id": "gadget-stow",
    "file": "no-gadget-stow",
    "kind": "disable",
+   "group": "interaction",
    "label": "Put grenades and mines back",
    "help": "Let go of a grenade or mine at your belt (or any holster) slowly to put it back into the inventory. Elsewhere it drops as before.",
    "default": true
@@ -126,6 +141,7 @@
    "id": "holster-draw",
    "file": "no-holster-draw",
    "kind": "disable",
+   "group": "interaction",
    "label": "Take items from the belt",
    "help": "Squeeze at the front of your belt and pull out to take the last grenade or mine again; at your left chest, the Heart (Dishonored 2).",
    "default": true
@@ -134,6 +150,7 @@
    "id": "heart-pocket",
    "file": "no-heart-pocket",
    "kind": "disable",
+   "group": "interaction",
    "label": "Heart chest pocket",
    "help": "Put the Heart away at your left chest (the hip still works) and take it out there. Dishonored 2 only.",
    "default": true
@@ -142,6 +159,7 @@
    "id": "body-shoulder-zone",
    "file": "legacy-shoulder-zone",
    "kind": "disable",
+   "group": "interaction",
    "label": "Shoulder holster follows the body",
    "help": "The sword over your shoulder is found on your body, also while you look down or turn your head. Off: only the old spot behind the head.",
    "default": true
@@ -150,6 +168,7 @@
    "id": "finger-surface-rules",
    "file": "legacy-finger-surface",
    "kind": "disable",
+   "group": "hands",
    "label": "Fingers lie on walls and edges",
    "help": "A palm resting on a wall or table opens the fingers onto it, the thumb comes out of the surface and stays on top of an edge, the back of the hand pressed on something straightens the fingers, and a finger at a surface does not flicker. Off: the older finger contact.",
    "default": true
@@ -158,6 +177,7 @@
    "id": "palm-box",
    "file": "legacy-palm-sphere",
    "kind": "disable",
+   "group": "hands",
    "label": "Free hand rests on surfaces by its real shape",
    "help": "An empty hand pressed palm-first or back-first on a wall or table settles right onto it (as the reference VR mod does) instead of stopping a few centimetres off. Off: the older round palm.",
    "default": true
@@ -166,6 +186,7 @@
    "id": "finger-put-out",
    "file": "no-finger-put-out",
    "kind": "disable",
+   "group": "hands",
    "label": "Fingers never sink into surfaces",
    "help": "A finger that the smoothing would push into a table or wall is set back on its surface at once (as the reference VR mod does).",
    "default": true
@@ -174,6 +195,7 @@
    "id": "finger-slab-evidence",
    "file": "legacy-finger-slab",
    "kind": "disable",
+   "group": "hands",
    "label": "Fingers feel table edges",
    "help": "A surface a finger touches is only as large as the hand felt it, so fingers curl over a table edge instead of resting on an invisible extension. Off: the old large planes.",
    "default": true
@@ -182,6 +204,7 @@
    "id": "finger-timing",
    "file": "legacy-finger-timing",
    "kind": "disable",
+   "group": "hands",
    "label": "Quick natural fingers",
    "help": "Fingers close onto a surface and around a squeeze quickly and open a little slower, at a natural top speed (as the reference VR mod's). Off: the older, slower finger timing.",
    "default": true
@@ -190,6 +213,7 @@
    "id": "finger-probe-order",
    "file": "legacy-finger-probe-order",
    "kind": "disable",
+   "group": "hands",
    "label": "Fingers feel what they touch first",
    "help": "The fingers resting on a wall or table look at the surface first, so they follow it closely as your hand slides. Off: every finger in turn.",
    "default": true
@@ -198,6 +222,7 @@
    "id": "finger-plane",
    "file": "legacy-finger-plane",
    "kind": "disable",
+   "group": "hands",
    "label": "Fingers agree on the surface",
    "help": "All the fingers on one flat surface rest on the same plane, so they lie level on a table or wall. Off: each finger's own plane.",
    "default": true
@@ -206,6 +231,7 @@
    "id": "hip-body-place",
    "file": "legacy-hip-place",
    "kind": "disable",
+   "group": "interaction",
    "label": "Holstered gun moves with the body",
    "help": "The gun at your hip is placed where your body will be after the game's movement step (as the weapons in your hands are), so it stays steady while you walk, run and turn. Off: the old place, a frame behind.",
    "default": true
@@ -214,6 +240,7 @@
    "id": "impact-fx",
    "file": "no-impact-fx",
    "kind": "disable",
+   "group": "combat",
    "label": "Impact effects",
    "help": "Plays hit effects and feedback when the sword strikes.",
    "default": true
@@ -222,6 +249,7 @@
    "id": "takedown-range",
    "file": "no-takedown-range",
    "kind": "disable",
+   "group": "combat",
    "label": "Closer takedown trigger",
    "help": "Choke and stealth-kill offers (and their prompts) appear closer to the guard: 0.75 of the game's reach, never longer. Set build/takedown-range-scale (0.5 to 1.0) to change it.",
    "default": true
@@ -230,6 +258,7 @@
    "id": "slash-speed",
    "file": "no-slash-speed",
    "kind": "disable",
+   "group": "combat",
    "label": "Faster slashes",
    "help": "Slash animations play 1.7 times faster.",
    "default": true
@@ -238,6 +267,7 @@
    "id": "physical-crouch",
    "file": "no-physical-crouch",
    "kind": "disable",
+   "group": "hands",
    "label": "Physical crouch",
    "help": "Crouch by crouching in real life.",
    "default": true
@@ -246,6 +276,7 @@
    "id": "vr-glyphs",
    "file": "no-vr-glyphs",
    "kind": "disable",
+   "group": "interface",
    "label": "Quest button labels",
    "help": "Shows Quest controller button names instead of gamepad glyphs.",
    "default": true
@@ -254,6 +285,7 @@
    "id": "hold-y-menu",
    "file": "no-hold-y-menu",
    "kind": "disable",
+   "group": "interface",
    "label": "Hold Y menu shortcut",
    "help": "Hold left Y during play for Pause, then release and hold again for VR settings. A short press during play still talks to people.",
    "default": true
@@ -262,6 +294,7 @@
    "id": "hold-y-pause",
    "file": "legacy-hold-y-settings",
    "kind": "disable",
+   "group": "interface",
    "label": "Hold Y opens the game pause menu",
    "help": "Hold Y opens Pause during play and VR settings while paused. Turn off to restore the old direct VR settings panel.",
    "default": true
@@ -270,6 +303,7 @@
    "id": "authored-head-view",
    "file": "legacy-authored-camera",
    "kind": "disable",
+   "group": "comfort",
    "label": "Headset owns the view in takedowns and scenes",
    "help": "During takedowns and scripted scenes the view follows your head instead of the game's spinning camera.",
    "default": true
@@ -278,6 +312,7 @@
    "id": "action-camera-alignment",
    "file": "legacy-action-camera-alignment",
    "kind": "disable",
+   "group": "comfort",
    "label": "Keep physical head offset during actions",
    "help": "Preserve bounded lean and crouch compensation during head-owned actions; reset camera history when its owner, reference or action mode changes. Experimental, headset verification pending.",
    "default": true
@@ -286,6 +321,7 @@
    "id": "camera-smoothing",
    "file": "no-camera-smoothing",
    "kind": "disable",
+   "group": "comfort",
    "label": "Smooth the camera's up-and-down motion",
    "help": "Landings, crouching and stairs ease the view height instead of jolting it; falls and teleports still follow exactly.",
    "default": true
@@ -294,6 +330,7 @@
    "id": "turn-ramp",
    "file": "no-turn-ramp",
    "kind": "disable",
+   "group": "comfort",
    "label": "Ease into smooth turning",
    "help": "Smooth turning builds up to full speed over a moment instead of starting at once, which is gentler on the stomach. Snap turning is unchanged.",
    "default": true
@@ -302,6 +339,7 @@
    "id": "comfort-vignette",
    "file": "no-comfort-vignette",
    "kind": "disable",
+   "group": "comfort",
    "label": "Darken the edges while moving",
    "help": "A soft dark ring closes in while the stick walks or smooth-turns you, and fades away when you stop. Head movement and snap turns never trigger it.",
    "default": true
@@ -310,6 +348,7 @@
    "id": "intent-attacks",
    "file": "legacy-sword-contact",
    "kind": "disable",
+   "group": "combat",
    "label": "Sword swings press the game's attack",
    "help": "A fast swing with the sword drawn, or a straight stab while crouched, presses the game's own attack, and the game decides whether it is a stealth kill. Turn off for the older contact-based routing.",
    "default": true
@@ -318,6 +357,7 @@
    "id": "readable-takedown-prompt",
    "file": "legacy-takedown-prompt",
    "kind": "disable",
+   "group": "interface",
    "label": "Readable takedown prompt",
    "help": "The kill and choke hint over a guard is drawn at least 25 cm wide so it can be read. Turn off for the older 7 cm hint.",
    "default": true
@@ -326,6 +366,7 @@
    "id": "easy-corpse-grab",
    "file": "legacy-corpse-strength",
    "kind": "disable",
+   "group": "interaction",
    "label": "Bodies move twice as easily",
    "help": "A carried or dragged body follows your hand with twice the pulling strength, so it lags less. Turn off for the earlier, heavier feel.",
    "default": true
@@ -334,6 +375,7 @@
    "id": "aim-smoothing",
    "file": "no-aim-smoothing",
    "kind": "disable",
+   "group": "combat",
    "label": "Steadier aim",
    "help": "Smooths small hand tremors in the aim of the crosshair, Blink, shots and powers: still hands are steadied, quick sweeps stay responsive. Your drawn hand and sword are not affected. Turn off for the raw hand aim.",
    "default": true
@@ -342,6 +384,7 @@
    "id": "steady-power-trigger",
    "file": "legacy-trigger-mapping",
    "kind": "disable",
+   "group": "combat",
    "label": "Steady power trigger",
    "help": "Holding the left trigger to aim Blink stays a hold: a light squeeze or a flicker no longer casts it early, and a quick tap still casts at once. Turn off for the raw trigger.",
    "default": true
@@ -350,6 +393,7 @@
    "id": "overlay-skip",
    "file": "no-overlay-skip",
    "kind": "disable",
+   "group": "rendering",
    "label": "Redraw HUD panels only when they change",
    "help": "The HUD, wrist watches, controls card, settings panel and wheel dot send the headset a new image only when their picture changed, and reuse the last one otherwise. Turn off to send a new image every frame as before.",
    "default": true
@@ -358,6 +402,7 @@
    "id": "discovery-throttle",
    "file": "no-discovery-throttle",
    "kind": "disable",
+   "group": "rendering",
    "label": "Read the game's screen state once per frame",
    "help": "The mod asks the game which screen is up (playing, menu, wheel) about 90 times a frame; by default it looks once per frame and reuses the answer within that frame. Turn off to look on every ask as before.",
    "default": true
@@ -366,6 +411,7 @@
    "id": "performance-mode",
    "file": "alternate-eye",
    "kind": "enable",
+   "group": "rendering",
    "label": "performance mode: one eye per frame (more fps; may double on motion)",
    "help": "The game draws one eye per frame, alternating, and the headset reprojects the other. The two eyes then show the world a frame apart, which can read as a double image in one eye when you move or turn. Your selected anti-aliasing remains active when its per-eye checks pass. Off by default; turn it on here for more fps.",
    "default": false,
@@ -375,6 +421,7 @@
    "id": "spacewarp",
    "file": "spacewarp",
    "kind": "enable",
+   "group": "rendering",
    "label": "Spacewarp: generate every second frame when the game cannot hold the headset's rate",
    "help": "When a frame takes longer than one display period, the game switches to half rate and the mod generates each frame in between from the last real one, using its depth, your head and controller motion, your walking and turning, and your arms and legs. That halves the game's CPU work per displayed frame. On by default (Auto). Set the headset to 90 Hz: Spacewarp renders every second frame, so the game needs 45 fps at 90 Hz (60 at 120 Hz; 72 Hz leaves longer gaps to fill). Only one frame generation may run: turn off Virtual Desktop's Synchronous Spacewarp (headset app > Settings > Streaming), Meta ASW, NVIDIA Smooth Motion and Lossless Scaling; the launcher switches SteamVR's Motion Smoothing off for Dishonored 2 itself. Works only with an FSR or DLSS anti-aliasing mode, and not in performance mode.",
    "default": true,
@@ -385,6 +432,7 @@
    "id": "alternate-native-taa",
    "file": "no-alternate-native-taa",
    "kind": "disable",
+   "group": "rendering",
    "label": "Per-eye temporal AA in performance mode",
    "help": "Allows temporal AA with separate history and previous camera state for each eye in performance mode. Applies to Game TAA, FSR and DLSS. Falls back to spatial AA if native ownership checks fail.",
    "default": true
@@ -393,6 +441,7 @@
    "id": "layer-pose-sync",
    "file": "no-layer-pose-sync",
    "kind": "disable",
+   "group": "rendering",
    "label": "Eye images carry the head pose they were drawn from",
    "help": "The game draws a frame one step behind the mod's camera update, so each eye image is sent to the headset with the head pose it was actually drawn from (the headset corrects the rest of the head motion itself). Turn off to send the newer pose as before: the world could lag and judder on head turns and while walking.",
    "default": true
@@ -401,6 +450,7 @@
    "id": "right-eye-upscaler-at-start",
    "file": "legacy-right-eye-taa-wait",
    "kind": "disable",
+   "group": "rendering",
    "label": "Right eye gets FSR/DLSS from the first frame",
    "help": "FSR and DLSS run on the right eye as soon as a level starts. Before, the right eye could fall back to the game's own TAA over the left eye's history until a private copy of that history was made: ghosting in the right eye for up to a minute. Turn off to restore the old wait.",
    "default": true
@@ -409,6 +459,7 @@
    "id": "grip-alone-grab",
    "file": "no-grip-alone-grab",
    "kind": "disable",
+   "group": "interaction",
    "label": "Grab with the grip button alone",
    "help": "Squeezing the grip next to something grabbable picks it up without the trigger; blocking, doors, levers, loot and drawing a gun from the hip still work as before. Turn off to need the old grip-and-trigger combination.",
    "default": true
@@ -417,6 +468,7 @@
    "id": "npc-trigger",
    "file": "no-npc-trigger",
    "kind": "disable",
+   "group": "interaction",
    "label": "Talk and pickpocket on the trigger",
    "help": "Aiming at a person's Talk or Pickpocket prompt, press that hand's trigger to talk or take from their pocket; the grip still opens doors, holds keyholes, takes loot and chokes, so it no longer talks or pickpockets by accident. Holding the grip at a keyhole now keeps the peek. Turn off to put talk and pickpocket back on Y and the grip.",
    "default": true
@@ -425,6 +477,7 @@
    "id": "palm-select",
    "file": "legacy-palm-select",
    "kind": "disable",
+   "group": "interaction",
    "label": "Palm picks loot and props",
    "help": "The hand picks what to grab, or which part of a body, by where your palm is, instead of the older nearest-object pick. Turn off for the older pick.",
    "default": true
@@ -433,6 +486,7 @@
    "id": "corpse-slip-release",
    "file": "legacy-corpse-lag-release",
    "kind": "disable",
+   "group": "interaction",
    "label": "Corpses slip instead of dropping",
    "help": "A body you carry slips back toward your hand when it snags on something instead of being dropped at once. Turn off to drop it the old way after a hard snag.",
    "default": true
@@ -441,6 +495,7 @@
    "id": "living-hold",
    "file": "no-living-hold",
    "kind": "disable",
+   "group": "interaction",
    "label": "Hold living guards and civilians",
    "help": "Grab a living guard or civilian: he stumbles and notices you, and a hard pull ragdolls him while you keep a limb. Chokes, takedowns and talking still take priority. Turn off to leave living people alone (the fist pull stays).",
    "default": true
@@ -449,6 +504,7 @@
    "id": "finger-surface",
    "file": "no-finger-surface",
    "kind": "disable",
+   "group": "hands",
    "label": "Fingers stop on surfaces",
    "help": "Your fingers rest on tables, shelves and paper instead of passing through them. Turn off to let them curl through.",
    "default": true
@@ -457,6 +513,7 @@
    "id": "corpse-carry",
    "file": "legacy-corpse-carry",
    "kind": "disable",
+   "group": "interaction",
    "label": "Torso hold carries a body",
    "help": "Holding a body by the torso for about half a second puts it on your shoulder (the game's carry); letting go drops it. Limbs, head and a quick grab still drag. Turn off to always drag.",
    "default": true
@@ -465,6 +522,7 @@
    "id": "finger-ease",
    "file": "legacy-finger-ease",
    "kind": "disable",
+   "group": "hands",
    "label": "Grip eases in",
    "help": "Your fingers ease into a grip over a moment instead of snapping shut. Turn off to snap straight to the grip pose.",
    "default": true
@@ -473,6 +531,7 @@
    "id": "hand-grenade-throw",
    "file": "no-hand-grenade-throw",
    "kind": "disable",
+   "group": "combat",
    "label": "Throw grenades by hand swing",
    "help": "A grenade leaves your left hand with the speed and direction of your swing. Turn off to throw it the game's normal way.",
    "default": true
@@ -481,6 +540,7 @@
    "id": "hand-mine-aim",
    "file": "no-hand-mine-aim",
    "kind": "disable",
+   "group": "combat",
    "label": "Place mines and razors by left-hand aim",
    "help": "Mines and spring razors are placed where your left hand points while the left trigger is held. Turn off to aim them with your head.",
    "default": true
@@ -489,6 +549,7 @@
    "id": "bink-theater",
    "file": "no-bink-theater",
    "kind": "disable",
+   "group": "interface",
    "label": "Pre-rendered videos show flat at once",
    "help": "Recorded videos go straight to the flat screen instead of a moment of black first. Turn off to wait the old way.",
    "default": true
@@ -497,6 +558,7 @@
    "id": "cutscene-skip-hold",
    "file": "no-cutscene-skip-hold",
    "kind": "disable",
+   "group": "interface",
    "label": "Hold A or X to skip a cutscene",
    "help": "Holding A or X for about 0.6 seconds skips a cutscene or video that can be skipped. Turn off for no skip shortcut.",
    "default": true
@@ -505,6 +567,7 @@
    "id": "letterbox-hide",
    "file": "no-letterbox-hide",
    "kind": "disable",
+   "group": "interface",
    "label": "No black bars in 3D cutscenes",
    "help": "Hides the black cinema bars the game draws in 3D cutscenes, in both eyes. Turn off to show them.",
    "default": true
@@ -513,6 +576,7 @@
    "id": "run-root-gate",
    "file": "no-run-root-gate",
    "kind": "disable",
+   "group": "hands",
    "label": "Sprint hand tracking repair",
    "help": "Keeps player motion separate from hand motion so the hands do not repeatedly lag and catch up during sprinting. Turn off to compare the previous tracking.",
    "default": true,
@@ -522,6 +586,7 @@
    "id": "alternate-upscalers",
    "file": "no-alternate-upscalers",
    "kind": "disable",
+   "group": "rendering",
    "label": "Selected AA in performance mode",
    "help": "Uses your selected FSR, DLSS or Game TAA mode while alternating eyes. Falls back to spatial AA if per-eye temporal ownership fails. Enabled by default.",
    "default": true,
@@ -531,47 +596,26 @@
    "id": "world-hand-depth",
    "file": "world-hand-depth",
    "kind": "enable",
+   "group": "experimental",
    "label": "Hand and prop depth repair (experimental)",
    "help": "Applies world depth to hands and carried props so nearer surfaces can hide them.",
    "default": true,
    "requires_dll_knob": "world-hand-depth"
   },
   {
-   "id": "native-temporal-census",
-   "file": "native-temporal-census",
-   "kind": "enable",
-   "label": "Capture graphics diagnostics",
-   "help": "Saves a short graphics trace for troubleshooting once gameplay is ready. Off by default; this does not enable DLSS.",
-   "default": false
-  },
-  {
    "id": "dual-wield",
    "file": "dual-wield",
    "kind": "enable",
+   "group": "experimental",
    "label": "Dual wield (experimental, headset test)",
    "help": "Either hand can hold the sword or the gun, grenade or power. Draw the sword over either shoulder and the gun from the hip with either hand. Hold X for the left hand's weapon wheel and A for the right hand's; push the right stick up to jump (hold it up to swim up or climb); B drinks a health elixir. The wheel is drawn at the hand that opened it; point at what you want.",
    "default": true
   },
   {
-   "id": "diagnostics",
-   "file": "diagnostics",
-   "kind": "enable",
-   "label": "Save diagnostic logs (for bug reports)",
-   "help": "Costs frame time and can cause hitches: turn on only to record a bug, then off again. Writes the mod's logs, traces and image captures to the artifacts folder (hundreds of MB per session). Off by default: nothing is recorded.",
-   "default": false
-  },
-  {
-   "id": "diagnostic-capture",
-   "file": "diagnostic-capture",
-   "kind": "enable",
-   "label": "Temporal/DLSS diagnostic capture",
-   "help": "Captures extra temporal anti-aliasing data for troubleshooting. Off by default; it costs performance.",
-   "default": false
-  },
-  {
    "id": "skip-intro",
    "file": "skip-intro",
    "kind": "enable",
+   "group": "interface",
    "label": "Skip the game intro movies",
    "help": "While the game starts, the launcher taps a key so the logo movies are skipped and you reach the title menu sooner. Applies to the next Launch VR. Untested on a headset: if the intro still plays, leave it off.",
    "default": true
@@ -580,6 +624,7 @@
    "id": "power-grip-cancel",
    "file": "no-power-grip-cancel",
    "kind": "disable",
+   "group": "combat",
    "label": "Grip cancels a power",
    "help": "Squeezing the grip while you aim a power (Blink, Far Reach, Displace...) cancels it instead of casting it.",
    "default": true
@@ -588,6 +633,7 @@
    "id": "teleport-fade",
    "file": "no-teleport-fade",
    "kind": "disable",
+   "group": "comfort",
    "label": "Fade on power teleports",
    "help": "A short fade when Displace swaps you or Foresight returns you to your body.",
    "default": true
@@ -596,6 +642,7 @@
    "id": "mine-throw-stick",
    "file": "no-mine-throw-stick",
    "kind": "disable",
+   "group": "combat",
    "label": "Thrown mines stick",
    "help": "Throwing a mine places it where it lands, as in the flat game. Off: a thrown mine drops like any held item.",
    "default": true
@@ -604,6 +651,7 @@
    "id": "mine-mode-hold",
    "file": "no-mine-mode-hold",
    "kind": "disable",
+   "group": "combat",
    "label": "Hold the trigger to switch a Hook Mine",
    "help": "Holding the trigger with a Hook Mine in hand switches it between lethal and non-lethal, as holding the use button does in the flat game. A short press still throws.",
    "default": true
@@ -612,9 +660,55 @@
    "id": "possession-view-move",
    "file": "no-possession-view-move",
    "kind": "disable",
+   "group": "comfort",
    "label": "Possession moves where you look",
    "help": "While possessing a creature or person, the left stick moves where you look and the right stick turns the host.",
    "default": true
+  },
+  {
+   "id": "diagnostics",
+   "file": "diagnostics",
+   "kind": "enable",
+   "group": "logs",
+   "label": "Save diagnostic logs (for bug reports)",
+   "help": "Costs frame time and can cause hitches: switch it on only to record a bug, then off again. This is the main switch: it records text logs, per-frame traces and image captures of what the headset was shown, and keeps a copy of each session in artifacts\\runs. Disk: hundreds of MB per session; one image capture is 8 MB or more.",
+   "default": false
+  },
+  {
+   "id": "frame-timing",
+   "file": "frame-timing",
+   "kind": "enable",
+   "group": "logs",
+   "label": "Frame timing only",
+   "help": "For 'my frame rate is low' reports: one line per frame in xr-frame-timing.csv (frame start, game and mod time, missed frames). Cost: too small to notice. Disk: about 12 MB at most; the file starts over every 20,000 frames. Save diagnostic logs records it too.",
+   "default": false
+  },
+  {
+   "id": "spacewarp-trace",
+   "file": "spacewarp-trace",
+   "kind": "enable",
+   "group": "logs",
+   "label": "Spacewarp trace",
+   "help": "For trembling hands, weapons or scenery with Spacewarp on: one line per real frame in sw-trace.csv (game clock, head and hand poses, generated frames). Cost: too small to notice. Disk: the file is never trimmed and reaches hundreds of MB over a few sessions, so delete the logs afterwards. Save diagnostic logs records it too.",
+   "default": false
+  },
+  {
+   "id": "native-temporal-census",
+   "file": "native-temporal-census",
+   "kind": "enable",
+   "group": "logs",
+   "label": "Anti-aliasing trace",
+   "help": "For picture problems (blur, ghosting, shimmer): one short trace of the game's anti-aliasing pass once gameplay is ready. Cost: a brief hitch when it is taken. Disk: small text files. Saved only while Save diagnostic logs is also on. It does not turn DLSS on.",
+   "default": false
+  },
+  {
+   "id": "diagnostic-capture",
+   "file": "diagnostic-capture",
+   "kind": "enable",
+   "group": "logs",
+   "label": "Anti-aliasing and DLSS capture",
+   "help": "Adds the anti-aliasing and DLSS inputs (depth, motion, metadata) to the captures, for picture problems a developer asked you to record. Cost: lower frame rate the whole time it is on. Disk: more capture files each session. Leave it off otherwise.",
+   "default": false
   }
  ]
 }

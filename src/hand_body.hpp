@@ -19,6 +19,7 @@
 #include "arm_ik.hpp"
 #include "hand_body_commands.hpp"
 #include "hand_body_lifecycle.hpp"
+#include "hand_compound.hpp"
 #include "hand_servo.hpp"
 #include "tracked_pose.hpp"
 #include <array>
@@ -103,7 +104,9 @@ struct HandDriveConfig {
 // The native velocity guard (hand_body_native.hpp) refuses anything above these; the drive stays under them.
 inline constexpr double kHandWriteMaxSpeed=10.5,kHandWriteMaxSpin=20.5;
 // The raw read-back of a body (record +0x30 translation; hknpMotion +0x40 velocity, +0x50 spin). Unfiltered: the manager judges garbage.
-struct BodyMotion {Vec3 position{},velocity{},spin{};};
+// Compound hand body: basis (record columns) and com (motion +0x00) are set, velocity is the COM's and spin is in WORLD space. The sphere
+// path leaves basis empty and spin as native_motion_raw reads it (motion +0x50, the motion's local frame).
+struct BodyMotion {Vec3 position{},velocity{},spin{};std::optional<std::array<Vec3,3>> basis{};Vec3 com{};};
 // yield: an authored animation owns the arm, the clamp yields (carry, physical hold), or tracking is lost: the body holds where it is.
 // target_free: the hand clamp's last palm cast found the target free (the snap and every create need it). player_root / locomotion: for
 // player_drift_um (the player's root moving with no locomotion input while this hand's body is pressed into the capsule).
@@ -113,14 +116,16 @@ struct BodyMotion {Vec3 position{},velocity{},spin{};};
 // it: a recreated body would be born inside the held prop or limb with the R1 default word (its layer back in the mask).
 struct DriveInput {unsigned side{};WorldTrackedPose target{};double held_kg{};double now{};bool yield{};
                    bool target_free{};std::optional<Vec3> player_root{};bool locomotion{};bool holding{};bool hold_snap_ok{};
-                   bool root_feedforward_gate{};Vec3 player_velocity{};double target_time_s{std::numeric_limits<double>::quiet_NaN()};};   // target_time_s (v613 item 6): QPC seconds the target was published; Fix B: the player's horizontal velocity (m/s), the servo's feedforward: the target rides on the player
+                   bool root_feedforward_gate{};Vec3 player_velocity{};double target_time_s{std::numeric_limits<double>::quiet_NaN()};
+                   Vec3 target_velocity{},target_spin{},target_accel{},target_spin_accel{};bool glide{};};   // phase 2, compound only: the target's own velocity and world spin (feed-forward: no steady lag in free air); glide: separated, driven stiffer   // target_time_s (v613 item 6): QPC seconds the target was published; Fix B: the player's horizontal velocity (m/s), the servo's feedforward: the target rides on the player
 struct DriveStatus {double gap_m{};double speed{},feedforward_mps{};bool root_gate{};bool capped{},contact_now{};std::uint64_t contact_frames{},snaps{},cost_us{},cost_max_us{},player_drift_um{};
                     double dt_s{};std::uint64_t drives{},drive_writes{},yields{},skipped{},snap_requests{},snap_blocked{},garbage{},second_drives{},root_jumps{},pressed_ticks{};
                     // fix round 1: thread CPU time of this side's drive (QueryThreadCycleTime; 0 when unavailable), and the positive control for
                     // the drift proof: ticks where the root moved under locomotion input, and the largest such root travel in one locomotion window
                     std::uint64_t cpu_us{},cpu_max_us{},root_moved_ticks{},root_travel_um{};
                     std::uint64_t held_ticks{},discontinuities{},stuck_releases{};
-                    std::uint64_t wild_motion{},wild_speed_mmps{},wild_spin_mrads{};};   // v1240: finite oversized read-backs retired (not latched); the largest speed / spin seen (x1000)   // B16: drive ticks while holding (snaps suppressed unless a native hold's object is free, P2-1)
+                    std::uint64_t wild_motion{},wild_speed_mmps{},wild_spin_mrads{};
+                    std::uint64_t angular_writes{},torque_capped{};double angle_rad{};};   // compound hand body: ticks whose write carried the angular drive, those torque-capped, the last orientation error   // v1240: finite oversized read-backs retired (not latched); the largest speed / spin seen (x1000)   // B16: drive ticks while holding (snaps suppressed unless a native hold's object is free, P2-1)
 // Fix round 1 (proof d, controller ruling): per-tick drive cost (both hands summed) as wall time (QPC) and thread CPU time, a fixed wall
 // histogram, the ticks over budget, and the phase split of the slowest tick (read-back, servo, write, the rest). hist edges in us:
 // [0,10) [10,20) [20,50) [50,100) [100,150) [150,200) [200,300) [300,500) [500,1000) [1000,inf).
@@ -274,18 +279,22 @@ struct HandBodyStatus {
 // The last read-back pose for the render thread: the dispatcher publishes with try_lock (never waits), readers copy under the lock.
 class HandBodyPoseSlot {
 public:
-    bool publish(const std::optional<WorldTrackedPose>& pose) {
+    bool publish(const std::optional<WorldTrackedPose>& pose,bool oriented=false,std::optional<Vec3> velocity=std::nullopt) {
+        const double t=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
         std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
         if(!lock.owns_lock()) {skipped_.fetch_add(1,std::memory_order_relaxed);return false;}
-        pose_=pose;++seq_;return true;
+        pose_=pose;++seq_;time_=t;oriented_=pose && oriented;velocity_=pose?velocity:std::nullopt;return true;
     }
+    // Phase 2: the pose, its serial, the steady-clock second it was read back, and whether its basis is the body's own (a compound) or the identity (a sphere).
+    struct Timed {std::optional<WorldTrackedPose> pose;std::uint64_t seq{};double time{};bool oriented{};std::optional<Vec3> velocity;};   // v1645: the body origin's own velocity (compound)
+    Timed read_timed() const {std::lock_guard<std::mutex> lock(mutex_);return {pose_,seq_,time_,oriented_,velocity_};}
     std::optional<WorldTrackedPose> read() const {std::lock_guard<std::mutex> lock(mutex_);return pose_;}
     // B15: the pose with its publication serial (bumps on every accepted publish, one per game frame while the body is alive): the render
     // thread judges a stale pose (unchanged for more than two displayed frames) from it.
     std::pair<std::optional<WorldTrackedPose>,std::uint64_t> read_stamped() const {std::lock_guard<std::mutex> lock(mutex_);return {pose_,seq_};}
     std::uint64_t skipped() const {return skipped_.load(std::memory_order_relaxed);}
 private:
-    mutable std::mutex mutex_;std::optional<WorldTrackedPose> pose_;std::uint64_t seq_{};std::atomic<std::uint64_t> skipped_{};
+    mutable std::mutex mutex_;std::optional<WorldTrackedPose> pose_;std::uint64_t seq_{};double time_{};bool oriented_{};std::optional<Vec3> velocity_;std::atomic<std::uint64_t> skipped_{};
 };
 
 class HandBody {
@@ -374,6 +383,7 @@ public:
     std::optional<WorldTrackedPose> pose(unsigned side) const {return side<sides?poses_[side].read():std::nullopt;}
     std::pair<std::optional<WorldTrackedPose>,std::uint64_t> pose_stamped(unsigned side) const {
         return side<sides?poses_[side].read_stamped():std::pair<std::optional<WorldTrackedPose>,std::uint64_t>{std::nullopt,0};}
+    HandBodyPoseSlot::Timed pose_timed(unsigned side) const {return side<sides?poses_[side].read_timed():HandBodyPoseSlot::Timed{};}
     // Dispatcher thread only. Refused (counted) unless the lifecycle allows writes to this body in this world and load generation, physics
     // is idle and the record names the body's own full handle.
     // Called outside the dispatcher's G1 tick, or from inside service() (an engine callback): refused and counted.
@@ -393,7 +403,7 @@ public:
         std::uint32_t word{};std::memcpy(&word,record.bytes.data()+0xc,sizeof word);
         const bool velocity_record=type==9 && record.size==0x30,filter_record=type==0x1a && record.size==0x20;
         if(!velocity_record && !filter_record) {count(side,&Counters::refused_writes);return false;}
-        if(filter_record && !hand_filter_word_allowed(word)) {count(side,&Counters::filter_refused);count(side,&Counters::refused_writes);return false;}
+        if(filter_record && !(hand_filter_word_allowed(word) || (compound_ && hand_compound::filter_allowed(word)))) {count(side,&Counters::filter_refused);count(side,&Counters::refused_writes);return false;}
         std::uintptr_t world{};
         try {world=engine_.world?engine_.world():0;} catch(...) {world=0;}
         bool busy=true;
@@ -515,15 +525,39 @@ public:
         Vec3 linear{},angular{};bool yielded=in.yield || !hand_servo_detail::finite_pose(in.target);
         if(yielded) {s.servo={};s.wedged_s=0;count(side,&Counters::yields);c.capped.store(false,std::memory_order_relaxed);}
         else {
-            WorldTrackedPose body;body.position=m->position;body.basis=in.target.basis;   // a sphere: no orientation to servo, the spin only brakes
+            WorldTrackedPose body;body.position=m->position;body.basis=m->basis?*m->basis:in.target.basis;   // a sphere: no orientation to servo, the spin only brakes
+            // compound: the servo aims the body ORIGIN, the read-back velocity is the COM's (r = com - origin)
+            const Vec3 r=m->basis?m->com-m->position:Vec3{},v_origin=m->basis?hand_compound::origin_velocity(m->velocity,m->spin,r):m->velocity;
             // B16 fix round 2: while holding, the stuck timer never runs (target_blocked resets it) and no snap is asked for; the rules resume once
             // the hold ends. Final review P2-1: a native hold whose object is free snaps a stuck hand like an empty one (hold_snap_ok)
             const bool hold_waits=in.holding && !in.hold_snap_ok;
-            const auto out=servo_step(s.servo,in.target,body,m->velocity,m->spin,in.held_kg,dt,std::numeric_limits<double>::quiet_NaN(),servo_cfg_,tuning_,!in.target_free || hold_waits,kDefaultHeldLever,in.player_velocity,
+            const auto out=servo_step(s.servo,in.target,body,v_origin,m->spin,in.held_kg,dt,std::numeric_limits<double>::quiet_NaN(),servo_cfg_,tuning_,!in.target_free || hold_waits,kDefaultHeldLever,in.player_velocity,
                 std::isfinite(in.target_time_s)&&std::isfinite(in.now)?in.now-in.target_time_s:std::numeric_limits<double>::quiet_NaN(),in.root_feedforward_gate?in.player_root:std::nullopt);
             c.feedforward_mps.store(length(s.servo.prev_ff),std::memory_order_relaxed);c.root_gate.store(s.servo.root_gate,std::memory_order_relaxed);
             c.capped.store(out.capped,std::memory_order_relaxed);
             if(out.valid) {linear=out.linear;angular=out.angular;}   // invalid (a gap past max_gap, a bad target): hold, and the far gap snaps
+            if(m->basis && out.valid && compound_linear_) {   // phase 2 (the drawn hand IS this body): the PlayerLink law with the target's own velocity
+                // and spin fed forward (B9's servo lags 0.11 m at 2 m/s in free air: fine for a body drawn only in contact, not for one drawn always).
+                // The target is carried to now by its age. The servo above still runs for its snap / stuck bookkeeping; its velocity is replaced.
+                // The velocity this tick writes holds until the next one: the target's at the middle of that interval (its velocity is the last render
+                // frame's, half a frame old; the next interval is taken as long as the last one).
+                WorldTrackedPose aim=in.target;
+                const auto ok=[](Vec3 v) {return finite(v)?v:Vec3{};};
+                const Vec3 tv=ok(in.target_velocity),ta=ok(in.target_accel),ts=ok(in.target_spin),tsa=ok(in.target_spin_accel);
+                const double age=std::isfinite(in.target_time_s) && std::isfinite(in.now)?std::clamp(in.now-in.target_time_s,0.,.05):0.;
+                const double ahead=std::min(age+.5/90+.5*std::min(dt,tuning_.dt_max),.06);
+                aim.position=aim.position+tv*age+ta*(.5*age*age);
+                const auto d=hand_compound::drive_step(aim,tv+ta*ahead,body,m->com,m->velocity,m->spin,dt,in.glide?glide_cfg_:angular_cfg_,in.held_kg,ts+tsa*ahead);
+                c.angle_rad.store(d.angle,std::memory_order_relaxed);
+                if(d.valid) {linear=d.linear;angular=d.angular;count(side,&Counters::angular_writes);if(d.torque_capped) count(side,&Counters::torque_capped);
+                             c.capped.store(d.force_capped,std::memory_order_relaxed);}
+                else linear=hand_compound::com_velocity(linear,angular,r);
+            } else if(m->basis && out.valid) {   // compound: the critically damped, torque-capped angular drive replaces the servo's spin; the write is the COM's velocity
+                const auto a=hand_compound::angular_step(in.target,body,m->spin,dt,angular_cfg_);
+                c.angle_rad.store(a.angle,std::memory_order_relaxed);
+                if(a.valid) {angular=a.angular;count(side,&Counters::angular_writes);if(a.torque_capped) count(side,&Counters::torque_capped);}
+                linear=hand_compound::com_velocity(linear,angular,r);
+            }
             if(in.holding) count(side,&Counters::held_ticks);
             // A wedged body (headset v638: a hand stuck on a table or a corpse): the servo never asks for a snap while the target is blocked, and a
             // snap needs a free palm, so a body pinned away from a target that stays inside geometry used to stay for good. Past stuck_release_s it
@@ -554,7 +588,12 @@ public:
         s.has_cmd=!yielded;
         s.woken=true;count(side,&Counters::writes);count(side,&Counters::drive_writes);
     }
-    void set_stuck_release_s(double seconds) {drive_cfg_.stuck_release_s=seconds;}   // build/legacy-hand-stuck: 0 restores the old never-release rule
+    void set_stuck_release_s(double seconds) {drive_cfg_.stuck_release_s=seconds;}
+    // build/hand-body-compound: bodies are compounds created with hand_compound::pair_filter (hand x hand), read back with basis and COM, and
+    // driven with the angular drive. Before the first service() only (install); the sphere path is the default.
+    void set_compound(bool on) {compound_=on;for(unsigned side=0;side<sides;++side) reset_filter(side);}
+    void set_compound_linear(bool on) {compound_linear_=on;}
+    bool compound() const {return compound_;}   // build/legacy-hand-stuck: 0 restores the old never-release rule
     DriveStatus drive_status(unsigned side) const {
         DriveStatus d;if(side>=sides) return d;
         const auto& c=counters_[side];
@@ -564,6 +603,7 @@ public:
         d.snap_requests=c.snap_requests.load();d.snap_blocked=c.snap_blocked.load();d.garbage=c.garbage.load();d.second_drives=c.second_drives.load();d.root_jumps=c.root_jumps.load();d.pressed_ticks=c.pressed_ticks.load();
         d.cpu_us=c.cpu_us.load();d.cpu_max_us=c.cpu_max_us.load();d.root_moved_ticks=c.root_moved_ticks.load();d.root_travel_um=c.root_travel_um.load();d.held_ticks=c.held_ticks.load();d.discontinuities=c.discontinuities.load();d.stuck_releases=c.stuck_releases.load();
         d.wild_motion=c.wild_motion.load();d.wild_speed_mmps=c.wild_speed_mmps.load();d.wild_spin_mrads=c.wild_spin_mrads.load();
+        d.angular_writes=c.angular_writes.load();d.torque_capped=c.torque_capped.load();d.angle_rad=c.angle_rad.load();
         return d;
     }
     // The largest drive cost of one tick, both hands summed (proof (d): <= 200 us), and the last tick's sum.
@@ -608,8 +648,8 @@ private:
         std::atomic<std::uint32_t> filter{R1Recipe::filter};   // B16: the body's filter word as last written (the R1 default from each creation)
         std::atomic<std::uint64_t> contact_frames{},snaps{},cost_us{},cost_max_us{},player_drift_um{},drives{},drive_writes{},yields{},skipped{},
             snap_requests{},snap_blocked{},garbage{},second_drives{},root_jumps{},pressed_ticks{},cpu_us{},cpu_max_us{},root_moved_ticks{},root_travel_um{},held_ticks{},discontinuities{},stuck_releases{},
-            wild_motion{},wild_speed_mmps{},wild_spin_mrads{};
-        std::atomic<double> gap_m{},speed{},dt_s{},feedforward_mps{};std::atomic<bool> capped{},contact_now{},root_gate{};std::atomic<std::uint64_t> contact_ms{};
+            wild_motion{},wild_speed_mmps{},wild_spin_mrads{},angular_writes{},torque_capped{};
+        std::atomic<double> gap_m{},speed{},dt_s{},feedforward_mps{},angle_rad{};std::atomic<bool> capped{},contact_now{},root_gate{};std::atomic<std::uint64_t> contact_ms{};
         std::atomic<int> state{};std::atomic<std::uint32_t> handle{};
     };
     struct TickGuard {
@@ -768,18 +808,22 @@ private:
         }
     }
     void finish(unsigned side) {Side& s=side_[side];life_.destroyed(side);s.handle=0;s.attempts=0;s.pending_destroy=false;reset_filter(side);reset_drive(side);}
-    void reset_filter(unsigned side) {side_[side].filter=R1Recipe::filter;side_[side].filter_misses=0;counters_[side].filter.store(R1Recipe::filter,std::memory_order_release);}
+    void reset_filter(unsigned side) {side_[side].filter=create_filter();side_[side].filter_misses=0;counters_[side].filter.store(create_filter(),std::memory_order_release);}
     // DeepSeek P3: the manager forgets a body that may still exist (abandoned with its world, a destroy it could not confirm): if that body carried a
     // stripped word, say so (status filter_stranded) instead of letting the status read the default.
-    void note_filter_unconfirmed(unsigned side) {if(side_[side].filter!=R1Recipe::filter) count(side,&Counters::filter_stranded);}
+    void note_filter_unconfirmed(unsigned side) {if(side_[side].filter!=create_filter()) count(side,&Counters::filter_stranded);}
     void reset_drive(unsigned side) {
         Side& s=side_[side];s.servo={};s.last_drive_s=std::numeric_limits<double>::quiet_NaN();s.snap_pending=false;s.has_cmd=false;s.press_root.reset();s.last_root.reset();s.loco_start.reset();s.loco_last.reset();s.unreadable_motion=0;s.short_streak=0;s.wedged_s=0;counters_[side].contact_now.store(false,std::memory_order_relaxed);
     }
     void readback(unsigned side,std::uintptr_t world) {
         const Side& s=side_[side];
         if(s.pending_destroy || life_.state(side)!=BodyState::ready || !life_.can_write(side,world,s.handle) || latched_) {publish_pose(side,std::nullopt);return;}
-        std::optional<Vec3> p;
-        try {p=engine_.position?engine_.position(side,s.handle):std::nullopt;}
+        std::optional<Vec3> p,vel;std::optional<std::array<Vec3,3>> basis;
+        try {
+            if(compound_ && engine_.motion) {const auto m=engine_.motion(side,s.handle);if(m) {p=m->position;basis=m->basis;
+                if(m->basis) vel=hand_compound::origin_velocity(m->velocity,m->spin,m->com-m->position);}}   // phase 2: the compound's own orientation is drawn
+            else p=engine_.position?engine_.position(side,s.handle):std::nullopt;
+        }
         catch(const HandBodyUnreadable&) {return;}   // keep the last pose for one unreadable tick
         catch(const HandBodyEngineFault& f) {latch(side,f.what(),true);publish_pose(side,std::nullopt);return;}
         if(!p) {   // the record no longer holds our body in this world: gone without us (no engine call)
@@ -789,7 +833,9 @@ private:
             count(side,&Counters::garbage);latch(side,"read-back garbage (position)",true);publish_pose(side,std::nullopt);return;
         }
         WorldTrackedPose pose;pose.position=*p;pose.basis={Vec3{1,0,0},Vec3{0,1,0},Vec3{0,0,1}};   // a sphere: the position is the pose
-        publish_pose(side,pose);
+        const bool oriented=basis && hand_servo_detail::finite_pose(WorldTrackedPose{*p,*basis});
+        if(oriented) pose.basis=*basis;
+        poses_[side].publish(pose,oriented,vel && finite(*vel)?vel:std::nullopt);
     }
     void publish_pose(unsigned side,const std::optional<WorldTrackedPose>& pose) {poses_[side].publish(pose);}
     void publish_state(unsigned side) {
@@ -800,6 +846,9 @@ private:
     HandBodyLifecycle life_;std::array<Side,sides> side_{};std::array<Counters,sides> counters_{};std::array<HandBodyPoseSlot,sides> poses_{};
     std::atomic<bool> ticking_{};bool latched_{};std::atomic<bool> latched_flag_{},shutdown_{};
     HandServoConfig servo_cfg_{};GrabTuning tuning_{};HandDriveConfig drive_cfg_{};
+    bool compound_{};hand_compound::DriveConfig angular_cfg_{},glide_cfg_{hand_compound::glide_config()};   // build/hand-body-compound (set before the first body; never changes after)
+    bool compound_linear_{true};   // phase 2: the compound's linear drive is the feed-forward PlayerLink law (build/legacy-compound-servo: B9's servo)
+    std::uint32_t create_filter() const {return compound_?hand_compound::pair_filter:R1Recipe::filter;}
     std::uint64_t tick_index_{},tick_drive_cost_us_{},tick_cpu_us_{},tick_read_us_{},tick_servo_us_{},tick_write_us_{};bool tick_drove_{};
     std::atomic<std::uint64_t> drive_cost_max_us_{},drive_cost_us_{},cpu_tick_max_us_{},timing_ticks_{},over_wall_{},over_cpu_{};
     std::array<std::atomic<std::uint64_t>,kDriveHistEdgesUs.size()+1> hist_{};std::array<std::atomic<std::uint64_t>,6> slow_{};std::atomic<bool> cpu_failed_{};

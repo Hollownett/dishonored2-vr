@@ -74,5 +74,14 @@ int main(){
     {c.reset();HwcSide dw[2]={forearmed({-.3,0,.5},{.3,0,.5},{0,0,0}),blade({0,-.3,.535},{0,.3,.535})};
      dw[1].part[0]={{.08,0,0},{.08,0,0},.045};
      r=c.update(dw,.01);assert(r.forearm&&near(r.depth,.03)&&near(length(r.correction[0]),0)&&near(length(r.correction[1]),.03));}
+    // 2026-12-05 solid: a blade is stopped by the other forearm even when one frame carries it right through (swept), and a deep one is pushed out (cap 12 cm)
+    {HandWeaponContact c2;HwcSide fa=forearmed({-.3,0,0},{.3,0,0},{9,9,9});
+     const double dt=1./90;                                 // 12 m/s = 13 cm a frame; the blade (r 2 cm) starts 7 cm above, ends 6 cm below the forearm axis (r 4.5 cm)
+     HwcSide b=blade({0,-.3,.07},{0,.3,.07},{0,0,-12});HwcSide in0[2]={fa,b};c2.update_solid(in0,dt);
+     b=blade({0,-.3,-.06},{0,.3,-.06},{0,0,-12});HwcSide in1[2]={fa,b};auto q=c2.update_solid(in1,dt);
+     assert(q.contact && q.correction[1].z>.1 && length(q.correction[0])<1e-9);   // pushed back up to the entry side: 12 cm (the cap)
+     // a slow deep blade in the forearm: no sweep, the current normal, 12 cm cap instead of 5
+     HandWeaponContact d;HwcSide deep=blade({0,-.3,.01},{0,.3,.01});HwcSide in2[2]={fa,deep};auto w=d.update_solid(in2,dt);
+     assert(w.contact && near(length(w.correction[1]),.055,1e-3));}
     std::puts("PASS");
 }

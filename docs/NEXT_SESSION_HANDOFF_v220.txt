@@ -203,7 +203,7 @@ Discover the actual native page/widget/font/art resources and their lifetimes. R
 7. DISHONORED 1 VR REFERENCE — ADOPT ITS BEHAVIOR, NOT ITS ABI
 
 The user explicitly requests the D1 VR approach or a substantial improvement with equivalent reliable behavior.
-Primary repository: https://github.com/VR-Stereo-Hub/Dishonored-VR
+Primary repository: 
 Previously inspected revision: b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec
 Read relevant pinned files, and inspect newer changes when useful:
 - src/game/dishonored/physical_pickup.cpp

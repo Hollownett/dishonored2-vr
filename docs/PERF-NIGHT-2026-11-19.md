@@ -131,7 +131,7 @@ A/B (two rounds of v1393/v1396 at 0.5x and 1.0x) did not run: from 03:01 Steam s
   the game's own hot passes (live check L2 in that doc).
 - NVIDIA VRS (plan 2A.5) needs the NVAPI SDK (a download: ask first).
 - Static shadow cache: run the live checks C1-C8 in `docs/STATIC-SHADOW-CACHE.md` before enabling anything.
-- Performance mode (`docs/PERFORMANCE-MODE-AFW-COMPARISON.md`): its rebuild costs 2.04 ms GPU at 2246x2419, ~2.8x Dying Light
+- Performance mode (`docs/PERFORMANCE-MODE-AFW-COMPARISON.md`): its rebuild costs 2.04 ms GPU at 2246x2419, ~2.8x that port
   VR's per output pixel, so the single view nets only ~0.34 ms GPU here. It pays only on GPU-bound PCs, and only after the warp is
   cut to ~1 ms. Top changes: per-stage GPU timing and cheaper warp stages; exact motion for held items (the root of the v1320-v1327
   crossbow doubling); an edge ring for hand/weapon outlines; a general stale-surface test; the lens-mask stamp in that mode (it

@@ -1,7 +1,7 @@
-# Metro Exodus VR 0.9.0: rendering-performance techniques vs ours (2026-11-08)
+# a shipped VR port: rendering-performance techniques vs ours (2026-11-08)
 
-Source: static strings of `MetroExodusVR/versions/0.9.0/MetroExodusVR.dll` (10.8 MB) in
-`Downloads/MetroExodusVR-0.9.0 (1)`: the option help texts, config validation messages, log formats and the
+Source: static strings of the DLL of that VR port (10.8 MB) in
+`a local copy of that VR port`: the option help texts, config validation messages, log formats and the
 embedded HLSL comments. Nothing was run or injected. No code is reused, only the techniques they name. Their
 own design doc (`docs/AER_PLAN.md`) is referenced in the shader comments, but it is not in the package.
 

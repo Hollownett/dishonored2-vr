@@ -41,8 +41,8 @@ Nothing here is evidence about headset visual quality.
    correct TAA, but the left eye's history is offset by the full stereo disparity.** The variance clamp mostly
    rejects that history. The left eye is then left with raw jittered samples, which crawl and shimmer, and
    with ghost fringes wherever the clamp lets mismatched history through.
-   EternalVR measured the same failure in DOOM Eternal: a ghost coefficient of 0.206 with shared history and
-   0.029 per eye ([stereo-temporal.md §7][evr-taa]).
+   the id Tech reference measured the same failure in DOOM Eternal: a ghost coefficient of 0.206 with shared history and
+   0.029 per eye (stereo-temporal.md §7).
    **Cheap confirmation:** the user closes each eye in turn. The prediction is that the left eye shows clearly
    more shimmer and fringing than the right.
 5. **Motion vectors and previous matrices look per eye [static + inferred].** Setup rolls the previous
@@ -56,7 +56,7 @@ Nothing here is evidence about headset visual quality.
    overwrites the projection in the Setup hook, so it is **unverified** whether the engine's jitter survives
    that override. Without jitter, TAA only blurs. With jitter but no usable history, the image crawls
    ("AA not working").
-   The frame counter is per frame, so both eyes should get the same jitter phase. EternalVR's alternate-phase
+   The frame counter is per frame, so both eyes should get the same jitter phase. the id Tech reference's alternate-phase
    problem should not apply here [inferred].
 7. **Other temporal state [inferred].** Auto exposure (`r_skipAutoExposureTemporalAdapatation`) probably
    adapts once per view, so it steps twice per frame. Camera motion blur uses previous matrices. SSAO is
@@ -106,7 +106,7 @@ executable.
 
 ## 3. How comparable mods handle temporal effects
 
-- **EternalVR** (DOOM Eternal, sequential "Route S") [public, [stereo-temporal.md][evr-taa]]. Every TAA, exposure
+- **the id Tech reference** (DOOM Eternal, sequential "Route S") public, [stereo-temporal.md]. Every TAA, exposure
   and anti-ghosting image was picked by backend-frame parity, which cross-fed the eyes. Their fix:
   - allocate a second accumulation pair for the right eye through the engine's own slot builder;
   - detour the two selector leaf functions;
@@ -116,13 +116,13 @@ executable.
   - fail closed to a no-TAA cvar set.
 
   Measured ghosting went from 0.206 to 0.029 per eye; the cost was about 0.09 ms per eye. This is the closest
-  model for D2. Their earlier light-tile finding ([stereo-bin-tiles.md][evr-tiles]) is already used here.
-- **UEVR** [public, local `praydog--UEVR` @4ee5c6b]. Native stereo uses UE's own per-view `FSceneViewState`,
+  model for D2. Their earlier light-tile finding (stereo-bin-tiles.md) is already used here.
+- **Unreal-engine injectors** [public]. Native stereo uses UE's own per-view `FSceneViewState`,
   which holds the TAA history, previous matrices and eye adaptation. Its "ghosting fix" for AFR swaps in the
   other eye's scene state on alternate frames (`FFakeStereoRenderingHook.cpp` ~3180). It forces
   `r.DefaultFeature.MotionBlur 0` under AFR (`VR.cpp` ~1578).
-  ([repo](https://github.com/praydog/UEVR))
-- **REFramework VR** [public, [VR.cpp][ref]]. `disable_bad_effects` forces TAA to NONE when "force AA
+ 
+- **A generic injector's VR layer** [public]. `disable_bad_effects` forces TAA to NONE when "force AA
   settings" is on, and it disables lens distortion and lens flares. `fix_temporal_effects` keeps
   `old_view_projection_matrix` per eye under AFR. The post-effect distortion type is switched around the
   post-effect layer "to fix TAA".
@@ -150,7 +150,7 @@ executable.
 - Set `r_skipCameraMotionBlur 1`, `r_skipDOF 1`, `r_DofUseFringing 0` and `rs_enable 0`.
 - Lower `r_TAAAmount`: test 0, 5 and 10 on the user's machine.
 - Set `image_anisotropy 16`. Make `r_skipLensFlares 1` optional.
-- Write through the engine's cvar setter, as EternalVR does with `idCVar::SetString`. The D2 setter is **not
+- Write through the engine's cvar setter, as the id Tech reference does with `idCVar::SetString`. The D2 setter is **not
   yet located**; find it from a console-command path. Until then, use cache writes with compare/exchange and
   restore, as `--skip-temporal-aa` already does. Raw cache writes are only proven for the Setup-copied cvars
   in bold.
@@ -165,7 +165,7 @@ artifacts.
 - (b) Copy each eye's CS `b1` and log `cb_projectionmatrix[2][0..1]`, `cb_jittervectors` and the previous
   view-projection per eye. This shows whether jitter survives the Setup override and whether previous matrices
   are per eye.
-- (c) Measure a per-eye temporal-variance or ghost metric over N static frames, like EternalVR's
+- (c) Measure a per-eye temporal-variance or ghost metric over N static frames, like the id Tech reference's
   `ghost_coeff`. Also do the user's one-eye check.
 
 **P2. Stable fallback now: TAA off with the jitter off (about 1 day, low risk).**
@@ -201,7 +201,7 @@ headset judgment.
 **P4. Optional, high effort: per-eye FSR 3 or native-AA at the TAA dispatch.** Use one context per eye, fed
 from Luma's bindings (motion vectors t1, colour t2, depth, jitter from b1). This lets the scene render below
 100% scale for headroom on the RX 9070 XT. It reuses Luma's deferred-context split
-and EternalVR's twin pattern. Do it only after P3, because it inherits all of P3's eye bookkeeping.
+and the id Tech reference's twin pattern. Do it only after P3, because it inherits all of P3's eye bookkeeping.
 
 **Monitor:** brightness differences between the eyes (shared exposure adaptation), and dithered materials
 that rely on TAA (`r_skipInsideBodyDithering`).
@@ -209,6 +209,3 @@ that rely on TAA (`r_skipInsideBodyDithering`).
 [luma]: https://github.com/Filoppi/Luma-Framework/blob/5d7ee5470d8f09e27dfe529a386af46d8c6f8e33/Source/Games/Dishonored%202/main.cpp
 [gist]: https://gist.github.com/fakuivan/8910a208fc88f831f06b047d0955e4fe
 [helix]: https://helixmod.blogspot.com/2018/03/dishonored-2-dx11.html
-[evr-taa]: https://github.com/ArcadaLabs-Jason/EternalVR/blob/2c6b6389459617dae52b41399172281880bdf824/docs/rig-findings/stereo-temporal.md
-[evr-tiles]: https://github.com/ArcadaLabs-Jason/EternalVR/blob/2c6b6389459617dae52b41399172281880bdf824/docs/rig-findings/stereo-bin-tiles.md
-[ref]: https://github.com/praydog/REFramework/blob/master/src/mods/VR.cpp

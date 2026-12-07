@@ -16,7 +16,7 @@ static class Program
         // ApplicationConfiguration.Initialize() minus EnableVisualStyles (app.manifest enables Common Controls 6 instead; see there).
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.SetCompatibleTextRenderingDefault(false);
-        // Review flags: --page play|settings|tools|controls, --screenshot <png> (PrintWindow of the client area, window shown without activation), --exit, --no-art.
+        // Review flags: --page play|settings|features|logs|tools|controls, --size <w>x<h> (client size, logical px), --tab <settings tab>, --find <search text>, --screenshot <png> (PrintWindow of the client area, window shown without activation), --exit, --no-art.
         string? Flag(string name) { int i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : null; }
         // --game d2|doto: the game the headless/CLI paths act on (default Dishonored 2). --game doto starts on the Outsider page; --launch presses
         // Launch VR on that game's page once the window is up (automation).
@@ -81,7 +81,7 @@ static class Program
         var root = Env.FindRoot(args);
         var env = root != null ? new Env(root) : new Env(Path.GetFullPath(Flag("--home") ?? ModHome.Dir)) { Standalone = true };
         var dotoEnv = new Env(Path.GetFullPath(Flag("--doto-home") ?? ModHome.DotoDir)) { Standalone = true, Profile = GameProfile.Doto };
-        int startPage = Math.Max(0, Array.IndexOf(new[] { "play", "outsider", "settings", "tools", "controls", "updates" }, (Flag("--page") ?? (profile.IsD2 ? "play" : "outsider")).ToLowerInvariant()));
+        int startPage = Math.Max(0, Array.IndexOf(new[] { "play", "outsider", "settings", "tools", "controls", "updates", "logs", "features" }, (Flag("--page") ?? (profile.IsD2 ? "play" : "outsider")).ToLowerInvariant()));
         // Two launcher windows would each press Launch VR and start the game twice. Review runs (--screenshot/--exit) may coexist.
         using var single = new Mutex(true, @"Local\DishonoredVR-Launcher", out var firstLauncher);
         // A launcher restarted by its own update waits for the old one to exit.
@@ -95,7 +95,8 @@ static class Program
             return 0;
         }
         Application.Run(new MainForm(env, startPage, Flag("--screenshot"), args.Contains("--exit"), args.Contains("--no-art"), Flag("--guide-page"), Flag("--guide-character"))
-        { DotoEnv = dotoEnv, DotoHomeGiven = Flag("--doto-home") != null, AutoLaunch = args.Contains("--launch") ? profile : null });
+        { DotoEnv = dotoEnv, DotoHomeGiven = Flag("--doto-home") != null, AutoLaunch = args.Contains("--launch") ? profile : null,
+          ReviewSize = Flag("--size"), ReviewTab = Flag("--tab"), ReviewFind = Flag("--find") });
         return 0;
     }
 }
@@ -104,13 +105,13 @@ sealed class MainForm : Form
 {
     readonly Env env;
     readonly string? shotFile; readonly bool exitAfterShot, noArt;
-    // Page indexes (--page names: play, outsider, settings, tools, controls, updates).
-    const int PPlay = 0, POutsider = 1, PSettings = 2, PTools = 3, PControls = 4, PUpdates = 5;
-    readonly ArtPanel[] pages = { new(), new(), new(), new(), new(), new() };
+    // Page indexes (--page names: play, outsider, settings, tools, controls, updates, logs, features).
+    const int PPlay = 0, POutsider = 1, PSettings = 2, PTools = 3, PControls = 4, PUpdates = 5, PLogs = 6, PFeatures = 7;
+    readonly ArtPanel[] pages = { new(), new(), new(), new(), new(), new(), new(), new() };
     // The left menu has no Outsider entry: Play shows one game at a time (POutsider is Play's page for Death of the Outsider, picked with the switcher above the content).
-    static readonly int[] NavPages = { PPlay, PSettings, PTools, PControls, PUpdates };
-    const int NavUpdates = 4;
-    readonly ArtButton[] nav = { new("Play", Look.Nav), new("Settings", Look.Nav), new("Tools", Look.Nav), new("Controls", Look.Nav), new("Updates", Look.Nav) };
+    static readonly int[] NavPages = { PPlay, PSettings, PFeatures, PLogs, PTools, PControls, PUpdates };
+    const int NavUpdates = 6;
+    readonly ArtButton[] nav = { new("Play", Look.Nav), new("Settings", Look.Nav), new("Features", Look.Nav), new("Logs", Look.Nav), new("Tools", Look.Nav), new("Controls", Look.Nav), new("Updates", Look.Nav) };
     readonly ArtButton gameD2 = new("Dishonored 2", Look.Tab), gameDoto = new("Death of the Outsider", Look.Tab);
     bool playDoto;  // the game Play currently shows
 
@@ -118,6 +119,9 @@ sealed class MainForm : Form
     public Env DotoEnv { get; init; } = null!;
     public bool DotoHomeGiven { get; init; }       // --doto-home: review runs may then write into that folder
     public GameProfile? AutoLaunch { get; init; }  // --launch with --game: press that game's Launch VR once the window is up
+    public string? ReviewSize { get; init; }  // --size 1280x720
+    public string? ReviewTab { get; init; }   // --tab hands
+    public string? ReviewFind { get; init; }  // --find spacewarp
     readonly ArtButton dLaunch = new("Launch VR", Look.Primary), dStop = new("Stop VR", Look.Secondary), dRecheck = new("Re-check", Look.Secondary),
         dUninstall = new("Uninstall proxy (DOTO)", Look.Tab), dTabSetup = new("Setup checks", Look.Tab), dTabLog = new("Launch log", Look.Tab);
     readonly ArtCheck dShare = new("Use my Dishonored 2 VR settings", "Copies your Dishonored 2 VR settings and menu art before each launch.");
@@ -140,34 +144,43 @@ sealed class MainForm : Form
 
     // settings
     readonly OptionList options = new();
-    readonly Option res, aa, perf, spacewarp, hud, turn, snap, smooth, mirror, sharp, hint, crosshair, recenter, cutscenes;
+    readonly Option res, aa, dlssModel, perf, spacewarp, hud, turn, snap, smooth, mirror, sharp, hint, crosshair, recenter, cutscenes;
+    string loadedDlssModel = "K";  // build\dlss-preset as last loaded: Save writes it only when the user changed the row
     int loadedPerf, loadedSpacewarp;  // the Performance mode / Spacewarp values shown after the last load: on Save the one the user changed wins
     readonly ArtButton save = new("Save", Look.Primary), reload = new("Reload", Look.Secondary);
     string settingsMsg = ""; Color settingsMsgColor = Ui.Dim;
-    // settings: the Features view (default-on features, each switchable; changes are written at once)
-    readonly CheckList featList = new();
-    readonly ArtButton featToggle = new("Features", Look.Secondary), restore = new("Restore defaults", Look.Secondary);
+    // features page: the feature switches (changes are written at once), one tab per group
+    readonly CheckList featList = new(), logList = new();
+    readonly ArtButton restore = new("Restore defaults", Look.Secondary);
+    static readonly (string Id, string Name)[] Tabs = { ("hands", "Hands"), ("combat", "Combat"), ("interaction", "Interaction"), ("comfort", "Comfort"), ("interface", "Cutscenes & UI"), ("rendering", "Rendering"), ("experimental", "Experimental") };
+    readonly ArtButton[] tabs = Tabs.Select(t => new ArtButton(t.Name, Look.Tab)).ToArray();
+    int tab;  // index into Tabs
+    readonly TextBox find = new();           // the search box: lists the matching switches of every tab
+    readonly RichTextBox detail = new(), featDetail = new();  // the whole help of the selected option (Settings) / the pointed-at switch (Features)
+    Feature? featDetailOf; int detailDpi;
+    string featMsg = ""; Color featMsgColor = Ui.Dim; Rectangle featMsgRect;
+    readonly List<(Feature F, ArtCheck Row)> featRows = new();  // every switch row: the Features tabs and the Logs page
+    Rectangle settingsMsgRect;
+    // logs page
+    readonly ArtButton openLogs = new("Open folder", Look.Secondary), zipLogs = new("Zip for a bug report", Look.Secondary), deleteLogs = new("Delete all logs", Look.Secondary);
+    string logMsg = ""; Color logMsgColor = Ui.Dim;
+    string logSizeLine = "Measuring...", logSizeParts = ""; Rectangle logInfoRect;
     readonly ArtButton dlssButton = new("DLSS file", Look.Secondary);  // full sentence (DlssProvider.Prompt) did not fit; it titles the file picker
     static readonly (string text, object val)[] AaBase = { ("Off", 0), ("Game TAA (ghosting, not recommended)", 1), ("FSR 3 - native", 2), ("FSR 3 - quality (77%)", 3), ("FSR 3 - balanced (67%)", 4), ("FSR 4 - native", 5), ("FSR 4 - quality (77%)", 6) };
     static readonly (string text, object val)[] AaDlss = { ("DLAA (NVIDIA DLSS)", 7), ("DLSS - quality (NVIDIA DLSS)", 8) };
     static readonly (string text, object val) AaSmaa = ("SMAA - edge anti-aliasing", 9);
     static readonly (string text, object val) AaSmaaSsaa = ("SSAA 125% - MSAA-equivalent clarity", 10);
     static readonly (string text, object val) AaSmaaSsaa150 = ("SSAA 200% + SMAA - maximum clarity", 11);
-    const string SpacewarpHelp = "When the game cannot hold the headset's frame rate, it runs at half rate and the mod generates every frame in between from the last real one (its depth, your head and controller motion, your walking and turning). Auto (default) adapts to the game: it runs at its own rate when it can and generated frames fill only the slots it misses, every frame placed at the moment it is shown. Always holds a fixed half rate (45 fps at 90 Hz, 60 at 120 Hz) with a generated frame in every other slot. Works only with an FSR or DLSS anti-aliasing mode. Only one frame generation runs at a time: with Spacewarp on, performance mode stays off and the launcher switches SteamVR's Motion Smoothing off for Dishonored 2 (put back when Spacewarp is Off). Switch the rest off yourself: Virtual Desktop's Synchronous Spacewarp (headset app > Settings > Streaming), Meta ASW, NVIDIA Smooth Motion, Lossless Scaling. Setup checks, Save and Launch list them. Not together with performance mode: turning Spacewarp on turns performance mode off, and while it is on the anti-aliasing list offers only FSR and DLSS.";
-    const string PerfHelp = "An alternative to Spacewarp for a higher frame rate: draws one eye per frame and rebuilds the other with AFW (alternate frame warping, "
-        + "VR Stereo Hub's open-source warp): it rebuilds that eye from the fresh eye and its own last image, with steady arms and hands in motion and a slightly softer image. "
-        + "Note: it can show some visual artifacts, mostly around moving hands and objects. "
-        + "Not together with Spacewarp: turning performance mode on turns Spacewarp off.";
-    const string AaHelp = "Game TAA is not recommended: moving things leave ghost trails in VR. The default follows your GPU: DLSS Quality on NVIDIA RTX with DLSS (DLAA is sharper and slower), FSR 4 native where FSR 4 runs, otherwise FSR 3 native. Quality/balanced render fewer pixels for speed. SMAA is its own edge anti-aliasing mode with no temporal pass. SSAA 125% renders 25% more pixels per axis and does not use SMAA; SSAA 150% renders 50% more for thin distant geometry. Supersampling is the deferred renderer's MSAA equivalent (it cannot use hardware MSAA). Choose SSAA in the launcher before starting: a mid-session resolution change recreates every XR surface and Virtual Desktop can fault. The in-game VR menu can change it at any time.";
-    readonly List<Feature> shownFeatures = new();  // the Features page rows, in order (main-settings features have none)
+    const string SpacewarpHelp = "Smoother motion when the game can't hold the headset's frame rate: the mod extrapolates the missing frames from the last real frame (no added latency). Auto (default): only when needed (on SteamVR it holds a steady half rate). Always: fixed half rate, e.g. 45 fps at 90 Hz. Needs an FSR or DLSS anti-aliasing mode, and turns performance mode off. Switch off other frame generation (Virtual Desktop SSW, Meta ASW); the launcher turns SteamVR Motion Smoothing off for you.";
+    const string PerfHelp = "More frames per second: draws one eye per frame and rebuilds the other. Slightly softer image, with some artifacts around moving hands. Turns Spacewarp off.";
+    const string AaHelp = "Default follows your GPU: DLSS Quality on NVIDIA RTX, FSR 4 native where supported, otherwise FSR 3 native. Quality and Balanced trade sharpness for speed. SMAA and SSAA have no ghosting but cost more; pick SSAA before starting VR. Game TAA leaves ghost trails in VR.";
     IReadOnlyList<Feature> features = Array.Empty<Feature>();
-    string? featuresError; bool showFeatures, loadingFeatures;
-    Control settingsLast = null!;  // the last button of the row; the message line sits to its right
+    string? featuresError; bool loadingFeatures;
     Prefs prefs = new();
 
     // tools
     readonly TextBox custom = new();
-    readonly ArtButton[] cmdButtons, diagButtons;
+    readonly ArtButton[] cmdButtons, toolButtons;
     readonly ArtButton uninstallProxy = new("Uninstall proxy", Look.Secondary);
     // updates
     readonly RichTextBox notes = new();
@@ -223,6 +236,9 @@ sealed class MainForm : Form
         { IsSlider = true, Min = 50, Max = 200, Step = 5, Page = 25, Format = v => (v / 100.0).ToString("0.00", CultureInfo.InvariantCulture) + "x" };
         aa = new Option("Anti-aliasing", AaHelp, AaBase);
         RefreshDlssChoices();
+        // build\dlss-preset (src/dlss_eye_upscaler.hpp): the NGX model for DLAA and DLSS Quality, used only while a DLSS mode is selected
+        dlssModel = new Option("DLSS model", "Transformer (preset K) is NVIDIA's newer model: sharper, most of all in the distance. CNN (preset E) is the older one: about 0.8 ms per eye faster, softer and with more shimmer far away. Applies the next time VR starts.",
+            ("Transformer (default)", "K"), ("CNN (faster)", "E")) { Active = () => Val<int>(aa) is 7 or 8 };
         perf = new Option("Performance mode", PerfHelp, ("Off", 0), ("On (AFW)", 2));  // v1575 (user: "remove the built-in warp from the launcher, AFW the option"): the saved renderer is 2 = AFW (PR #7); alternate-eye through the Features path, written on Save
         spacewarp = new Option("Spacewarp", SpacewarpHelp, ("Off", 0), ("Auto", 1), ("Always (half rate)", 2));  // build\spacewarp: none / empty / "always", written on Save
         sharp = new Option("Sharpening", "Contrast-adaptive sharpening after upscaling.", ("Off", 0.0), ("Low", .25), ("Medium", .5), ("High", .75), ("Max", 1.0));
@@ -235,9 +251,9 @@ sealed class MainForm : Form
         turn = new Option("Turning", "Right stick turning style. Snap is the comfort-friendly choice.", ("Native (game default)", 0), ("Snap turn", 1), ("Smooth turn", 2));
         snap = new Option("Snap angle", "Degrees per snap step (used by Snap turn).", ("30 degrees", 30.0), ("45 degrees", 45.0), ("90 degrees", 90.0)) { Active = () => Equals(Val<int>(turn), 1) };
         smooth = new Option("Smooth speed", "Turn speed for Smooth turn.", ("45 deg/s (slow)", 45.0), ("90 deg/s", 90.0), ("120 deg/s (fast)", 120.0)) { Active = () => Equals(Val<int>(turn), 2) };
-        options.Rows.AddRange(new object[] { "DISPLAY", res, aa, perf, spacewarp, sharp, hud, mirror, hint, crosshair, "TURNING", turn, snap, smooth, "CUTSCENES", recenter, cutscenes });
+        options.Rows.AddRange(new object[] { "DISPLAY", res, aa, dlssModel, perf, spacewarp, sharp, hud, mirror, hint, crosshair, "TURNING", turn, snap, smooth, "CUTSCENES", recenter, cutscenes });
         options.Selected = 1;
-        options.SelectionChanged += () => pages[PSettings].Invalidate(new Rectangle(0, options.Bottom, pages[PSettings].Width, pages[PSettings].Height - options.Bottom));
+        options.SelectionChanged += () => { if (options.Current is { } cur) ShowDetail(cur); };
         options.ValueChanged += OnOptionValueChanged;  // v1440: Spacewarp vs performance mode, Spacewarp's anti-aliasing
         save.Click += (_, _) => SaveSettings(); reload.Click += (_, _) => LoadSettings();
         try
@@ -248,16 +264,39 @@ sealed class MainForm : Form
         catch (Exception ex) { featuresError = "Features list unavailable: " + ex.Message; }
         foreach (var f in features.Where(f => !f.MainSettings))
         {
-            var row = new ArtCheck(f.Label, f.Help); var feat = f; shownFeatures.Add(f);
+            bool isLog = f.Group == "logs";  // the Logs page: few rows, each with its whole help in the row
+            var row = new ArtCheck(f.Label, f.Help) { Compact = !isLog }; var feat = f; featRows.Add((f, row));
             row.Toggled += (_, _) => { if (!loadingFeatures) SetFeature(feat, row); };
+            if (isLog) { logList.Add(row); continue; }
+            row.MouseEnter += (_, _) => ShowDetail(feat); row.GotFocus += (_, _) => ShowDetail(feat); row.Toggled += (_, _) => ShowDetail(feat, true);
             featList.Add(row);
         }
-        featList.Visible = false; restore.Visible = false; featToggle.Enabled = featuresError == null;
-        featToggle.Click += (_, _) => ShowFeatures(!showFeatures);
+        restore.Enabled = featuresError == null;
         restore.Click += (_, _) => RestoreFeatureDefaults();
         dlssButton.Click += (_, _) => PickDlssProvider();
-        pages[PSettings].Controls.AddRange(new Control[] { options, featList, save, reload, restore, featToggle, dlssButton });
+        for (int i = 0; i < tabs.Length; i++) { int idx = i; tabs[i].Click += (_, _) => ShowTab(idx); }
+        find.BorderStyle = BorderStyle.None; find.BackColor = Ui.PaneFill; find.ForeColor = Ui.Text; find.PlaceholderText = "Search all features";
+        find.AccessibleName = "Search all features"; find.TextChanged += (_, _) => ApplyView();
+        foreach (var (box, pg, lay) in new[] { (detail, PSettings, (Action)LayoutSettings), (featDetail, PFeatures, LayoutFeatures) })
+        {   // the plate behind a description is as high as its text
+            StyleText(box); box.TabStop = false; box.AccessibleName = "Description";
+            box.ContentsResized += (_, e) => { if (box.Tag is int h && h == e.NewRectangle.Height) return; box.Tag = e.NewRectangle.Height; lay(); pages[pg].Invalidate(true); };
+        }
+        pages[PSettings].Controls.AddRange(new Control[] { options, detail, save, reload, dlssButton });
         pages[PSettings].Painter = PaintSettings;
+        pages[PFeatures].Controls.AddRange(tabs);
+        pages[PFeatures].Controls.AddRange(new Control[] { find, featList, featDetail, restore });
+        pages[PFeatures].Painter = g => TextRenderer.DrawText(g, featMsg, Ui.Font(pages[PFeatures], 9.5f, FontStyle.Regular, Ui.Sans), featMsgRect, featMsgColor, MsgFlags | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+        if (options.Current is { } first) ShowDetail(first);
+        ApplyView();
+
+        // ---- Logs page: every logging switch, where the logs are and how big, and the buttons to open, zip and delete them
+        openLogs.Click += (_, _) => Open(env.Art);
+        zipLogs.Click += async (_, _) => await ZipLogs();
+        deleteLogs.Click += (_, _) => DeleteLogs();
+        logList.AccessibleName = "Logging switches";
+        pages[PLogs].Controls.AddRange(new Control[] { logList, openLogs, zipLogs, deleteLogs });
+        pages[PLogs].Painter = PaintLogs;
 
         // ---- Tools page
         ArtButton Cmd(string label, string text) { var b = new ArtButton(label, Look.Secondary); b.Click += (_, _) => SendCommand(text); return b; }
@@ -267,16 +306,12 @@ sealed class MainForm : Form
         send.Click += (_, _) => { if (custom.Text.Trim() != "") SendCommand(custom.Text.Trim()); };
         result.Click += (_, _) => ShowResult();
         selftest.Click += async (_, _) => await SelfTest(selftest);
-        var openArt = new ArtButton("Open artifacts", Look.Secondary); openArt.Click += (_, _) => Open(env.Art);
-        var openRuns = new ArtButton("Open runs", Look.Secondary); openRuns.Click += (_, _) => Open(Directory.Exists(env.P("artifacts", "runs")) ? env.P("artifacts", "runs") : env.Art);
         var openRoot = new ArtButton("Open mod folder", Look.Secondary); openRoot.Click += (_, _) => Open(env.Root);
-        var deleteLogs = new ArtButton("Delete logs", Look.Secondary); deleteLogs.Click += (_, _) => DeleteLogs();
-        var zipLogs = new ArtButton("Zip logs for a bug report", Look.Secondary); zipLogs.Click += (_, _) => ZipLogs();
         // The self-test is a repo Python tool: developer mode only.
         uninstallProxy.Click += (_, _) => UninstallProxy();
-        diagButtons = env.Standalone ? new[] { uninstallProxy, zipLogs, openArt, openRuns, deleteLogs, openRoot } : new[] { uninstallProxy, selftest, zipLogs, openArt, openRuns, deleteLogs, openRoot };
+        toolButtons = env.Standalone ? new[] { uninstallProxy, openRoot } : new[] { uninstallProxy, selftest, openRoot };  // logs: the Logs page
         StyleText(toolOut);
-        pages[PTools].Controls.AddRange(cmdButtons); pages[PTools].Controls.AddRange(new Control[] { custom, send, result }); pages[PTools].Controls.AddRange(diagButtons); pages[PTools].Controls.Add(toolOut);
+        pages[PTools].Controls.AddRange(cmdButtons); pages[PTools].Controls.AddRange(new Control[] { custom, send, result }); pages[PTools].Controls.AddRange(toolButtons); pages[PTools].Controls.Add(toolOut);
         pages[PTools].Painter = PaintTools;
         using (var s = typeof(MainForm).Assembly.GetManifestResourceStream("home/VR-CONTROLS.md"))
             guide = new ControlsGuide(s == null ? "# VR controls and gestures\n\nThe guide is missing from this build." : new StreamReader(s).ReadToEnd(), env.P("artifacts", "game-art"), noArt);
@@ -297,6 +332,8 @@ sealed class MainForm : Form
         Shown += async (_, _) =>
         {
             ShowPage(page);
+            if (ReviewTab != null && Array.FindIndex(Tabs, t => t.Id.Equals(ReviewTab, StringComparison.OrdinalIgnoreCase)) is >= 0 and var rt) ShowTab(rt);
+            if (ReviewFind != null) find.Text = ReviewFind;
             if (env.Standalone)
                 try { env.Pinned = await Task.Run(() => ModHome.Install(env.Root)); }
                 catch (Exception ex) { env.InstallError = ex.Message; Append(log, "Mod install failed: " + ex.Message, Ui.Bad); }
@@ -374,7 +411,8 @@ sealed class MainForm : Form
         base.OnLoad(e);
         var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
         MinimumSize = SizeFromClientSize(new Size(Math.Min(S(980), wa.Width - S(40)), Math.Min(S(600), wa.Height - S(60))));
-        var want = SizeFromClientSize(new Size(S(1280), S(760)));
+        var rs = ReviewSize?.Split('x') is { Length: 2 } xy && int.TryParse(xy[0], out var rw) && int.TryParse(xy[1], out var rh) ? new Size(rw, rh) : new Size(1280, 760);
+        var want = SizeFromClientSize(new Size(S(rs.Width), S(rs.Height)));
         Size = new Size(Math.Min(want.Width, wa.Width), Math.Min(want.Height, wa.Height));
         Location = new Point(wa.X + (wa.Width - Width) / 2, wa.Y + (wa.Height - Height) / 2);
         DoLayout();
@@ -460,7 +498,7 @@ sealed class MainForm : Form
     Rectangle PageRect(int p)
     {
         float wl = ClientSize.Width * 96f / DeviceDpi;
-        float cw = p switch { PControls => Math.Min(1040, wl - 324), PPlay or POutsider => Math.Clamp(wl * .40f, 470, 520), PSettings => Math.Clamp(wl - 300 - 340, 520, 590), _ => Math.Clamp(wl - 300 - 360, 520, 640) };
+        float cw = p switch { PControls => Math.Min(1040, wl - 324), PPlay or POutsider => Math.Clamp(wl * .40f, 470, 520), PSettings or PLogs or PFeatures => Math.Clamp(wl - 300 - 40, 520, 980), _ => Math.Clamp(wl - 300 - 360, 520, 640) };
         return new Rectangle(S(300), S(176), S(cw), ClientSize.Height - S(176) - S(26));
     }
 
@@ -468,17 +506,19 @@ sealed class MainForm : Form
     {
         if (!IsHandleCreated || ClientSize.Width < 50 || ClientSize.Height < 50) return;
         SuspendLayout();
-        for (int i = 0; i < nav.Length; i++) { nav[i].Bounds = new Rectangle(S(40), S(176) + i * S(50), S(224), S(46)); nav[i].TabIndex = i; }
+        int pitch = Math.Min(S(50), (ClientSize.Height - S(176) - S(170)) / nav.Length);  // six entries clear the art-import block at the minimum height
+        for (int i = 0; i < nav.Length; i++) { nav[i].Bounds = new Rectangle(S(40), S(176) + i * pitch, S(224), pitch - S(4)); nav[i].TabIndex = i; }
         gameD2.Bounds = new Rectangle(S(300), S(134), Math.Max(S(150), gameD2.Natural), S(32));
         gameDoto.Bounds = new Rectangle(gameD2.Right + S(10), S(134), Math.Max(S(190), gameDoto.Natural), S(32));
-        importArt.Bounds = new Rectangle(S(44), ClientSize.Height - S(120), Math.Max(S(200), importArt.Natural), S(38)); importArt.TabIndex = 8;
-        for (int i = 0; i < pages.Length; i++) { pages[i].Bounds = PageRect(i); pages[i].TabIndex = 3 + i; }
+        importArt.Bounds = new Rectangle(S(44), ClientSize.Height - S(120), Math.Max(S(200), importArt.Natural), S(38)); importArt.TabIndex = 20;
+        for (int i = 0; i < pages.Length; i++) { pages[i].Bounds = PageRect(i); pages[i].TabIndex = nav.Length + i; }
         var mono = Ui.Font(this, 9.5f, FontStyle.Regular, Ui.Mono);
         foreach (var t in new[] { log, toolOut, dLog }) if (!ReferenceEquals(t.Font, mono)) t.Font = mono;
         var sans = Ui.Font(this, 10.5f, FontStyle.Regular, Ui.Sans);
         if (!ReferenceEquals(custom.Font, sans)) custom.Font = sans;
+        if (!ReferenceEquals(find.Font, sans)) find.Font = sans;
         if (!ReferenceEquals(notes.Font, sans)) notes.Font = sans;
-        LayoutPlay(); LayoutOutsider(); LayoutSettings(); LayoutTools(); LayoutGuide(); LayoutUpdates();
+        LayoutPlay(); LayoutOutsider(); LayoutSettings(); LayoutFeatures(); LayoutLogs(); LayoutTools(); LayoutGuide(); LayoutUpdates();
         ResumeLayout(false);
         RebuildBackdrop();
         Invalidate(true);
@@ -511,26 +551,191 @@ sealed class MainForm : Form
         log.Bounds = new Rectangle(S(10), top + S(8), w - S(20), p.Height - top - S(16));
     }
 
+    /// <summary>The rows on the left and a side column for their description on the right; in a narrow window the description is a strip under the rows.</summary>
+    (Rectangle List, Rectangle Side, bool Wide) Split(int w, int top, int bottom)
+    {
+        bool wide = w >= S(620);
+        if (!wide) return (Rectangle.FromLTRB(0, top, w, bottom - S(122)), Rectangle.FromLTRB(0, bottom - S(110), w, bottom), false);
+        int listW = Math.Min(S(560), Math.Max(w * 58 / 100, Math.Min(S(400), w - S(236))));
+        return (Rectangle.FromLTRB(0, top, listW, bottom), Rectangle.FromLTRB(listW + S(24), top, Math.Min(w, listW + S(24) + S(400)), bottom), true);
+    }
+
+    /// <summary>Places a description box in its column: the plate is as high as the text (the whole column when the text is longer; the box then scrolls).</summary>
+    void PlaceDetail(ArtPanel p, RichTextBox box, Rectangle side, bool wide)
+    {
+        int need = (box.Tag is int h ? h : S(60)) + S(24);
+        var pane = wide ? side with { Height = Math.Clamp(need, S(60), Math.Max(S(60), side.Height)) } : side;
+        p.Panes.Add(pane); box.Bounds = Rectangle.Inflate(pane, -S(14), -S(11));
+    }
+
+    /// <summary>Settings: the main options with the selected one's whole description beside them, the message, then Save.</summary>
     void LayoutSettings()
     {
-        var p = pages[PSettings]; int w = p.Width, plateH = S(84), btnH = S(54), gap = S(12);
-        if (showFeatures)
-        {
-            featList.Bounds = new Rectangle(0, 0, w, Math.Max(S(120), p.Height - btnH - gap * 2));
-            int fy = featList.Bottom + gap + (btnH - S(40)) / 2;
-            restore.Bounds = new Rectangle(0, fy, Math.Max(S(180), restore.Natural), S(40));
-            featToggle.Bounds = new Rectangle(restore.Right + S(10), fy, Math.Max(S(150), featToggle.Natural), S(40));
-            settingsLast = featToggle; featList.Relayout();
-            return;
+        var p = pages[PSettings]; int w = p.Width;
+        if (!IsHandleCreated || w < 50) return;
+        int sx = Math.Max(S(150), save.Natural) + S(2);
+        int by = p.Height - S(54);
+        save.Bounds = new Rectangle(-S(6), by, sx - S(2), S(54));
+        Flow(sx, by + S(7), w - sx, S(40), reload, dlssButton);
+        int mx = dlssButton.Right + S(18), top = by - S(12);
+        if (w - mx >= S(300)) settingsMsgRect = new Rectangle(mx, by, Math.Min(w - mx, S(560)), S(54));  // beside the buttons, at a readable line length
+        else
+        {   // a narrow window: above the buttons, as high as its text
+            int mh = settingsMsg == "" ? 0 : Math.Min(S(68), TextRenderer.MeasureText(settingsMsg, Ui.Font(p, 9.5f, FontStyle.Regular, Ui.Sans), new Size(w - S(4), 0), MsgFlags).Height);
+            settingsMsgRect = new Rectangle(S(1), by - S(6) - mh, w - S(4), mh); top = settingsMsgRect.Top - S(10);
         }
-        options.Bounds = new Rectangle(0, 0, w, Math.Max(S(200), Math.Min(options.IdealHeight, p.Height - plateH - btnH - gap * 2)));
-        int y = options.Bottom + gap + plateH + gap;
-        save.Bounds = new Rectangle(-S(6), y, Math.Max(S(150), save.Natural), btnH);
-        reload.Bounds = new Rectangle(save.Right + S(6), y + (btnH - S(40)) / 2, Math.Max(S(120), reload.Natural), S(40));
-        featToggle.Bounds = new Rectangle(reload.Right + S(10), reload.Top, Math.Max(S(150), featToggle.Natural), S(40));
-        int each = Math.Max(S(96), (w - featToggle.Right - S(20)) / 2);  // the two file buttons share the rest of the row, so both stay on screen
-        dlssButton.Bounds = new Rectangle(featToggle.Right + S(10), reload.Top, Math.Min(dlssButton.Natural, each), S(40));
-        settingsLast = dlssButton;
+        var (list, side, wide) = Split(w, 0, top);
+        options.Bounds = list with { Height = Math.Min(options.IdealHeight, list.Height) };
+        p.Panes.Clear(); PlaceDetail(p, detail, side with { Y = side.Y + (wide ? S(8) : 0) }, wide);
+        if (detailDpi != DeviceDpi) { detailDpi = DeviceDpi; if (options.Current is { } cur) ShowDetail(cur, true); ShowDetail(featDetailOf, true); }  // the boxes' fonts are per DPI
+    }
+
+    /// <summary>Features: the group tabs, the group's switches with the pointed-at one's description (and the search box) beside them, then Restore defaults.</summary>
+    void LayoutFeatures()
+    {
+        var p = pages[PFeatures]; int w = p.Width;
+        if (!IsHandleCreated || w < 50) return;
+        int top = Flow(0, 0, w, S(30), tabs) + S(10);
+        int by = p.Height - S(40);
+        restore.Bounds = new Rectangle(0, by, restore.Natural, S(40));
+        featMsgRect = Rectangle.FromLTRB(restore.Right + S(16), by, Math.Min(w, restore.Right + S(16) + S(520)), p.Height);
+        var (list, side, wide) = Split(w, top, by - S(12));
+        p.Panes.Clear();
+        var findBox = wide ? side with { Height = S(32) } : new Rectangle(0, top, w, S(32));
+        p.Panes.Add(findBox);
+        find.Bounds = new Rectangle(findBox.X + S(10), findBox.Y + (findBox.Height - find.PreferredHeight) / 2, findBox.Width - S(20), find.PreferredHeight);
+        featList.Bounds = wide ? list : Rectangle.FromLTRB(0, findBox.Bottom + S(8), w, list.Bottom);
+        featList.Relayout();
+        PlaceDetail(p, featDetail, wide ? Rectangle.FromLTRB(side.X, findBox.Bottom + S(10), side.Right, side.Bottom) : side, wide);
+    }
+
+    const TextFormatFlags MsgFlags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak;
+
+    /// <summary>A row without a known group is listed under the last tab.</summary>
+    string GroupOf(Feature f) => Tabs.Any(t => t.Id == f.Group) ? f.Group : Tabs[^1].Id;
+
+    void ShowTab(int i) { tab = i; if (find.Text != "") find.Text = ""; else ApplyView(); featList.Shown.FirstOrDefault()?.Focus(); }
+
+    /// <summary>Shows the switches of the current tab, or with a search typed the switches of every tab that match it.</summary>
+    void ApplyView()
+    {
+        var q = find.Text.Trim(); bool searching = q != "";
+        var group = featRows.ToDictionary(r => r.Row, r => GroupOf(r.F));
+        featList.SetFilter(r => searching ? r.Label.Contains(q, StringComparison.OrdinalIgnoreCase) || r.Help.Contains(q, StringComparison.OrdinalIgnoreCase) : group[r] == Tabs[tab].Id);
+        for (int i = 0; i < tabs.Length; i++) { tabs[i].Selected = !searching && i == tab; tabs[i].Invalidate(); }
+        ShowDetail(featList.Shown.FirstOrDefault() is { } first ? featRows.First(r => r.Row == first).F : null);
+        LayoutFeatures(); pages[PFeatures].Invalidate(true);
+    }
+
+    /// <summary>Fills a description box (Settings for an option, Features for a switch): the name, the whole help, and when the value applies.</summary>
+    void ShowDetail(object? what, bool force = false)
+    {
+        var box = what is Option ? detail : featDetail;
+        string name = "", help = "No switch matches the search. Options such as resolution and turning are on the Settings page.", foot = "";
+        if (what is Option o)
+        {
+            name = o.Name; help = o == aa ? AaHelpNow() : o.Help;
+            foot = o.Active() ? "Press Save to apply. It takes effect the next time VR starts." : "Not used with the choices above it.";
+        }
+        else
+        {
+            featDetailOf = what as Feature;
+            if (featDetailOf is { } f)
+            {
+                name = f.Label; help = f.Help;
+                foot = $"Now {(featRows.First(r => r.F == f).Row.Checked ? "on" : "off")}, {(f.Default ? "on" : "off")} by default. Saved at once; it takes effect the next time VR starts.";
+            }
+        }
+        var text = name + "\n" + help + "\n" + foot;
+        if (!force && text == (box.AccessibleDescription ?? "")) return;
+        box.AccessibleDescription = text;
+        void Part(string s, Color c, Font font) { box.SelectionStart = box.TextLength; box.SelectionColor = c; box.SelectionFont = font; box.AppendText(s); }
+        box.Clear();
+        var space = Ui.Font(this, 4.5f, FontStyle.Regular, Ui.Sans);  // a thin line between the three parts
+        if (name != "") { Part(name + "\n", Ui.Text, Ui.Font(this, 15f)); Part("\n", Ui.Soft, space); }
+        Part(help, Ui.Soft, Ui.Font(this, 10.5f, FontStyle.Regular, Ui.Sans));
+        if (foot != "") { Part("\n", Ui.Soft, space); Part("\n" + foot, Ui.Dim, Ui.Font(this, 9.5f, FontStyle.Regular, Ui.Sans)); }
+        box.Select(0, 0); box.ScrollToCaret();
+    }
+
+    // ---------- logs page
+    IEnumerable<string> LogDirs => DotoEnv != null && Directory.Exists(DotoEnv.Art) ? new[] { env.Art, DotoEnv.Art } : new[] { env.Art };
+    IEnumerable<(Feature F, ArtCheck Row)> LogRows => featRows.Where(r => r.F.Group == "logs");
+    const string LogNote = "Your last 8 sessions' status files are always kept in artifacts\\sessions (small). Everything else is written only while a switch here is on. " +
+        "Image captures are the large part: 8 MB or more each. Logs stay on this PC unless you send them.";
+
+    /// <summary>The storage box: where the logs are, how much is there now, and what to expect. Draws when g is given; returns its height.</summary>
+    int LogInfo(Graphics? g, Rectangle r)
+    {
+        var p = pages[PLogs]; int y = r.Y, w = r.Width;
+        void Line(string s, Font f, Color c, int after)
+        {
+            int h = TextRenderer.MeasureText(s, f, new Size(w, 0), MsgFlags).Height;
+            if (g != null) TextRenderer.DrawText(g, s, f, new Rectangle(r.X, y, w, h), c, MsgFlags);
+            y += h + S(after);
+        }
+        var mono = Ui.Font(p, 9f, FontStyle.Regular, Ui.Mono); var sans = Ui.Font(p, 9.5f, FontStyle.Regular, Ui.Sans);
+        foreach (var d in LogDirs) Line(Ui.Fit(d, mono, w), mono, Ui.Teal, 2);
+        y += S(8);
+        Line(logSizeLine, Ui.Font(p, 13f), Ui.Text, 2);
+        if (logSizeParts != "") Line(logSizeParts, sans, Ui.Dim, 0);
+        y += S(10);
+        // a very low window leaves the note out rather than cut it mid-sentence
+        if (g == null || y + TextRenderer.MeasureText(LogNote, sans, new Size(w, 0), MsgFlags).Height <= r.Bottom) Line(LogNote, sans, Ui.Soft, 0);
+        return y - r.Y;
+    }
+
+    /// <summary>Headline and message, the buttons (as on the Updates page), then the switches with the storage box beside them
+    /// (under them in a very narrow window).</summary>
+    void LayoutLogs()
+    {
+        var p = pages[PLogs]; int w = p.Width;
+        if (!IsHandleCreated || w < 50) return;
+        int top = Flow(0, S(100), w, S(38), openLogs, zipLogs, deleteLogs) + S(16);
+        bool wide = w >= S(620);
+        int listW = wide ? Math.Min(S(600), w * 60 / 100) : w, dx = wide ? listW + S(16) : 0, dw = w - dx;
+        int infoH = LogInfo(null, new Rectangle(0, 0, dw - S(24), 0)) + S(20);
+        int sy = wide ? top : Math.Max(top + S(36) + S(110), p.Height - S(36) - infoH);
+        p.Sections.Clear(); p.Panes.Clear();
+        p.Sections.Add(("WHAT TO RECORD", new Rectangle(0, top, listW, S(28))));
+        logList.Bounds = Rectangle.FromLTRB(0, top + S(36), listW, wide ? p.Height : sy - S(10));
+        logList.Relayout();
+        p.Sections.Add(("WHERE LOGS ARE KEPT", new Rectangle(dx, sy, dw, S(28))));
+        var pane = new Rectangle(dx, sy + S(36), dw, Math.Max(S(40), Math.Min(infoH, p.Height - sy - S(36))));
+        p.Panes.Add(pane); logInfoRect = Rectangle.Inflate(pane, -S(12), -S(10));
+    }
+
+    void PaintLogs(Graphics g)
+    {
+        var p = pages[PLogs];
+        const TextFormatFlags np = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+        bool on = LogRows.Any(r => r.Row.Checked);
+        TextRenderer.DrawText(g, on ? "Logging is on" : "Logging is off", Ui.Font(p, 25f), new Point(0, -S(2)), on ? Ui.Gold : Ui.Good, np);
+        var note = on ? "Recording costs frame time and disk space: switch it off again once the problem is recorded."
+            : "Nothing is recorded while you play. To report a problem: switch on what to record, play until it happens, then zip the logs. A switch takes effect the next time VR starts.";
+        TextRenderer.DrawText(g, logMsg != "" ? logMsg : note, Ui.Font(p, 10f, FontStyle.Regular, Ui.Sans), new Rectangle(S(1), S(44), Math.Min(p.Width - S(4), S(700)), S(52)),
+            logMsg != "" ? logMsgColor : Ui.Dim, np | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
+        var clip = g.Clip; g.SetClip(logInfoRect);  // a very low window cuts the box's last lines rather than draw past it
+        LogInfo(g, logInfoRect);
+        g.Clip = clip;
+    }
+
+    void SetLogMsg(string text, Color c) { logMsg = text; logMsgColor = c; pages[PLogs].Invalidate(); }
+
+    /// <summary>Measures what Delete all logs would remove (LogCleanup.Plan of each home), off the UI thread: a recorded home holds thousands of files.</summary>
+    async Task RefreshLogSize()
+    {
+        var dirs = LogDirs.ToArray();
+        try
+        {
+            var kinds = await Task.Run(() => dirs.SelectMany(d => LogCleanup.Plan(d).Select(i => (Kind: LogCleanup.Kind(d, i.Path), i.Bytes)))
+                .GroupBy(i => i.Kind).Select(k => (Kind: k.Key, Bytes: k.Sum(i => i.Bytes), Files: k.Count())).OrderByDescending(k => k.Bytes).ToList());
+            logSizeLine = kinds.Count == 0 ? "No logs on disk" : $"{LogCleanup.Size(kinds.Sum(k => k.Bytes))} on disk in {kinds.Sum(k => k.Files):N0} files";
+            logSizeParts = string.Join(", ", kinds.Select(k => $"{k.Kind} {LogCleanup.Size(k.Bytes)}"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { logSizeLine = "Size unknown"; logSizeParts = ex.Message; }
+        if (IsDisposed) return;
+        LayoutLogs(); pages[PLogs].Invalidate(true);
     }
 
     /// <summary>The DLAA/DLSS Quality rows exist only while an NVIDIA driver and the user's nvngx_dlss.dll are present; the option keeps the user's value.</summary>
@@ -599,8 +804,8 @@ sealed class MainForm : Form
         p.Panes.Add(box);
         custom.Bounds = new Rectangle(box.X + S(10), box.Y + (box.Height - custom.PreferredHeight) / 2, box.Width - S(20), custom.PreferredHeight);
         y = Flow(box.Right + S(10), y, w - box.Right - S(10), S(38), send, result) + S(18);
-        p.Sections.Add(("DIAGNOSTICS", new Rectangle(0, y, w, S(28)))); y += S(36);
-        y = Flow(0, y, w, S(38), diagButtons) + S(18);
+        p.Sections.Add(("MAINTENANCE", new Rectangle(0, y, w, S(28)))); y += S(36);
+        y = Flow(0, y, w, S(38), toolButtons) + S(18);
         p.Sections.Add(("OUTPUT", new Rectangle(0, y, w, S(28)))); y += S(36);
         var pane = new Rectangle(0, y, w, Math.Max(S(60), p.Height - y));
         p.Panes.Add(pane);
@@ -806,6 +1011,8 @@ sealed class MainForm : Form
         gameD2.Invalidate(); gameDoto.Invalidate();
         RebuildBackdrop(); Invalidate(true);
         if (i == PSettings) LoadSettings();
+        if (i == PFeatures) LoadFeatures(keepPerf: true);
+        if (i == PLogs) { logMsg = ""; LoadFeatures(keepPerf: true); _ = RefreshLogSize(); }
     }
 
     // ---------- updates
@@ -981,8 +1188,8 @@ sealed class MainForm : Form
         var p = pages[POutsider]; int w = p.Width;
         dLaunch.Bounds = new Rectangle(-S(6), S(92), Math.Max(S(212), dLaunch.Natural), S(58));
         Flow(dLaunch.Right + S(8), S(101), w - dLaunch.Right - S(8), S(40), dStop, dRecheck);
-        dShare.Bounds = new Rectangle(0, S(152), w, dShare.RowHeight);
-        int tabsBottom = Flow(0, S(212), w, S(30), dTabSetup, dTabLog, dUninstall);  // the uninstall button wraps below the tabs in a narrow window
+        dShare.Bounds = new Rectangle(0, S(152), w, dShare.HeightFor(w));
+        int tabsBottom = Flow(0, Math.Max(S(212), dShare.Bottom + S(4)), w, S(30), dTabSetup, dTabLog, dUninstall);  // the uninstall button wraps below the tabs in a narrow window
         p.Sections.Clear(); p.Panes.Clear();
         int top = dTop = tabsBottom + S(10);
         if (dShowLog) p.Panes.Add(new Rectangle(0, top, w, p.Height - top));
@@ -1126,27 +1333,33 @@ sealed class MainForm : Form
     /// and the mod's own files). Asks first, and never while the game runs: the mod may be writing them.</summary>
     void DeleteLogs()
     {
-        if (Env.Game() != null) { Append(toolOut, "Close the game first: the mod may still be writing its logs.", Ui.Bad); return; }
-        var plan = LogCleanup.Plan(env.Art);
-        if (plan.Count == 0) { Append(toolOut, "No logs to delete.", Ui.Dim); return; }
-        if (MessageBox.Show(this, $"Delete {plan.Count} log files ({LogCleanup.Size(plan.Sum(i => i.Bytes))}) from the mod's artifacts folder?\n\n" +
-                "Your settings, the game art you imported and the launcher's own files are kept.", "Delete logs", MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        var (deleted, bytes, failed) = LogCleanup.Run(env.Art, plan);
-        Append(toolOut, $"Deleted {deleted} log files ({LogCleanup.Size(bytes)} freed)." + (failed > 0 ? $" {failed} could not be deleted (in use)." : ""), failed > 0 ? Ui.Gold : Ui.Good);
+        if (Env.Game() != null || Env.Game(Doto) != null) { SetLogMsg("Close the game first: the mod may still be writing its logs.", Ui.Bad); return; }
+        var plans = LogDirs.Select(d => (Dir: d, Plan: LogCleanup.Plan(d))).ToList();
+        int count = plans.Sum(p => p.Plan.Count);
+        if (count == 0) { SetLogMsg("No logs to delete.", Ui.Dim); return; }
+        if (MessageBox.Show(this, $"Delete {count:N0} log files ({LogCleanup.Size(plans.Sum(p => p.Plan.Sum(i => i.Bytes)))})?\n\n" + string.Join("\n", plans.Select(p => p.Dir)) +
+                "\n\nThis includes the last sessions' records and the run archives. Your settings, the game art you imported and the launcher's own files are kept.",
+                "Delete all logs", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        int deleted = 0, failed = 0; long bytes = 0;
+        foreach (var (dir, plan) in plans) { var r = LogCleanup.Run(dir, plan); deleted += r.Deleted; bytes += r.Bytes; failed += r.Failed; }
+        SetLogMsg($"Deleted {deleted:N0} log files ({LogCleanup.Size(bytes)} freed)." + (failed > 0 ? $" {failed} could not be deleted (in use)." : ""), failed > 0 ? Ui.Gold : Ui.Good);
+        _ = RefreshLogSize();
     }
 
-    /// <summary>Zips the mod's logs (no game art) onto the Desktop and shows the file, ready to attach to a bug report.</summary>
-    void ZipLogs()
+    /// <summary>Zips the mod's logs (no game art) onto the Desktop and shows the file, ready to attach to a bug report. One zip per game's home.</summary>
+    async Task ZipLogs()
     {
-        var dest = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), $"DishonoredVR-logs-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss"); var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        var jobs = LogDirs.Select((d, i) => (Dir: d, Dest: Path.Combine(desktop, $"DishonoredVR-{(i == 0 ? "" : "DOTO-")}logs-{stamp}.zip"))).Where(j => Directory.Exists(j.Dir)).ToList();
+        zipLogs.Enabled = false; SetLogMsg("Zipping the logs...", Ui.Gold);
         try
         {
-            int n = LogCleanup.Zip(env.Art, dest);
-            Append(toolOut, $"Zipped {n} log files to {dest}. Attach it to your bug report. For a fuller report turn on Save diagnostic logs under Features and reproduce the problem first.", Ui.Good);
-            Process.Start("explorer.exe", $"/select,\"{dest}\"");
+            int n = await Task.Run(() => jobs.Sum(j => LogCleanup.Zip(j.Dir, j.Dest)));
+            SetLogMsg($"Zipped {n:N0} log files to {string.Join(" and ", jobs.Select(j => j.Dest))}. Attach it to your bug report.", Ui.Good);
+            if (jobs.Count > 0) Process.Start("explorer.exe", $"/select,\"{jobs[0].Dest}\"");
         }
-        catch (Exception ex) { Append(toolOut, "Zip failed: " + ex.Message, Ui.Bad); }
+        catch (Exception ex) { SetLogMsg("Zip failed: " + ex.Message, Ui.Bad); }
+        zipLogs.Enabled = true;
     }
 
     /// <summary>Removes our dinput8 proxy and d2vr-linux.ini from the game folder (a foreign dinput8.dll is left alone).</summary>
@@ -1210,39 +1423,7 @@ sealed class MainForm : Form
 
     void PaintSettings(Graphics g)
     {
-        var p = pages[PSettings]; var o = showFeatures ? null : options.Current;
-        if (!showFeatures) aa.Help = AaHelpNow();  // follows the Performance mode and Spacewarp choices at once
-        if (showFeatures) { PaintSettingsMsg(g); return; }
-        var plate = new Rectangle(0, options.Bottom + S(12), p.Width, S(84));
-        Ui.Image(g, Ui.Art["menu_background"], Rectangle.Inflate(plate, S(30), S(26)), .95f);
-        Ui.Divider(g, new Rectangle(0, plate.Y, plate.Width, S(14)), .55f);
-        const TextFormatFlags np = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
-        if (o != null)
-        {
-            Ui.Spaced(g, o.Name.ToUpperInvariant(), Ui.Font(p, 9.5f, FontStyle.Bold), Ui.Gold, S(28), plate.Y + S(22), 2.4f * DeviceDpi / 96f);
-            TextRenderer.DrawText(g, o.Help, Ui.Font(p, 10.5f, FontStyle.Regular, Ui.Sans), new Rectangle(S(28), plate.Y + S(44), plate.Width - S(40), plate.Height - S(44)), Ui.Soft, np | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
-        }
-        PaintSettingsMsg(g);
-    }
-
-    void PaintSettingsMsg(Graphics g)
-    {
-        var p = pages[PSettings]; int x = settingsLast.Right + S(18);
-        int top = showFeatures ? featList.Bottom + S(12) : save.Top, h = showFeatures ? S(54) : save.Height;
-        var m = new Rectangle(x, top, Math.Max(S(60), p.Width - x), h);
-        TextRenderer.DrawText(g, settingsMsg, Ui.Font(p, 9.5f, FontStyle.Regular, Ui.Sans), m, settingsMsgColor,
-            TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.VerticalCenter);
-    }
-
-    /// <summary>Switches the Settings page between the option list and the Features list.</summary>
-    void ShowFeatures(bool on)
-    {
-        showFeatures = on;
-        options.Visible = !on; save.Visible = !on; reload.Visible = !on; featList.Visible = on; restore.Visible = on; dlssButton.Visible = !on;
-        featToggle.Text = on ? "Back to options" : "Features";
-        if (on) LoadFeatures(keepPerf: true); else SetSettingsMsg("", Ui.Dim);  // opening the list keeps an unsaved Performance mode choice
-        LayoutSettings(); pages[PSettings].Invalidate(true);
-        if (on && featList.Rows.Count > 0) featList.Rows[0].Focus(); else if (!on) options.Focus();
+        TextRenderer.DrawText(g, settingsMsg, Ui.Font(pages[PSettings], 9.5f, FontStyle.Regular, Ui.Sans), settingsMsgRect, settingsMsgColor, MsgFlags | TextFormatFlags.EndEllipsis | (settingsMsgRect.Height == S(54) ? TextFormatFlags.VerticalCenter : 0));
     }
 
     string FeatureBuild => env.P("build");
@@ -1255,9 +1436,10 @@ sealed class MainForm : Form
     {
         aa.Help = AaHelpNow();
         options.Invalidate();
+        if (options.Current == aa) ShowDetail(aa);
     }
     string AaHelpNow() => Prefs.AaHelpFor(aaHelpBase, perf != null && perf.Items.Count > 0 && Val<int>(perf) >= 1) +
-        (spacewarp != null && spacewarp.Items.Count > 0 && Val<int>(spacewarp) >= 1 ? " Spacewarp is on, so only FSR and DLSS modes are offered: turn Spacewarp off for Off, Game TAA, SMAA or SSAA." : "");
+        (spacewarp != null && spacewarp.Items.Count > 0 && Val<int>(spacewarp) >= 1 ? " Spacewarp is on: only FSR and DLSS are offered." : "");
 
     /// <summary>v1440: a row the user changed. Spacewarp and performance mode: the one changed wins and the other goes Off; the
     /// anti-aliasing list follows Spacewarp.</summary>
@@ -1290,7 +1472,9 @@ sealed class MainForm : Form
         try
         {
             var st = Features.State(FeatureBuild, features);
-            for (int i = 0; i < shownFeatures.Count; i++) featList.Rows[i].SetSilently(st[shownFeatures[i].Id].On);
+            foreach (var (f, row) in featRows) row.SetSilently(st[f.Id].On);
+            pages[PLogs].Invalidate();  // its headline says whether anything records
+            if (featDetailOf != null) ShowDetail(featDetailOf);
             if (!keepPerf && features.FirstOrDefault(f => f.Id == "performance-mode") is { } pf)
             {   // performance mode (build\alternate-eye) with the renderer the VR menu saved (2 = AFW, else the built-in warp), else that saved renderer
                 // also starts performance mode (dxgi_probe.cpp), so the row shows what the game will run.
@@ -1303,12 +1487,16 @@ sealed class MainForm : Form
                 string text = ""; try { if (File.Exists(file)) text = File.ReadAllText(file).Trim(); } catch (IOException) { }
                 Select(spacewarp, !File.Exists(file) ? 0 : text == "always" ? 2 : 1, "");
                 loadedSpacewarp = Val<int>(spacewarp);
+                // build\dlss-preset: absent = Transformer (K, the mod's default since v1599), else its first letter; another preset shows as itself
+                var dp = env.P("build", "dlss-preset"); string preset = "K";
+                try { if (File.Exists(dp) && File.ReadAllText(dp).Trim() is { Length: > 0 } t) preset = char.ToUpperInvariant(t[0]).ToString(); } catch (IOException) { }
+                Select(dlssModel, preset, "Preset " + preset);
+                loadedDlssModel = preset;
                 // v1440: the saved state with both on (hand-made knobs, an older launcher) or a mode Spacewarp cannot use: Spacewarp wins in
                 // the form (as the mod does since v1437); Save writes it
                 if (EnforceSpacewarpRules(false) is { Length: > 0 } fixedNote) SetSettingsMsg((settingsMsg + " " + fixedNote + " Save to keep it.").Trim(), Ui.Gold);
             }
             RefreshAaNote();
-            if (showFeatures) SetSettingsMsg("Each switch is saved at once. It applies the next time VR starts.", Ui.Dim);
         }
         catch (Exception ex) { SetSettingsMsg("Cannot read feature state: " + ex.Message, Ui.Bad); }
         finally { loadingFeatures = false; }
@@ -1322,32 +1510,43 @@ sealed class MainForm : Form
 
     void SetFeature(Feature f, ArtCheck row)
     {
+        void Say(string text, Color c) { if (f.Group == "logs") SetLogMsg(text, c); else SetFeatMsg(text, c); }  // on the row's own page
         try
         {
             Features.Set(FeatureBuild, f, row.Checked);
             SyncDotoFeatures();
-            SetSettingsMsg($"{f.Label}: {(row.Checked ? "on" : "off")}. Applies the next time VR starts.", Ui.Good);
+            Say($"{f.Label}: {(row.Checked ? "on" : "off")}. Applies the next time VR starts.", Ui.Good);
         }
         catch (Exception ex)
         {
             LoadFeatures();  // the boxes always show what is really on disk
-            SetSettingsMsg("Not changed: " + ex.Message, Ui.Bad);
+            Say("Not changed: " + ex.Message, Ui.Bad);
         }
     }
 
     void RestoreFeatureDefaults()
     {
+        if (MessageBox.Show(this, "Set every switch back to its default?\n\nThat is every check box on the Features and Logs pages, plus Spacewarp and Performance mode on the Settings page. " +
+                "The other settings (resolution, anti-aliasing, turning, cutscenes) keep their values.", "Restore defaults", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         try
         {
             Features.RestoreDefaults(FeatureBuild, features);
             SyncDotoFeatures();
             LoadFeatures();
-            SetSettingsMsg("Defaults restored. Your saved tuning files were kept. Applies the next time VR starts.", Ui.Good);
+            SetFeatMsg("Defaults restored. Your saved tuning files were kept. Applies the next time VR starts.", Ui.Good);
         }
-        catch (Exception ex) { LoadFeatures(); SetSettingsMsg("Not restored: " + ex.Message, Ui.Bad); }
+        catch (Exception ex) { LoadFeatures(); SetFeatMsg("Not restored: " + ex.Message, Ui.Bad); }
     }
 
-    void SetSettingsMsg(string text, Color c) { settingsMsg = text; settingsMsgColor = c; pages[PSettings].Invalidate(); }
+    void SetFeatMsg(string text, Color c) { featMsg = text; featMsgColor = c; pages[PFeatures].Invalidate(); }
+
+    /// <summary>The Settings message line; it is as high as its text.</summary>
+    void SetSettingsMsg(string text, Color c)
+    {
+        if (text == settingsMsg && c == settingsMsgColor) return;
+        settingsMsg = text; settingsMsgColor = c; LayoutSettings(); pages[PSettings].Invalidate(true);
+    }
 
     void ApplyToForm(Prefs d, Prefs? onlyIfSameAs)
     {
@@ -1377,7 +1576,7 @@ sealed class MainForm : Form
             var d = LoadWithDefaultAa();
             prefs = d;
             ApplyToForm(d, null);
-            SetSettingsMsg((File.Exists(env.SettingsFile) ? "Loaded build\\vr-settings.cfg. The in-game VR menu wins: the launcher shows what the game saved. Changes apply the next time VR starts. " : "No saved file yet; showing defaults. ") + DlssProvider.Status(env.Root), Ui.Dim);
+            SetSettingsMsg((File.Exists(env.SettingsFile) ? "Loaded build\\vr-settings.cfg. " : "No saved file yet; showing defaults. ") + DlssProvider.Status(env.Root), Ui.Dim);
         }
         catch (Exception ex) { SetSettingsMsg(ex.Message, Ui.Bad); }
         LoadFeatures();
@@ -1392,7 +1591,8 @@ sealed class MainForm : Form
         {
             var d = LoadWithDefaultAa(); ApplyToForm(d, prefs); prefs = d;
             // Performance mode (the saved renderer and its knobs) and Spacewarp follow too, unless edited here and not yet saved
-            if (perf != null && spacewarp != null && Val<int>(perf) == loadedPerf && Val<int>(spacewarp) == loadedSpacewarp) LoadFeatures();
+            if (perf != null && spacewarp != null && Val<int>(perf) == loadedPerf && Val<int>(spacewarp) == loadedSpacewarp && Val<string>(dlssModel) == loadedDlssModel) LoadFeatures();
+            if (page == PLogs) _ = RefreshLogSize();  // logs deleted in Explorer meanwhile
         }
         catch (Exception ex) { SetSettingsMsg(ex.Message, Ui.Bad); }
     }
@@ -1444,6 +1644,7 @@ sealed class MainForm : Form
                 if (swChoice == 2) note += " Set the headset to 90 Hz: Spacewarp Always renders every second frame, so the game needs 45 fps.";  // v1439 (v1588: Always only)
                 if (manual.Count > 0) note += " Only one frame generation may run; switch these off yourself: " + string.Join(" ", manual);
             }
+            if (Val<string>(dlssModel) is var model && model != loadedDlssModel) { File.WriteAllText(env.P("build", "dlss-preset"), model); loadedDlssModel = model; }
             loadedPerf = perfChoice; loadedSpacewarp = swChoice;
             if (features.FirstOrDefault(f => f.Id == "performance-mode") is { } pf && Features.State(FeatureBuild, features)[pf.Id].On != (perfChoice >= 1))
                 Features.Set(FeatureBuild, pf, perfChoice >= 1);

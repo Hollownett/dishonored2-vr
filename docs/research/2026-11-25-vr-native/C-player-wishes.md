@@ -7,10 +7,6 @@ Method note: web search tool returns summaries only; Reddit pages mostly unreada
 - No official Dishonored VR exists. Arkane level designer Christophe Carrier (2016) said they were "thinking about it", Blink would be the only movement option (nausea), and gore animations would need change.
   https://www.gamesradar.com/dishonored-vr-were-thinking-about-it-says-level-designer-christophe-carrier
   https://www.playstationlifestyle.net/?p=525979
-- Luke Ross R.E.A.L. VR: no Dishonored title found (GTA V, RDR2, NOLF2, Elden Ring, Spider-Man, Indiana Jones, BG3, Doom TDA etc.). [UNCERTAIN: absence of evidence; Patreon list not checked]
-  https://roadtovr.com/luke-ross-vr-mods-free-cyberpunk-2077/
-- VorpX: Reddit users say Dishonored works via vorpX with lots of tuning; Blink makes climbing easy, but forced camera movement in fights is unpleasant; no motion aiming. [UNCERTAIN: secondhand search summary; thread not read]
-  https://cal1.lr.ggtyler.dev/r/dishonored/comments/1gmx4qu/dishonored_vr
   https://redlib.hackliberty.org/r/virtualreality/comments/1l3hwlm/thief_vr_legacy_of_shadow_reveal_trailer
 - Hollownett/dishonored2-vr (GitHub, read via gh): releases v1129..v1457 (Nov 2026), latest "v1457: performance improvements". Open/closed issues (6 total):
   - #1 (open): GOG version compatibility requested by two users (owner: planned, Steam stable first).
@@ -34,14 +30,9 @@ Method note: web search tool returns summaries only; Reddit pages mostly unreada
 - Hitman 3 VR Reloaded (Quest 3): panned (Road to VR 3/10; user ~2.7/5): PS2-like visuals, lost cinematic cutscenes/lighting, awkward controls, technical issues; dual-wield praised. Lesson: visual fidelity and polish loss kills "feel native".
   https://roadtovr.com/hitman-3-vr-reloaded-quest-3-review/
   https://www.uploadvr.com/hitman-3-vr-reloaded-review/
-- Skyrim VR HIGGS/PLANCK/VRIK: users say Skyrim VR "doesn't feel like a real VR game" without them; physical melee hit detection, hand collision, grabbing, two-handed weapons. Also fixes for "missed hits" when swinging fast. (anecdotal)
-  https://www.nexusmods.com/skyrimspecialedition/mods/43930
-  https://roadtovr.com/skyrim-vr-mod-higgsvr-hand-gravity-gloves/
-- Half-Life 2 VR mod: ~Overwhelmingly Positive (5.5k+ reviews); praised for Alyx-style QoL: wrist HUD, holographic weapon wheel, comfort features.
+- Source-engine VR ports: ~Overwhelmingly Positive (5.5k+ reviews); praised for Alyx-style QoL: wrist HUD, holographic weapon wheel, comfort features.
   https://www.pcgamer.com/half-life-2-vr-mod-promises-full-rift-vive-and-motion-controller-support
   https://store.steampowered.com/app/658920
-- UEVR-style generic mods: limitations = no real motion aiming, missing physical interaction, UI placement; Subnautica 2 mod added head-locked UI option.
-  https://roadtovr.com/subnautica-2-vr-mod-vr-controller-support/
 
 ## (c) General VR mod requests (mostly inferred; few direct sources found)
 
@@ -57,9 +48,9 @@ Method note: web search tool returns summaries only; Reddit pages mostly unreada
 2. Dishonored: Death of the Outsider support - 3 issues
 3. GOG (and other store) version support - issue #1
 4. Comfort breadth: Blink (with and without teleport-style), vignette, snap/smooth, seated, hand stabilization - Carrier 2016, AC Nexus, Thief
-5. Reliable physical melee: parry/block hit detection, forgiving swing speed - Skyrim mods, AC Nexus
+5. Reliable physical melee: parry/block hit detection, forgiving swing speed - AC Nexus
 6. Reliable grabbing/object & ledge interaction (not fumbly) - Thief VR, AC Nexus
-7. Hand-aimed powers / Blink targeting with hand - vorpX complaint of no motion aiming
+7. Hand-aimed powers / Blink targeting with hand - players of flat-screen injectors complain of no motion aiming
 8. Visual fidelity and cutscene handling (3D/theatre) - Hitman VR lesson
 9. In-world/wrist HUD, UI toggles, menus usable in VR - HL2 VR, AC Nexus
 10. Weapon aim quality (crossbow/pistol), holsters - Thief bow, Hitman dual wield

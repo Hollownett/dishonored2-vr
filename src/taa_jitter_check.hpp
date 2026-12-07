@@ -13,7 +13,7 @@
 #include <string>
 
 namespace d2vr {
-// Every-frame phase check (the rival's "phaseloop" idea, our own code). The native TAA dispatch's per-view constants (CS b1,
+// Every-frame phase check (a "phaseloop" check, our own code). The native TAA dispatch's per-view constants (CS b1,
 // CBPerViewGlobals, 0x320 bytes; offsets from the TAA shader source in base/shaderCache) hold the jitter its image was rendered
 // with: cb_projectionmatrix (0xb0) and cb_previousprojectionmatrix (0x170) store the frustum shift 2*jitter (+ off-centre) at
 // floats 8 and 9, cb_jittervectors (0x1d0) the current jitter. Its "previous" half equals the current one in paired views

@@ -1699,6 +1699,8 @@ public:
         std::lock_guard<std::mutex> l(feed_m_);
         return copy_draw_[side];
     }
+    // v1645: a weapon entity's decl's own name (lower case; DOTO's blades: .../ply_billie_assassinsword01.def, .../ply_billie_knife01.def)
+    template<class Read> static std::string decl_own_name(Read& read,std::uintptr_t entity) {return entity_decl_name(read,entity,0x8);}
     // v1104: the slot-1 item's component type as the grip-clip table keys it (1 pistol, 2 crossbow, 0 other/unknown). The decl names
     // do not carry the kind (the dual-wield notes), so this is the same arkCpntWeaponGun / arkCpntWeaponCrossbow test the copy code uses.
     template<class Read> static int weapon_type(std::uintptr_t base,Read& read,std::uintptr_t entity) {

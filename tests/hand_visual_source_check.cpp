@@ -131,7 +131,7 @@ int main() {
         while(t<.15-1e-9) {o=r.step();t+=dt60;}
         CHECK(near(o.drawn.position.x,.08,1e-9) && !o.blending);
         o=r.step();CHECK(near(o.drawn.position.x,.08) && !o.changed);
-        CHECK(HandVisualSource::blend_seconds==.15);
+        {volatile double bs=HandVisualSource::blend_seconds;CHECK(bs==.15);}
         // and back: every source change blends
         r.in.body_contact=false;r.in.world_hit_near=false;o=r.step();CHECK(o.changed && o.blending && o.source==VisualSource::clamp);
         o=r.run(.16);CHECK(near(o.drawn.position.x,0) && !o.blending);
@@ -144,7 +144,7 @@ int main() {
         q.step();   // the first frame has no dt
         for(int i=0;i<60 && !snapped;++i) {const auto o=q.step();t+=dt60;if(o.snapped) {snapped=true;at=t;CHECK(o.source==VisualSource::clamp);}}
         CHECK(snapped && at>.24-1e-9 && at<.26+1e-9);
-        CHECK(HandVisualSource::snap_gap==.35 && HandVisualSource::snap_seconds==.25);
+        {volatile double sg=HandVisualSource::snap_gap,ss=HandVisualSource::snap_seconds;CHECK(sg==.35 && ss==.25);}
         // it stays distrusted while far, and is trusted again once the body is back within 0.30 m
         for(int i=0;i<30;++i) CHECK(q.step().source==VisualSource::clamp);
         q.in.body=pose_at(.2);q.in.clamp=pose_at(.2);q.run(.3);

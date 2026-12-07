@@ -7,7 +7,7 @@ that path, with LT kept as the fallback for every power.
 
 ## 1. What the references actually do
 
-**Dishonored 1 VR ([VR-Stereo-Hub/Dishonored-VR](https://github.com/VR-Stereo-Hub/Dishonored-VR)).**
+**Dishonored 1 VR (community port).**
 Powers, crossbow and pistol are aimed along the hand ray, and LT casts. The motion sword is a
 hand-speed **edge detector** that pulses RT, with the speed threshold adjustable in the F10
 panel and the log counting **near misses** so the threshold can be tuned to the player's arm.
@@ -36,10 +36,10 @@ pull the object in, then catch it. The thread shows the cost: the flick is "very
 the hang of at first" and a small or slow motion fails silently. A flick suits a *committing,
 reversible* action with visible feedback and generous tolerance, and needs a fallback.
 
-**Skyrim VR.** VRIK and Spell Wheel VR show the two reliable answers in that ecosystem —
+**a flat Havok game.** full-body IK and Spell Wheel VR show the two reliable answers in that ecosystem —
 pose-driven hand/body states, and a hand-centred radial selector — rather than gesture
 recognition. (Both Nexus pages block fetching, so I could not read their descriptions;
-[Spell Wheel VR](https://www.nexusmods.com/skyrimspecialedition/mods/47630).)
+Spell Wheel VR.)
 
 **Locomotion, comfort, recognisers.** [Natural Locomotion](https://store.steampowered.com/app/798810/Natural_Locomotion/)
 maps arm swing 1:1 onto stick output and reports reduced sickness because the arm motion

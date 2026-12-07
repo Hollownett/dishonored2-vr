@@ -653,6 +653,7 @@ private:
     inline static std::array<std::array<std::atomic<std::uint64_t>,2>,pass_slots> weapon_pass_near_unplaced_{}; // v1237: [same axes, other]
     inline static std::array<std::atomic<std::uint64_t>,4> placed_view_frame_{}; // v1237: placed draws whose view frame [is, is not] the publish's; v1243: [same, +1, -1, other]
     inline static std::array<std::atomic<std::uint64_t>,4> shadow_place_{}; // v1238: held-shadow draws [not a held thing's, placed, near a held thing unplaced, VP unreadable]
+    inline static std::array<std::atomic<std::uint64_t>,2> mark_only_draws_{}; // 2026-12-05: draws of a mark-only side [marked held, not marked (no paired mask, rig, body)]
 public:
     inline static std::atomic<bool> held_shadow_place{true}; // v1238: build/no-held-shadow-place
 private:
@@ -1196,7 +1197,7 @@ private:
             out.camera_ok=inverse(rec.m[2],inverse_own);if(out.camera_ok) mul(rec.has_prev?rec.prev_vp:rec.m[2],inverse_own,out.camera); // reset: no motion
             return;
         }
-        // Draws the chain cannot prove (rival's PrevCorrection idea): a previous MVP cached from the other eye's view (case A:
+        // Draws the chain cannot prove (a previous-MVP correction): a previous MVP cached from the other eye's view (case A:
         // R(n-1) for the left eye, L(n) for the right) moved into this eye's last view, VP_own(n-1) * inverse(VP_source).
         const EyeView* own=nullptr;const EyeView* source=nullptr;const std::uint32_t source_frame=out.eye && own_step==1?out.frame:out.frame-1;
         for(const auto& r:eye_records_[out.eye]) if(r.valid && r.frame==out.frame-own_step) own=&r;
@@ -1437,7 +1438,7 @@ private:
                 const weapon_draw::Mat vp=weapon_draw::widen(lvp);float placed[16],unused[16];bool own=false;
                 const auto r=weapon_draw::Place::place_one_view(vp,vp,cur,placed,unused,own,nullptr,draw_key(s,*sh));
                 shadow_place_[r.side>=0?1:r.near_side>=0?2:0].fetch_add(1,std::memory_order_relaxed);
-                if(r.side>=0) {weapon_perf::placed_draw();return bind_pool(c,s,*sh,placed,nullptr,&r);}
+                if(r.side>=0 && !r.mark_only) {weapon_perf::placed_draw();return bind_pool(c,s,*sh,placed,nullptr,&r);}   // 2026-12-05: a mark-only side's shadows stay the game's
             } else shadow_place_[3].fetch_add(1,std::memory_order_relaxed);
         }
         // v1162: a rig draw (rig_mask.hpp: binds an arm/body skin buffer) keeps the engine's own rows in alternate mode: the mod re-poses
@@ -1565,8 +1566,16 @@ private:
                 const auto started=timed?__rdtsc():0;
                 const bool rig=RigMask::draw_is_rig();
                 weapon_draw::Place::tl_pass_=pass;   // v1364 diagnostics (held-draw-trace.csv)
-                const auto r=weapon_draw::Place::place(frame,&weapon_views,cur,have_prev?prev:nullptr,placed,placed_prev,
+                auto r=weapon_draw::Place::place(frame,&weapon_views,cur,have_prev?prev:nullptr,placed,placed_prev,
                     have_view?static_cast<int>(view.eye):-1,pass_eye,still,draw_key(s,*sh),!rig && weapon_perf::enabled());   // v1284 (B6): the near census probes, diagnostics only
+                // 2026-12-05 (Fable 5.2 review): a mark-only side (a thing the game carries in stereo, dxgi_probe.cpp) only names the draw's hand.
+                // The draw is marked held for the paired rig mask (spacewarp v2 moves it, a carried glass bottle too, with the hand) and keeps
+                // the game's rows and history exactly as v1343 left them: from here on it is an unplaced draw.
+                if(r.side>=0 && r.mark_only) {
+                    if(RigMask::paired.load(std::memory_order_relaxed) && !rig && !r.body) {RigMask::mark_held_side(r.side);mark_only_draws_[0].fetch_add(1,std::memory_order_relaxed);}
+                    else mark_only_draws_[1].fetch_add(1,std::memory_order_relaxed);
+                    r=weapon_draw::Result{};
+                }
                 // v1237 census: per pass, unplaced draws within a held thing's reach [same axes, other]; placed draws whose classified view is
                 // another engine frame than the publish they were placed from (the two eyes of one render on different hand poses)
                 if(r.side<0 && r.near_side>=0) weapon_pass_near_unplaced_[pass_index][r.near_like?0:1].fetch_add(1,std::memory_order_relaxed);
@@ -2313,7 +2322,7 @@ inline std::string ObjectMotion::weapon_status_json() {
        <<",\"placed_view_frame\":["<<placed_view_frame_[0].load()<<','<<placed_view_frame_[1].load()<<','<<placed_view_frame_[2].load()<<','<<placed_view_frame_[3].load()<<']'
        <<",\"hand_lock\":"<<weapon_draw::HandLock::json() // v1243
        <<",\"arm_slip\":"<<weapon_draw::HandLock::slip_json() // v1247
-       <<",\"shadow_place\":["<<shadow_place_[0].load()<<','<<shadow_place_[1].load()<<','<<shadow_place_[2].load()<<','<<shadow_place_[3].load()<<']' // v1238
+       <<",\"shadow_place\":["<<shadow_place_[0].load()<<','<<shadow_place_[1].load()<<','<<shadow_place_[2].load()<<','<<shadow_place_[3].load()<<']'<<",\"mark_only\":["<<mark_only_draws_[0].load()<<','<<mark_only_draws_[1].load()<<']' // v1238
        <<",\"own_prev_by_gap\":"<<weapon_draw::Place::own_prev_json()<<",\"near_cull\":"<<(weapon_draw::Place::cull.load()?"true":"false") // v1284 (C5, B1)
        <<",\"skip\":[";
     // One name per weapon_draw::Stage, in enum order. v1016 read past this list (`unbound` was added to the enum but not here) when

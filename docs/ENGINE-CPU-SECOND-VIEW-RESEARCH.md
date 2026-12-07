@@ -126,10 +126,10 @@ calls instead of being baked in by Map(DISCARD)"):
 
 ### 3.3 How the reference mods do it, and why it does not transfer
 
-- **BetterVR 1.0 (Cemu, Vulkan)** [brief + inf]: the emulator owns the guest's uniform memory and translates the guest command
+- **A Cemu/Vulkan VR renderer** [brief + inf]: the emulator owns the guest's uniform memory and translates the guest command
   stream itself. It can re-submit a pass with the right-eye camera values. Here the matrices are composed by game code on
   the CPU and frozen into D3D11 lists we do not translate.
-- **Dying Light VR** [brief]: uses the Chrome Engine's own record-once / play-per-eye path. The Void engine exposes no such
+- **another engine's VR port** [brief]: uses the Chrome Engine's own record-once / play-per-eye path. The Void engine exposes no such
   path. The only related bit is the unverified `item+0xf4 & 0x100` cached-list flag (U-3).
 - **reference VR mod** [brief]: D3D12 view instancing. D3D11 has no view instancing (ENGINE-PERF-PLAN.md:71). NVIDIA's NVAPI
   multi-view would still need every vertex shader rewritten.

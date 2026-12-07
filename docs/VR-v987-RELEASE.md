@@ -47,7 +47,7 @@ marginal effect is the difference from the step before it. The first run at 10:2
 ## 5. What the numbers still say
 
 Engine per-view CPU is the limit: ~10.5 ms for two views against an 11.1 ms budget at 90 Hz, GPU ~55% busy, resolution
-independent. The DOOM Eternal VR work (EternalVR, id Tech 7) is the same architecture and reports the same profile: stereo is 2.5x
+independent. The DOOM Eternal VR work (the id Tech reference, id Tech 7) is the same architecture and reports the same profile: stereo is 2.5x
 mono CPU, command recording is the serial critical path, sharing culling between eyes measured *slower* (152.8 -> 143.1 ticks/s),
 and their Quest-3-size target on a 4080 is 72 Hz.
 

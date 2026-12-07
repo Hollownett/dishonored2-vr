@@ -341,11 +341,11 @@ snippets are not sufficient evidence for either implementation or permission.
 
 | Reference | Reuse decision | Dishonored 2 boundary |
 |---|---|---|
-| [Dishonored VR](https://github.com/VR-Stereo-Hub/Dishonored-VR/tree/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec), zlib/libpng | Adapt its snap-turn edge/rearm/expiry policy; directly reuse its pure parent-relative finger screw-blending mathematics. Follow its controller/menu ownership, measured palm calibration and animation handoff practices. | UE3/D3D9 addresses, camera influences and mesh formats do not apply to Void/D3D11. Its floating-hand mesh cut is not the requested connected-arm/body solution. |
-| [BioShock trilogy VR](https://github.com/VR-Stereo-Hub/bioshock-trilogy-vr/tree/41f004bc6a1e4fa8be0d0e0749f9ac5a0453e75e), MIT | Use its D3D11/OpenXR frame, rendered-pose tagging, focus recovery and replay structure as the runtime reference. Port small applicable pieces into the existing bridge rather than replacing the verified renderer wholesale. | Engine camera/weapon bindings must be measured in Void. The reference documents renderer-dependent pose-generation lag; its constant is not a Dishonored 2 setting. |
-| [FEAR2VR TurnController](https://github.com/praydog/FEAR2VR/blob/d060da9d3c2c67b0ca85d489e47f304b873dcc73/src/mods/TurnController.cpp), MIT | Follow heading feedback, input-settle checks, liveness cancellation and a native look API. Verify a requested turn is actually retained by the engine. | Its LithTech API, sensitivity and correction gains are not portable. A synthetic stick pulse cannot establish a fixed angle in Void. |
+| Dishonored VR, zlib/libpng | Adapt its snap-turn edge/rearm/expiry policy; directly reuse its pure parent-relative finger screw-blending mathematics. Follow its controller/menu ownership, measured palm calibration and animation handoff practices. | UE3/D3D9 addresses, camera influences and mesh formats do not apply to Void/D3D11. Its floating-hand mesh cut is not the requested connected-arm/body solution. |
+| BioShock trilogy VR, MIT | Use its D3D11/OpenXR frame, rendered-pose tagging, focus recovery and replay structure as the runtime reference. Port small applicable pieces into the existing bridge rather than replacing the verified renderer wholesale. | Engine camera/weapon bindings must be measured in Void. The reference documents renderer-dependent pose-generation lag; its constant is not a Dishonored 2 setting. |
+| A published VR turn controller, MIT | Follow heading feedback, input-settle checks, liveness cancellation and a native look API. Verify a requested turn is actually retained by the engine. | Its LithTech API, sensitivity and correction gains are not portable. A synthetic stick pulse cannot establish a fixed angle in Void. |
 | [Khronos OpenXR frame guide](https://github.com/KhronosGroup/OpenXR-Guide/blob/main/chapters/frame_submission.md) and [hello_xr](https://github.com/KhronosGroup/OpenXR-SDK-Source/blob/main/src/tests/hello_xr/openxr_program.cpp) | Follow the standard frame loop, same-time eye/head/controller location, action profiles and swapchain ownership. | The application must submit the pose actually used for the game image, even when engine rendering spans frames. |
-| UEVR `4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d` | Research reference only in this plan: the checked root LICENSE reserves rights; no source-copy permission is assumed. | Its Unreal injection is not a Void adapter. |
+| a generic injector `4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d` | Research reference only in this plan: the checked root LICENSE reserves rights; no source-copy permission is assumed. | Its Unreal injection is not a Void adapter. |
 
 Implementation order and acceptance gates:
 
@@ -699,7 +699,7 @@ game's normal menu. Build outputs and diagnostic reports stay in this workspace.
 | Resolution measurement | Last native eye source was 1920x1103; the large scene viewport was 1632x936, about 85% per dimension. VDXR recommended 2496x2688 per eye. Direct decompilation of the scale selector at RVA `0x377540` confirms forced X/Y fractions accept only values through 1.0. Setting 100% cannot create a headset-sized scene above the desktop output. |
 | Full-scale test failure | `head_v4 --full-render-scale` stalled in XR submission and did not finish restoration. Preserved thread stacks show Present waiting in VDXR while a VDXR thread waits on this diagnostic's observer mutex. This supports a lock cycle in the observer; it does not prove that resolution caused the hang or the visible artifacts. Evidence: `head-v4-full-scale-stalled-*`. |
 | Observer and D3D11 isolation candidates | `head_v5` limits observers to the game's exact context/Present thread and releases the observer lock before XR calls. `head_v6/v7` use native D3D11.1 context-state swapping around XR to restore the game pipeline. The real WARP-device check passes for normal and exception exits. These candidates have no live-game stability result. |
-| Symmetric-frustum comparison | `head_v7 --symmetric-frustum` uses an enclosing symmetric projection with matching scalar FOV and submitted XR FOV. Optical checks pass, including scalar-to-matrix consistency. This tests the native frustum-consumer hypothesis from EternalVR's light-tile investigation; no headset comparison or artifact fix is claimed. |
+| Symmetric-frustum comparison | `head_v7 --symmetric-frustum` uses an enclosing symmetric projection with matching scalar FOV and submitted XR FOV. Optical checks pass, including scalar-to-matrix consistency. This tests the native frustum-consumer hypothesis from the id Tech reference's light-tile investigation; no headset comparison or artifact fix is claimed. |
 | Controller input delivery, headset failure | `head_v12 --controllers` notifies the game's native device-change handler after the virtual pad becomes active. The game read VR pad values 7,402 times, including 5,556 nonzero reads. The user's latest correction reports a black headset image with a few light dots and no opportunity to test movement; this supersedes the earlier positive answer. Input delivery is verified; visible gameplay controls are not. The v12 frame pixels were not preserved, so that image's cause cannot be concluded from submission counters. All hooks/settings restored; evidence: `artifacts/head-v12-live-10276/`. Tracked hand/weapon aiming and grabbing remain unimplemented. |
 | Recommended output live result | `head_v11 --headset-size` overrides renderer helper `0x346320`, updates the native cached size read by getters `0x346760/0x346750`, and resizes DXGI and XR eyes. A live native scene viewport was `[0,0,2495,2687]`; both eye textures were 2496x2688. The test submitted 572 gameplay layers, applied/restored 2,654 head poses and restored all hooks, scale, cached dimensions and desktop output. User confirmed clearer resolution. Evidence: `artifacts/head-v11-live-10276/`. |
 | Eye timing defect | The same test had 771 empty XR layers out of 1,343 Presents. Backbuffer binding counts varied between 0 and 9; the current capture accepted only two bindings. This makes binding-count-based eye completion unreliable. User reported flickering; saved eye images also retain shading/edge artifacts. Resolution alone does not fix these defects. |
@@ -977,17 +977,17 @@ are under `artifacts/research/vr-comparison-2026-10-07/`.
 
 | Reference | Useful finding and applicability |
 | --- | --- |
-| [Dishonored VR](https://github.com/VR-Stereo-Hub/Dishonored-VR/tree/7c1cb8a323e889220d33e62dbb7ed2b64ec765a5) | Separate stereo, OpenXR actions, gamepad composition, hand rig, weapon attachment and interaction hooks. Its UE3/x86/D3D9 engine offsets cannot be reused for Dishonored 2. The inspected license is zlib/libpng. |
-| [EternalVR](https://github.com/ArcadaLabs-Jason/EternalVR/tree/2c6b6389459617dae52b41399172281880bdf824) | MIT source for DOOM Eternal: native engine-size hooks, input routing, menus and per-eye histories. Its Vulkan/id Tech 7 addresses and layouts do not transfer to Void/D3D11. Full independent arm rigging is still listed as planned; it is not proof of completed hands. |
+| Dishonored VR | Separate stereo, OpenXR actions, gamepad composition, hand rig, weapon attachment and interaction hooks. Its UE3/x86/D3D9 engine offsets cannot be reused for Dishonored 2. The inspected license is zlib/libpng. |
+| an id Tech VR reference | MIT source for DOOM Eternal: native engine-size hooks, input routing, menus and per-eye histories. Its Vulkan/id Tech 7 addresses and layouts do not transfer to Void/D3D11. Full independent arm rigging is still listed as planned; it is not proof of completed hands. |
 | [KHARVOX](https://github.com/CactusVRStudios/KHARVOX/tree/ff348bbd62204067fe6e16abc99be2526cd08dc0) | MIT source for DOOM 2016. It changes the engine's size accessors as well as graphics output and checks engine image-allocation capacity. Its documented static controller hands are a different target from connected native arms. |
 | [Dishonored 2 headtracking](https://github.com/itsloopyo/dishonored-2-headtracking/tree/0dc9036a9b5e9ce3161c38d7f89ffeac34a20e47) | MIT, exact-build Void camera/game-state/collision research. Existing camera adaptation is credited in `THIRD_PARTY_NOTICES.md`; this project provides no stereo or controller rig. |
 | [disrev](https://github.com/chipolux/disrev/tree/e9cf30eec5fa3d35eeef9c448f12f8c711a5914c) | Dishonored 2 resource and entity-format research. Useful for identifying assets, not a live rig or interaction API. No root license was found in the inspected tree; no code was copied. |
-| [UEVR](https://github.com/praydog/UEVR/tree/4ee5c6b6162dee2291fc75f9dfc57667f6d45a2d) | Readable examples of engine render-target resizing, D3D state preservation and input hooks. Engine hooks require UE4/5. The inspected license says all rights reserved; no code was incorporated. |
+|  | Readable examples of engine render-target resizing, D3D state preservation and input hooks. Engine hooks require UE4/5. The inspected license says all rights reserved; no code was incorporated. |
 | [CircuitLord Titanfall 2 installer](https://github.com/CircuitLord/CircuitLordVRModInstaller/blob/main/README.md) | Installer source is MIT; the full-body VR mod itself is closed source. Its implementation cannot be learned from the installer code. |
 | [TinyBlkDog Titanfall 2 repository](https://github.com/TinyBlkDog/titanfall2vr) | Indexed documentation describes another implementation. The live repository API returned 404; no current source or pinned revision could be inspected. |
 
-The strongest artifact lead is EternalVR's
-[light-tile investigation](https://github.com/ArcadaLabs-Jason/EternalVR/blob/2c6b6389459617dae52b41399172281880bdf824/docs/rig-findings/stereo-bin-tiles.md):
+The strongest artifact lead is the id Tech reference's
+light-tile investigation:
 an asymmetric rendered frustum disagreed with a symmetric light/decal tile grid.
 Their controlled scene comparisons and projection-derived tile fix address
 rectangular lighting patches. Our hook also writes an asymmetric explicit
@@ -996,7 +996,7 @@ and constants still need to be identified. Disabling its final temporal-AA pass
 did not remove the reported defects. Resolution and the tile hypothesis must be
 tested separately.
 
-For resolution, [EternalVR's engine-size analysis](https://github.com/ArcadaLabs-Jason/EternalVR/blob/2c6b6389459617dae52b41399172281880bdf824/docs/rig-findings/render-size.md)
+For resolution, an id Tech VR reference's engine-size analysis
 supports changing native output sizing before allocating eye targets. Direct
 Dishonored 2 analysis found a rendering size helper at RVA `0x346320`:
 `WindowFromDC` then `GetClientRect`, used by renderer callers `0x368b80`,
@@ -1018,7 +1018,7 @@ hit coordinates and native confirm/back input; menu state must suppress combat.
 The action-to-gamepad path and anchored menu panel are implemented in the
 candidate; the controller-ray pointer and native hit-coordinate path remain pending.
 
-For grabbing, [Dishonored VR's interaction hook](https://github.com/VR-Stereo-Hub/Dishonored-VR/blob/7c1cb8a323e889220d33e62dbb7ed2b64ec765a5/src/game/dishonored/interact_aim.cpp)
+For grabbing, Dishonored VR's interaction hook
 uses a controller ray anchored to a stable gameplay camera, preserving native
 selection and use rules. A rendered eye is an unsuitable gameplay anchor because
 it changes with eye/render passes. Dishonored 2 needs its own trace and carry
@@ -1118,13 +1118,13 @@ hooks. Rendering stereo and binding the player skeleton remain prerequisites.
 * [CircuitLord's Titanfall 2 conversion](https://github.com/CircuitLord/CircuitLordVRModInstaller)
   documents full-body IK, stereo, manual reloads, and campaign controls. Its
   installer is a useful quality reference; it is not a Dishonored 2 engine adapter.
-* [Dishonored VR](https://github.com/VR-Stereo-Hub/Dishonored-VR)
+* Dishonored VR
   targets the first game's 32-bit D3D9/UE3 path and documents tracked floating
   hands. Its VR design is relevant, but its game hooks do not transfer to the
   second game's engine.
 * [Arkane's engine presentation](https://media.gdcvault.com/gdc2017/Presentations/Sadoulet_Xavier_Couvidou_Laurent_Taking_Back_What.pdf)
   identifies Dishonored 2's Void engine and its id Tech 5 starting point.
-* [cosmic-tangerine's Dishonored 2 developer update, September 15, 2026](https://www.reddit.com/r/dishonored/comments/1wh88hg/got_dishonored_2_powers_working_in_vr_mod_update/)
+* [A community Dishonored 2 developer update, September 15, 2026](https://www.reddit.com/r/dishonored/comments/1wh88hg/got_dishonored_2_powers_working_in_vr_mod_update/)
   reports arm IK/visible body and hand-aimed powers, with stereo, detached sword
   control, and stealth takedowns still outstanding at that update. This is a
   creator report, not a release we have tested. No reusable public source was
@@ -1141,7 +1141,7 @@ hooks. Rendering stereo and binding the player skeleton remain prerequisites.
   integration references. It is flat headtracking, without VR stereo or hands.
   The ABI/copy layout is now independently verified in our running game; its
   reported metric world scale still needs a local measurement.
-* [Void Explorer](https://www.nexusmods.com/dishonored2/mods/30?tab=description)
+* Void Explorer
   supports D2/Death of the Outsider resources, model/skeleton previews and FBX
   import/export. It is a useful rig-inspection tool, not a VR runtime. Its author
   restricts modification/redistribution; no tool code or assets are incorporated.

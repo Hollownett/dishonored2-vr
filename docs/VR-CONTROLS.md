@@ -16,18 +16,18 @@ Grip is the side button under your middle finger, trigger the one under your ind
 <!-- vr-page:controllers|Controllers -->
 
 ## Left controller
-- **Y** — talk; hold for the pause menu.
+- **Y** — talk while a person's Talk prompt is offered (the prompt shows Y); otherwise hold for the pause menu.
 - **X** — hold for the left hand's wheel; point, release to equip in that hand.
 - **Stick** — move where you look; click to sprint.
 - **Menu** — pause; hold for the journal; flick the right stick for quick slots.
-- **Trigger** — talk or pickpocket with a free hand; otherwise fire or cast.
+- **Trigger** — pickpocket or loot with a free hand; otherwise fire or cast.
 - **Grip** — use or hold; hold at a keyhole to peek.
 
 ## Right controller
 - **B** — drink a health elixir.
 - **A** — hold for the right hand's wheel; point, release to equip in that hand.
 - **Stick** — turn; push up to jump (hold to swim up or climb); push down to crouch (hold to dive while swimming); click to zoom.
-- **Trigger** — select in menus; talk or pickpocket; hold with the sword to charge a strike.
+- **Trigger** — select in menus; pickpocket; hold with the sword to charge a strike.
 - **Grip** — use or hold; over your shoulder, draw the sword.
 
 <!-- vr-page:tips|Gestures -->
@@ -42,7 +42,7 @@ Grip is the side button under your middle finger, trigger the one under your ind
 
 ## Your hands
 <!-- vr-figure:enemy_grab|Palm on the guard: grip to hold, then pull hard away from him. -->
-- **Trigger on a person's prompt** — Talk, Pickpocket, or Loot on a lying body: the trigger does what the game's prompt says. The grip never does, so it will not become a choke by accident.
+- **Y on a person's Talk prompt** — talk. **Trigger on a person's prompt** — Pickpocket, or Loot on a lying body. The grip never does either, so it will not become a choke by accident.
 - **Grip a door or keyhole and keep holding** — peek through; let go to stop.
 - **Palm on a guard + grip, pull hard** — throw him down.
 - **Grip a guard's neck from behind** — choke him out.

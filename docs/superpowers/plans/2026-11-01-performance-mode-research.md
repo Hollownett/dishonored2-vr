@@ -54,7 +54,7 @@ Background: [plan F](2026-10-21-alternate-eye-f.md), [VR-PERF-LAPTOP.md, Perform
    session at 90 Hz with FSR4 Quality: pace p50 13.57 ms and 21.9% missed slots. AER saves about 23% in the sim, so it would be
    about 10.4 ms p50 (an estimate), still near the 11.1 ms budget.
 6. **Inherent AER artifacts, for Phase 3.** These are real, but they are not what the user reports:
-   - moving things and stick motion are one frame apart between the eyes (R.E.A.L. VR GTA V README; UEVR docs: AFR "causes eye
+   - moving things and stick motion are one frame apart between the eyes (a generic injector GTA V README; a generic injector docs: AFR "causes eye
      desyncs");
    - snap turns: the planner refreshes paired only on a pose-epoch change (`src/dxgi_probe.cpp:7882`);
    - prediction horizon: each Setup locates for `predictedDisplayTime + period` (`src/game_xr.hpp:2051`), but its image shows two
@@ -213,7 +213,7 @@ Background: [plan F](2026-10-21-alternate-eye-f.md), [VR-PERF-LAPTOP.md, Perform
       depth.
 - [ ] Lab prototypes:
   - (a) stale-eye reprojection with depth, the camera delta and MVs, with holes filled from the fresh eye;
-  - (b) synchronized AER: hold the world every other frame (UEVR Synchronized Sequential; the rival mod's held RunFrame). This
+  - (b) synchronized AER: hold the world every other frame (a generic injector Synchronized Sequential; the reference's held RunFrame). This
     needs the game tick / time-manager ABI.
 - [ ] Port the winner.
 

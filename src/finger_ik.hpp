@@ -24,15 +24,14 @@ inline constexpr std::array<std::array<double,3>,5> finger_limit_degrees{{{70,50
 // (palmar and radial abduction), its MCP and IP extend; a finger never opens past straight. A thumb the bind pose leaves inside a seat or
 // under a slab opens this far and then closes around it. Row = finger, column = chain joint.
 inline constexpr std::array<std::array<double,3>,5> finger_open_degrees{{{-45,-5,-15},{0,0,0},{0,0,0},{0,0,0},{0,0,0}}};
-// The empty hand's resting pose (2026-11-28, user: "use default finger positions same as in the Cyberpunk mod, in both D2 and DOTO"):
-// CyberpunkVRPort's recorded rest grip (github.com/dariulone/cyberpunk-vr-port, MIT, mods/config/CyberpunkVR_RestGrip_{Left,Right}.ini:
-// one frame of Cyberpunk's own empty-handed animation per hand, replayed for an empty hand under its grip/trigger gestures) as each
+// The empty hand's resting pose (2026-11-28, user: "use default finger positions, in both D2 and DOTO"):
+// a recorded rest grip (one frame of an empty-handed animation per hand, replayed for an empty hand under its grip/trigger gestures) as each
 // joint's flexion from a straight finger (about the bone's flexion axis; its few degrees of spread and twist are left out). The middle
 // joints lead, a relaxed hand; finger_angles' path is knuckle-led. The thumb's CMC is relaxed_share's 21 degrees (the two rigs'
 // metacarpal frames do not compare). [side 0 left, 1 right][finger][joint]. no_rest_pose: the v1523 floor (relaxed_share on the path).
-// v1533 (user, headset v1532: "make the right arm's rest pose the same as the left one, like the Cyberpunk mod, a little less awkward";
+// v1533 (user, headset v1532: "make the right arm's rest pose the same as the left one, a little less awkward";
 // Fable 5.2, lab renders on Corvo's and Emily's hands): ONE pose for both hands (the embedded arm skeletons are exact mirrors, so one row
-// draws the same hand on both sides): Cyberpunk's relaxed LEFT recording (its right one was a near fist), with an even index-to-pinky
+// draws the same hand on both sides): the relaxed LEFT recording (the right one was a near fist), with an even index-to-pinky
 // cascade (PIP 28 -> 38 -> 45 -> 50, MCP 16 -> 20 -> 24 -> 28: the recording's 14-19 degree knuckles gave D2's long fingers a slight claw),
 // the thumb alongside the index.
 inline constexpr std::array<std::array<std::array<double,3>,5>,2> finger_rest_degrees{{
@@ -155,7 +154,7 @@ inline constexpr double finger_buried_release=.002;
 // G2: the half extents (m) of the slab a world probe hit stands for (slab_shape's `half`): a fingertip cast is evidence of about a finger's reach, the palm cast
 // of a palm's; slab_shape's own default (.12) is the old 24 cm plane. A finger whose tip lies past a small slab's edge drops over it (a table's edge).
 inline constexpr double finger_slab_half_tip=.05,finger_slab_half_palm=.07;
-// HIGGS clamps a finger's openness to 0.2 "to not overcurl the finger": a hand holding something closes to curl 0.8 at most, whatever
+// A finger's openness is clamped to 0.2 "to not overcurl the finger": a hand holding something closes to curl 0.8 at most, whatever
 // the grip says and whatever the contact leaves.
 inline constexpr float held_min_openness=.2f,held_curl=1.f-held_min_openness;
 // The thumb's hinges, a power grip's: its CMC swings the thumb up the wrist side of what the fingers hold, its MCP and IP then flex it
@@ -316,7 +315,7 @@ inline std::array<std::array<Vec3,3>,5> hinge_axes(const HandGeometry& hand,cons
 }
 
 // The finger's skin where it can touch, once its joints turn by `turns` (rad over the rest pose, each about its own hinge, the later
-// hinges riding with the earlier joints): HIGGS's three recorded arcs per finger (finger_curves.cpp), here the points of the chain that
+// hinges riding with the earlier joints): three recorded arcs per finger (finger_curves.cpp), here the points of the chain that
 // sweep them as it closes: the pad side (inner, the way the bone moves), the back (outer) and the tip, `samples` along each bone. The
 // least clearance of the three is the least-curled hit, so the first arc to touch stops the finger. A sample whose thickness-sphere is
 // clear cannot have an arc point inside (the arcs lie on that sphere), so only near a shape does a sample cost more than one distance.
@@ -1128,14 +1127,23 @@ inline std::array<float,5> grip_curls(const FingerCurls& contact,float squeeze,f
 // ease-out smoothing"; smooth_time = 2/omega), so a finger bends, wraps and lets go over a few frames with its speed continuous, as in native VR
 // games (user, headset v693: fingers on things jumped from pose to pose). Whatever the solve does between two frames (a contact arriving, the
 // memo, the fingers taking turns, the thumb rule) is never a jump. smooth_time 0: the solved pose verbatim.
-inline constexpr double finger_pose_smooth_time=.09;   // v1553: was .07
+// 2026-12-05 (user, headset v1642: "fingers bend too fast and a lot; bend less and slower, like real hands with tissue and tendon tension"): all slower
+inline constexpr double finger_pose_smooth_time=.16;   // v1553: .09 (was .07)
 // G8 (the reference mod: critically damped, tau .035 s into a bend, .07 s out, max 6 rad/s): step's close_time and max_rate. SIGN RULE: every joint's turn
 // is positive toward flexion (finger_limit_degrees are positive and finger_angles/finger_turn_at/finger_curl_at grow with the curl; the thumb's open pose,
 // finger_open_degrees, is NEGATIVE: opening is toward negative, closing across the palm toward positive; a finger's hyperextension is negative too). So a
 // joint moves INTO a bend exactly when target > current turn, for every finger and joint, and out of it when target < turn.
-inline constexpr double finger_pose_close_time=.06,finger_pose_open_time=.09,finger_pose_max_rate=5.;   // v1553: was .035 / .07 / 6
+inline constexpr double finger_pose_close_time=.12,finger_pose_open_time=.16,finger_pose_max_rate=3.;   // 2026-12-05: .06 / .09 / 5 (v1553: was .035 / .07 / 6)
+// v1626: the slow spring (FingerPoseFilter::step_split) the world's share of the pose follows with: 10% of a sudden contact in the first 33 ms, 50% in ~100 ms, 90% in ~230 ms
+inline constexpr double finger_pose_env_time=.22;   // 2026-12-05: .12
+// 2026-12-05: the share of the world's EXTRA bend (a contact closing a finger past what the controller asks) the drawn finger takes; a contact that
+// opens a finger (a surface in the way) is always taken whole, so nothing sinks in.
+inline constexpr double finger_env_bend_share=.5;
+// v1646: a finger is never drawn more than this (rad, ~3 deg) closed past a contact that holds it open (the slow spring absorbs the rest: no tremble)
+inline constexpr double finger_contact_slack=.05;
+inline constexpr double finger_put_out_max_rate=10;   // 2026-12-05: 15   // rad/s: put_out's largest joint step is this times the frame's dt (9.5 deg at 90 Hz); build/finger-put-out-uncapped: none
 struct FingerPoseFilter {
-    std::array<std::array<float,3>,5> turn{},speed{};bool valid{};
+    std::array<std::array<float,3>,5> turn{},speed{},own{},own_speed{},env_speed{},sum{};bool valid{},own_valid{};
     // close_time>0: a joint moving into a bend (target > turn, the sign rule above) uses close_time instead of smooth_time. max_rate>0: the joint's speed is
     // clamped to +-max_rate (rad/s), its turn advanced by the clamped speed and never past the target. Both 0: the symmetric spring, bit-identical.
     const std::array<std::array<float,3>,5>& step(const std::array<std::array<float,3>,5>& target,double dt,double smooth_time=finger_pose_smooth_time,double close_time=0,double max_rate=0) {
@@ -1143,24 +1151,55 @@ struct FingerPoseFilter {
         if(dt<=0) return turn;
         for(unsigned f=0;f<5;++f) for(unsigned j=0;j<3;++j) {
             const double st=close_time>0 && target[f][j]>turn[f][j]?close_time:smooth_time;
-            const double omega=2/st,x=omega*dt,e=1/(1+x+.48*x*x+.235*x*x*x);
-            const double change=turn[f][j]-target[f][j],temp=(speed[f][j]+omega*change)*dt;
-            double nspeed=(speed[f][j]-omega*temp)*e,nturn=target[f][j]+(change+temp)*e;
-            if(max_rate>0) {
-                // The spring's own step and end speed stand unless the rate cap truly engages (|step| > max_rate*dt: then the step is the cap and the speed its
-                // average); a step that would pass the target stops on it with no speed left.
-                const double from=turn[f][j],reach=max_rate*dt,tg=target[f][j];
-                double d=nturn-from;
-                if(std::abs(d)>reach) {d=d>0?reach:-reach;nspeed=d/dt;}
-                else nspeed=std::clamp(nspeed,-max_rate,max_rate);
-                nturn=from+d;
-                if((from<=tg && nturn>tg) || (from>=tg && nturn<tg)) {nturn=tg;nspeed=0;}
-            }
-            speed[f][j]=static_cast<float>(nspeed);turn[f][j]=static_cast<float>(nturn);
+            joint(turn[f][j],speed[f][j],target[f][j],dt,st,max_rate);
         }
         return turn;
     }
-    void reset() noexcept {valid=false;}
+    // One joint's critically damped step (the body of step()): turn/speed advance toward tg; max_rate>0 caps the speed.
+    static void joint(float& turn_j,float& speed_j,float tg,double dt,double st,double max_rate) {   // tg float: turn_j-tg in float, as step() always did (bit-identical)
+        const double omega=2/st,x=omega*dt,e=1/(1+x+.48*x*x+.235*x*x*x);
+        const double change=turn_j-tg,temp=(speed_j+omega*change)*dt;
+        double nspeed=(speed_j-omega*temp)*e,nturn=tg+(change+temp)*e;
+        if(max_rate>0) {
+            // The spring's own step and end speed stand unless the rate cap truly engages (|step| > max_rate*dt: then the step is the cap and the speed its
+            // average); a step that would pass the target stops on it with no speed left.
+            const double from=turn_j,reach=max_rate*dt;
+            double d=nturn-from;
+            if(std::abs(d)>reach) {d=d>0?reach:-reach;nspeed=d/dt;}
+            else nspeed=std::clamp(nspeed,-max_rate,max_rate);
+            nturn=from+d;
+            if((from<=tg && nturn>tg) || (from>=tg && nturn<tg)) {nturn=tg;nspeed=0;}
+        }
+        speed_j=static_cast<float>(nspeed);turn_j=static_cast<float>(nturn);
+    }
+    // v1626 (user, headset: "fingers are too reactive to the environment; hold them smoothly, as VR games do"): the drawn pose is two parts. `own` is
+    // what the controller asks for with nothing in the way (the contact-free pose: the trigger, the grip, the touch curl) and follows with the quick
+    // times of step(). `target - own` is what the world takes from it (a finger stopped by a surface, a thumb moved off a wall, the hand-on-table
+    // resting open): a separate critically damped spring with the slow env_time, so a contact arriving or leaving moves the finger over ~env_time,
+    // not at the speed of the solve, while a squeeze of the trigger still closes the finger at close_time. The sum is `turn` (what put_out and the
+    // caller's partial put-out edit): the env part is re-derived from it every call, so those edits stand. env_time 0 or an invalid filter: plain step().
+    const std::array<std::array<float,3>,5>& step_split(const std::array<std::array<float,3>,5>& target,const std::array<std::array<float,3>,5>& free_target,double dt,
+        double smooth_time,double close_time,double max_rate,double env_time) {
+        if(!valid || !(env_time>0) || !(smooth_time>0) || !std::isfinite(dt)) {own_valid=false;return step(target,dt,smooth_time,close_time,max_rate);}
+        if(dt<=0) return turn;
+        if(!own_valid) {own=turn;own_speed={};env_speed=speed;sum=turn;own_valid=true;}   // seeded from the drawn pose: the switch is not a jump
+        for(unsigned f=0;f<5;++f) for(unsigned j=0;j<3;++j) {
+            const double own_tg=free_target[f][j],env_raw=target[f][j]-own_tg,env_tg=env_raw>0?env_raw*env_bend_share:env_raw;   // 2026-12-05: bend less
+            const double st=close_time>0 && own_tg>own[f][j]?close_time:smooth_time;
+            if(turn[f][j]!=sum[f][j]) env_speed[f][j]=0;   // edited since the last step (put_out): its speed into the surface is gone
+            float env=turn[f][j]-own[f][j];   // the part the world holds now (put_out edits included)
+            joint(own[f][j],own_speed[f][j],free_target[f][j],dt,st,max_rate);
+            joint(env,env_speed[f][j],static_cast<float>(env_tg),dt,env_time,0);
+            turn[f][j]=own[f][j]+env;speed[f][j]=own_speed[f][j]+env_speed[f][j];
+            // v1646 (user, headset v1646: "fingers can go through the gun"): a contact that holds a finger open is a hard limit: the slow world
+            // spring let a finger closing at close_time sink into a gun for 0.1-0.2 s (and stay in while stroking it). Opening stays smooth.
+            if(env_raw<0 && turn[f][j]>target[f][j]+finger_contact_slack) {turn[f][j]=static_cast<float>(target[f][j]+finger_contact_slack);env=turn[f][j]-own[f][j];env_speed[f][j]=0;speed[f][j]=own_speed[f][j];}
+            sum[f][j]=turn[f][j];
+        }
+        return turn;
+    }
+    double env_bend_share=finger_env_bend_share;   // 1: the world's whole bend (build/finger-touch.cfg env_bend=1)
+    void reset() noexcept {valid=false;own_valid=false;}
     // G1 (the reference mod's put-out step, the reference source): the spring filters the turns AFTER the contact clamp, so a surface that has just
     // arrived (a hand lowered fast) finds the drawn finger a spring's lag behind a pose that already stopped, deeper than the clamp. put_out is called
     // right after step() with the contact's target turns (the clamped pose, the same array step() got), the hand frame and the shapes: for each finger
@@ -1169,7 +1208,11 @@ struct FingerPoseFilter {
     // fraction (bisection, 6 steps) that clears it and its speeds go to zero. A finger that is out is untouched; a target that is itself deeper than
     // 2 mm (a contact pose resting up to contact_tolerance in) is the limit then, so nothing is ever pushed past what the solve allows. Returns the
     // number of fingers put out; no shapes, no mask or an invalid filter: 0 and nothing changes.
-    unsigned put_out(const HandGeometry& hand,const WorldTrackedPose& palm,const HeldShape* shapes,unsigned count,const std::array<std::array<float,3>,5>& target,unsigned mask=0x1fu) {
+    // max_step > 0 (rad, 2026-12-05): no joint is moved more than this in one call. A finger the surface stops is kept on it by small steps (the
+    // spring's own advance into it, the hand's motion: a few degrees a frame); a big one is the contact target flipping between two solutions
+    // (a thumb passing to the other side of the other hand's palm, a blocked finger let go): drawn at once it was a 35-65 degree pop
+    // (tests/hand_smooth_lab.cpp (A); the user's v1639 spikes: fingertips 50-170 mm in one frame). It now takes a few frames.
+    unsigned put_out(const HandGeometry& hand,const WorldTrackedPose& palm,const HeldShape* shapes,unsigned count,const std::array<std::array<float,3>,5>& target,unsigned mask=0x1fu,double max_step=0) {
         if(!valid || !count || !shapes || !mask) return 0;
         constexpr double allowed=-.002;
         const auto depth=[&](unsigned f,const std::array<float,3>& turns) { // the least (shape_distance - thickness) of the finger's phalanx points, world space
@@ -1191,15 +1234,46 @@ struct FingerPoseFilter {
             const auto at=[&](double t) {std::array<float,3> x{};for(unsigned j=0;j<3;++j) x[j]=static_cast<float>(from[j]+(target[f][j]-from[j])*t);return x;};
             double lo=0,hi=1;
             for(unsigned i=0;i<6;++i) {const double m=(lo+hi)*.5;if(depth(f,at(m))>=limit) hi=m;else lo=m;}
+            if(max_step>0) {double span=0;for(unsigned j=0;j<3;++j) span=std::max(span,static_cast<double>(std::abs(target[f][j]-from[j])));
+                if(span*hi>max_step) hi=max_step/span;}
             turn[f]=hi>=1?target[f]:at(hi);speed[f]={};++out;
         }
         return out;
     }
 };
+// v1651 (user, headset v1650: "fingers bend too easily, they should keep their form; the trigger needs force"): the last stage of a free hand's
+// fingers. Whatever the world did (contact, put_out, the weapon guard, the other hand) may move a joint from the controller-driven pose (`input`: the
+// trigger, grip, touch curl) by at most cap_degrees (proximal/middle/distal) and, because the deviation is a soft saturation, a shallow contact
+// moves it less (stiffness < 1). The deviation then changes at most max_rate*dt a frame both ways (a latch flip, a re-seed or a guard toggle is never
+// a jump). Past the cap the finger passes into the object. The index never bends past its input (the analogue trigger is the only force on it).
+// v1652 (user, headset v1651: "make fingers 20% more bendable, they bend out a little around objects"): caps and stiffness x1.2
+inline constexpr std::array<double,3> finger_stiff_cap_degrees{21.6,25.2,28.8};   // v1653 (user, headset v1652: "fingers less stiff again about 20%, so they can open and slide more"): x1.2 again
+inline constexpr double finger_stiff_stiffness=.92,finger_stiff_rate=3.*3.14159265358979323846/180*90;   // rad/s: 3 degrees a frame at 90 Hz
+struct FingerStiffness {
+    std::array<std::array<float,3>,5> dev{};bool valid{};
+    unsigned apply(std::array<std::array<float,3>,5>& turn,const std::array<std::array<float,3>,5>& input,double dt,unsigned mask=0x1fu) {
+        constexpr double pi=3.14159265358979323846;
+        if(!(dt>0) || !std::isfinite(dt)) return 0;
+        const double step=finger_stiff_rate*dt;unsigned limited=0;
+        for(unsigned f=0;f<5;++f) for(unsigned j=0;j<3;++j) {
+            if(!(mask&(1u<<f))) {dev[f][j]=turn[f][j]-input[f][j];continue;}
+            const double cap=finger_stiff_cap_degrees[j]*pi/180,raw=static_cast<double>(turn[f][j])-input[f][j];
+            const double room=raw>=0?(f==1?0.:cap):cap;
+            const double mag=room>0?room*std::tanh(finger_stiff_stiffness*std::abs(raw)/room):0;
+            const double want=raw>=0?mag:-mag;
+            if(std::abs(want-raw)>1e-6) ++limited;
+            double d=valid?static_cast<double>(dev[f][j]):raw;   // a first frame continues the drawn pose, then eases to the cap
+            d+=std::clamp(want-d,-step,step);
+            dev[f][j]=static_cast<float>(d);turn[f][j]=static_cast<float>(input[f][j]+d);
+        }
+        valid=true;return limited;
+    }
+    void reset() noexcept {valid=false;dev={};}
+};
 // The hinge turn (rad, over the rest pose) of every chain joint, for a pose that bends joints by angle (BodySolver). Each finger takes
 // one wanted curl and every joint follows its own path (finger_angles: their limits and coupling) up to the angle the contact left it
 // (the finger wraps: finger_contact), less the bend the rest pose has. A held hand wants every finger shut to held_curl (the grip alone
-// holds it; the index is not a trigger finger then; HIGGS's minimum openness 0.2 keeps a finger that touches nothing from overcurling);
+// holds it; the index is not a trigger finger then; the minimum openness 0.2 keeps a finger that touches nothing from overcurling);
 // a free finger wants at least a relaxed curl, or the resting curl of a hand on a surface, which a surface still caps.
 // The joint angles finger_turns draws: each finger's wanted path up to its contact angle, the thumb then clear of the hand (thumb_clear_of_hand).
 inline FingerAngles finger_drawn_pose(const HandGeometry& hand,const FingerCurls& contact,const std::array<float,5>& wanted) {
@@ -1423,13 +1497,13 @@ inline HeldCylinder held_cylinder(const std::array<Vec3,3>& axes,const NativeGra
 }
 // Where the fist holds it, derived from the shape itself: the long axis along the grip's hole axis (basis[0], across the palm), the
 // palm skin resting on its surface (the skin is one radius from the axis, measured across it: the palm normal's component across the
-// shaft, whatever the angle between the two), and held `along` of its length up from the base (HIGGS keeps where the hand touched,
+// shaft, whatever the angle between the two), and held `along` of its length up from the base (the point where the hand touched is kept,
 // Bonelab's cylinder slides within a limit; held_touch measures it, a hold with no touch point takes the lower third, 0.3). The shaft
 // lies over the knuckles, not the palm centre: the axis is turned from the palm normal toward the fingers about the palm skin point so
 // that it sits held_knuckle_shift (at most 0.8 of the radius) toward the finger bases, the skin still on the surface, the open fingers
 // just outside it. Base = the -axis end
 // (ponytail: Z-up models; the native hold has no pickup touch point). The other two object axes keep following the hand (X down, Y left),
-// turned about the axis by `roll` (held_touch: the roll the object had when taken; Marrow's cylinder spins freely, HIGGS keeps the
+// turned about the axis by `roll` (held_touch: the roll the object had when taken; Marrow's cylinder spins freely, the reference approach keeps the
 // rotation). `lift` stands the shaft off the palm skin by that much (held_lift). `centre` is the mesh centre in object axes: origin is
 // the object origin that puts it there. `shape` is what the fingers close on, in the same pose.
 inline constexpr double held_grip_fraction=.3,held_along_min=.15,held_along_max=.45,held_knuckle_shift=.035;
@@ -1520,13 +1594,13 @@ inline HeldSeat seat_held(const HeldCylinder& c,const WorldTrackedPose& palm,Vec
     s.shape=s.shapes[0];
     return s;
 }
-// Where the palm touched the object when the hand took it (HIGGS keeps the point, the rotation stays what it was; Marrow clamps the
+// Where the palm touched the object when the hand took it (the reference approach keeps the point, the rotation stays what it was; Marrow clamps the
 // slide to a limit): the palm skin's place along the shaft as a fraction of its length from the base, clamped to
 // [held_along_min, held_along_max], and the roll about the shaft the object has against the seat's default spin. `axes` are the object's
 // drawn axes in world (rows of the model's axis block), `centre` the world middle of its bounds; the palm must be within held_touch_reach of the
 // surface or there was no touch, and the default grip (0.3, no roll) holds. A ball or a stub has no length to slide along.
 inline constexpr double held_touch_reach=.25;
-// gap: the palm skin's distance from the surface (m). mode: the seat (seat_held) that turns the prop least from the way it lay before the pickup (HIGGS keeps
+// gap: the palm skin's distance from the surface (m). mode: the seat (seat_held) that turns the prop least from the way it lay before the pickup (the reference keeps
 // the grab's rotation); rotation: how far (rad) that seat, at `roll`, turns it from its pre-pickup axes (-1: not measured).
 struct HeldTouch {double along{held_grip_fraction},roll{};bool touched{};double gap{-1};unsigned mode{};double rotation{-1};};
 // `aim_reach` (m, 0: none): a hand beyond held_touch_reach has not touched the prop, but its place still says where on it the hand is pointing

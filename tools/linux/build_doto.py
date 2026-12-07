@@ -28,7 +28,7 @@ import run_build_cmd as harness  # noqa: E402
 CMD = ROOT / "tools" / "doto" / "build-doto.cmd"
 NEEDED_OBJS = [f"build/md/{n}.obj" for n in ("buffer", "hook", "trampoline", "hde64")] + \
               [f"build/imgui/{n}.obj" for n in ("imgui", "imgui_draw", "imgui_tables", "imgui_widgets", "imgui_impl_dx11")] + \
-              ["build/vsh/afw_warp.obj"]   # VR Stereo Hub AFW (third_party/vsh_afw), build-msvc.cmd's own step
+              ["build/vsh/afw_warp.obj"]   # the open AFW (third_party/vsh_afw), build-msvc.cmd's own step
 
 
 def default_python():

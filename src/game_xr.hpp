@@ -137,6 +137,12 @@ class GameXr {
         for(const auto& s:capture_pool_) {D3D11_TEXTURE2D_DESC d{};s->GetDesc(&d);have+=d.Width==l.Width && d.Height==l.Height && d.Format==l.Format;}
         if(have<want) if(auto s=capture_staging_(l,false)) capture_pool_.push_back(s);
     }
+    static std::size_t capture_bpp_(DXGI_FORMAT f) {   // 2026-12-06 (H3): bytes per texel of the formats a capture holds (R8 masks, RGBA8 images, R32 depth, RGBA16F motion, RGBA32F)
+        if(f>=DXGI_FORMAT_R8_TYPELESS && f<=DXGI_FORMAT_A8_UNORM) return 1;
+        if(f>=DXGI_FORMAT_R16G16B16A16_TYPELESS && f<=DXGI_FORMAT_R16G16B16A16_SINT) return 8;
+        if(f>=DXGI_FORMAT_R32G32B32A32_TYPELESS && f<=DXGI_FORMAT_R32G32B32A32_SINT) return 16;
+        return 4;
+    }
     void afw_capture_save_(ID3D11Texture2D* texture,const std::wstring& name) {
         if(spacewarp_truth) {
             D3D11_TEXTURE2D_DESC d{};texture->GetDesc(&d);
@@ -163,7 +169,7 @@ private:
         const HRESULT hr=context_->Map(c.staging.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);
         if(hr==DXGI_ERROR_WAS_STILL_DRAWING) return;
         capture_pending_.erase(capture_pending_.begin());if(FAILED(hr)) return;
-        const std::size_t bpp=(d.Format>=DXGI_FORMAT_R8_TYPELESS && d.Format<=DXGI_FORMAT_A8_UNORM)?1:4,row=static_cast<std::size_t>(d.Width)*bpp;
+        const std::size_t bpp=capture_bpp_(d.Format),row=static_cast<std::size_t>(d.Width)*bpp;
         std::vector<char> data(row*d.Height);
         for(UINT y=0;y<d.Height;++y) std::memcpy(data.data()+y*row,static_cast<const char*>(m.pData)+static_cast<std::size_t>(y)*m.RowPitch,row);
         context_->Unmap(c.staging.Get(),0);if(capture_pool_.size()<64) capture_pool_.push_back(c.staging);
@@ -180,7 +186,7 @@ private:
         context_->CopyResource(staging.Get(),texture);
         if(FAILED(context_->Map(staging.Get(),0,D3D11_MAP_READ,0,&m))) return;
         std::ofstream out(afw_capture_dir+L"\\"+name+L".rgba",std::ios::binary|std::ios::trunc);
-        const std::streamsize bpp=(d.Format>=DXGI_FORMAT_R8_TYPELESS && d.Format<=DXGI_FORMAT_A8_UNORM)?1:4; // R8 masks; RGBA8 images and R32 depth
+        const std::streamsize bpp=static_cast<std::streamsize>(capture_bpp_(d.Format)); // R8 masks; RGBA8 images, R32 depth, RGBA16F motion
         for(UINT y=0;y<d.Height;++y) out.write(static_cast<const char*>(m.pData)+static_cast<std::size_t>(y)*m.RowPitch,static_cast<std::streamsize>(d.Width)*bpp);
         context_->Unmap(staging.Get(),0);
         std::ofstream meta(afw_capture_dir+L"\\"+name+L".json",std::ios::trunc);meta<<"{\"width\":"<<d.Width<<",\"height\":"<<d.Height<<",\"format\":"<<d.Format<<"}"<<std::endl;
@@ -368,6 +374,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Query> close_retirement_;
     Microsoft::WRL::ComPtr<ID3D11Query> frame_fence_; // v840: GPU fence after the last xrEndFrame; present() waits on it (one frame in flight)
     bool frame_fence_pending_{};
+    Microsoft::WRL::ComPtr<ID3D11Query> ready_fence_; // v1600: SteamVR finished-frame gate (build/steamvr-finished-frame): the game's GPU work of the frame about to be taken a slot
     FramePacer pacer_; // v841: steady paired cadence and the period poses are predicted with (frame_pacer.hpp)
     // Spacewarp state (see spacewarp_enabled): the generation pass, each eye's final image of this Present (the generated frame's
     // source, overlays included so nothing drawn into the eye flickers at half rate), each eye's play space of the last real frame (the
@@ -408,6 +415,13 @@ private:
         bool submitted{},late_slot{},rejected{},fault{},at_safe_point{};XrResult result{XR_SUCCESS};XrFrameState handed{XR_TYPE_FRAME_STATE};const char* what="";
         SwRigid shown{};bool pose_only{},variable{};std::int64_t grace_ns{},open_ns{};  // variable rate: the next real frame may claim the slot this wait opens
         std::int64_t waited_ns{},ended_ns{};  // when the thread's wait returned and when the frame was ended
+        bool after_queued{};  // 2026-12-05 (step 2): the real frame before this one went out through the queue
+        std::uint64_t seq{};  // which post this is: the thread that waited for a slot a Present took over knows whether the job is still its own
+        // 2026-12-07 (PLAN-pacing-crossreview items 1/2): the pinned cadence k of the frame this job follows (0: not pinned) and the real frame's slot by display time (this real
+        // frame's display + k periods; 0: the pre-plan hold). held_late: the generated wait came back at the real slot and became the hold's first wait (the generated frame is dropped)
+        int k{};XrTime real_slot{};bool held_late{};
+        // plan item 4: the in-between slot j's own frame (j = 2, 3; extra_ok bit j: both eyes drawn), its views (own swapchains) and what it shows
+        std::array<std::array<XrCompositionLayerProjectionView,2>,4> extra_views{};std::array<SwRigid,4> extra_shown{};unsigned extra_ok{};
     };
     std::mutex sw_job_mutex_;std::condition_variable sw_job_cv_;SwJob sw_job_;std::thread sw_thread_;bool sw_quit_{};
     // v1420: VDXR's xrBeginFrame/xrEndFrame call the game's immediate context (GPU timer queries, a fence Signal). v1422: they run on the
@@ -419,6 +433,15 @@ private:
     bool sw_handed_{};XrFrameState sw_handed_frame_{XR_TYPE_FRAME_STATE};std::atomic<bool> sw_thread_alive_{false};
     bool sw_full_{};unsigned sw_period_changes_{};int sw_call_kind_{};std::array<std::array<std::uint64_t,3>,3> spacewarp_real_call_us{};/* v1584: [wait,begin,end][count,sum,max] on the frame thread */XrFrameState sw_pre_{XR_TYPE_FRAME_STATE};int sw_pre_state_{};std::int64_t sw_pre_ret_{};bool sw_no_hold_{},sw_repeat_now_{};   // v1583: 0 none, 1 waiting, 2 held, 3 repeating
 std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_{};bool sw_end_now_{};std::thread::id sw_thread_id_{};   // v1583
+    // 2026-12-05 (step 2, Fable 5.2 design): SteamVR's one thread, the queued real frame. A Present that finds the thread waiting for the slot after its last
+    // frame does not wait for that slot: it promises its frame to it (a predicted frame state), renders, and leaves its End payload here; the thread begins the
+    // slot when it opens and ends the payload at the actual display time. All under sw_job_mutex_. state: 0 none, 1 promised, 2 queued, 3 cancelled (the thread
+    // repeats the last frame in that slot, then sets 0). The Present sets 1, 2 and 3; the thread 0 (and 3 when its wait failed or the payload never came).
+    // The generated frame's images stay acquired until the real frame is ended (xrEndFrame shows the most recently released image): defer says which.
+    struct SwQItem {int kind{};XrCompositionLayerProjection proj{};std::array<XrCompositionLayerProjectionView,2> views{};SwLayer layer{};bool scaled{};XrCompositionLayerColorScaleBiasKHR scale{XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR};};  // kind 0 projection, 1 quad, 2 cylinder
+    struct SwQueue {XrTime rendered{};int state{};XrFrameState predicted{XR_TYPE_FRAME_STATE};XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};std::vector<SwQItem> items;std::int64_t queued_ns{};std::array<bool,2> defer{};bool in_slot{};unsigned end_fail_run{};} sw_q_;   // in_slot: the thread is inside queued_slot_ (state 3 exists only then)
+    std::mutex sw_rt_mutex_;std::atomic<bool> sw_q_off_{false};bool sw_q_off_logged_{};unsigned sw_q_uncopyable_run_{};   // step 2 review: one runtime-call lock (the thread's Begin+End and raw releases vs the Present's swapchain calls); the queue is off for the session after 3 failed Ends
+    bool sw_q_mine_{},sw_q_sent_{};std::atomic<XrTime> sw_last_end_display_{0},sw_last_real_display_{0};int sw_src_{};std::uint64_t sw_job_seq_{};
     // v1421: controller vibrations asked for between Presents, applied inside present() while the submit thread is idle (VD's runtime has
     // crashed in LibOVRRT on haptics before: see pulse)
     struct PendingPulse {bool on{};float amplitude{},seconds{};};std::mutex pulse_mutex_;std::array<PendingPulse,2> pending_pulses_{};
@@ -532,7 +555,7 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     std::array<std::vector<std::uint8_t>,2> wrist_pixels_;
     WristHudSnapshot wrist_data_{};
     // v1015: the watch face is the game's own MasterHUD cluster. dxgi_probe captures the native health/mana/equipment
-    // child draws, composites them at their original relative positions at the rival's measured crop, and publishes
+    // child draws, composites them at their original relative positions at the measured crop, and publishes
     // one cluster texture here. The Watch copies that texture with the GPU alpha fade; no CPU image is generated.
     static constexpr UINT wrist_watch_canvas=512;
     struct WristWatchClusterSource {
@@ -655,6 +678,7 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
         return true;
     }
     XrResult xrAcquireSwapchainImage(XrSwapchain chain,const XrSwapchainImageAcquireInfo* info,uint32_t* index) {
+        std::unique_lock<std::mutex> rt(sw_rt_mutex_,std::defer_lock);if(sw_q_mine_ || sw_q_sent_) rt.lock();   // step 2: not beside the thread's Begin+End
         // An image left by an abandoned frame goes back first; while the runtime still holds it this acquire fails (a dropped frame),
         // never a second acquire that would pair the next wait/release with the wrong image.
         if(!self_managed_chain_(chain) && !settle_lease_(chain)) return XR_ERROR_CALL_ORDER_INVALID;
@@ -663,7 +687,8 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
         if(XR_SUCCEEDED(result) && own_device_active_ && index) own_.acquired(chain_key_(chain),*index);  // v1453
         return result;
     }
-    XrResult xrWaitSwapchainImage(XrSwapchain chain,const XrSwapchainImageWaitInfo* info) {
+    XrResult xrWaitSwapchainImage(XrSwapchain chain,const XrSwapchainImageWaitInfo* info) {   // never under sw_rt_mutex_ (Fable re-review N1): the image the
+        // generated frame waits for can be the one the queued real frame submits, held by the runtime until the thread's next End
         const auto result=raw_wait_image_(chain,info);
         if(XR_SUCCEEDED(result) && result!=XR_TIMEOUT_EXPIRED) if(auto* lease=find_lease_(chain);lease && lease->waited<lease->acquired) ++lease->waited;
         // v1453: the game device's next draws into this image's mirror wait for its last copy into the runtime's image
@@ -672,7 +697,7 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     }
     XrResult xrReleaseSwapchainImage(XrSwapchain chain,const XrSwapchainImageReleaseInfo* info) {
         if(own_device_active_) own_.released(chain_key_(chain));  // v1453: the mirror's content into the runtime's image, across the fences
-        const auto result=raw_release_image_(chain,info);
+        XrResult result;{std::unique_lock<std::mutex> rt(sw_rt_mutex_,std::defer_lock);if(sw_q_mine_ || sw_q_sent_) rt.lock();result=raw_release_image_(chain,info);}   // step 2: the raw call only
         if(XR_SUCCEEDED(result)) if(auto* lease=find_lease_(chain)) {if(lease->waited) --lease->waited;if(lease->acquired) --lease->acquired;}
         if(XR_SUCCEEDED(result) && chain && (chain==chains_[0] || chain==chains_[1])) eye_released_since_capture_=true;
         return result;
@@ -1314,7 +1339,7 @@ private:
         wrist_chains_[side]=XR_NULL_HANDLE;wrist_targets_[side].clear();wrist_images_[side].clear();
         native_wrist_sizes_[side]={};wrist_retirement_[side].Reset();wrist_recreate_[side]=false;return true;
     }
-    // v1013: the left-wrist watch. Placement, visibility and fades follow the rival watch's physical numbers; all
+    // v1013: the left-wrist watch. Placement, visibility and fades follow the measured watch numbers; all
     // geometry comes from the runtime frame (head and grip poses), never from a headset-specific constant.
     void update_wrist_watch(bool allowable) noexcept {
         const auto now=GetTickCount64();
@@ -2128,6 +2153,7 @@ public:
     // v1421: queued; present() applies it after the spacewarp submit thread's frame (no runtime call beside the thread's frame calls)
     void pulse(unsigned side,float amplitude,float seconds) noexcept {
         if(side>1) return;
+        amplitude*=.7f; // v1660 (user: "vibration about 30% less, it's quite high now"): every mod pulse
         try {std::lock_guard<std::mutex> l(pulse_mutex_);auto& p=pending_pulses_[side];
              if(!p.on || amplitude>p.amplitude) {p.amplitude=amplitude;p.seconds=seconds;}p.on=true;} catch(...) {}
     }
@@ -2439,9 +2465,13 @@ public:
     std::uint64_t stale_motion_refusals() const noexcept {return stale_warp_?stale_warp_->motion_refusals:0;}
     // v984: how the paired cadence moved (frame_pacer.hpp). k=2 means half rate; locks/unlocks should track scene changes, not a
     // probe timer. Read from the status thread while the render thread writes: telemetry only.
+    const FramePacer& pacer() const noexcept {return pacer_;}   // labs: the cadence state
     std::string pacer_status_json() const {
         std::ostringstream o;
         o<<"{\"k\":"<<pacer_.k<<",\"locks\":"<<pacer_.locks<<",\"unlocks\":"<<pacer_.unlocks
+         <<",\"pin\":{\"auto\":"<<(pacer_.pin_auto?"true":"false")<<",\"k\":"<<pacer_.pinned_k<<",\"changes\":"<<pacer_.pin_changes<<",\"flaps\":"<<pacer_.pin_flaps<<",\"steps\":"<<pacer_.pin_steps<<",\"quick_downs\":"<<pacer_.pin_quick_downs<<",\"misses\":"<<pacer_.pin_misses<<",\"up_why\":"<<pacer_.pin_why
+         <<",\"work_ms\":["<<static_cast<double>(pacer_.pin_recent(50,false))/1e6<<','<<static_cast<double>(pacer_.pin_recent(95,false))/1e6<<"],\"cost_ms\":["<<static_cast<double>(pacer_.pin_recent(50,true))/1e6<<','<<static_cast<double>(pacer_.pin_recent(95,true))/1e6<<']'<<",\"down_dwell_s\":"<<static_cast<double>(pacer_.pin_down_dwell_ns_)/1e9<<",\"gpu_cost_ms\":"<<static_cast<double>(gpu_cost_ns_)/1e6<<",\"ours_stall_ms\":"<<static_cast<double>(gpu_ours_stall_ns_)/1e6<<",\"gpu_known\":"<<gpu_cost_known_<<",\"gpu_fence\":"<<(gpu_clock_ && gpu_clock_->ok()?"true":"false")
+         <<",\"rt_skips\":"<<pacer_.pin_rt_skips<<",\"fills\":"<<spacewarp_fills<<",\"late_fills\":"<<spacewarp_late_fills<<",\"k1\":"<<(pacer_.pin_k1?"true":"false")<<"}"
          <<",\"paced_frames\":"<<pacer_.paced_frames<<",\"frames\":"<<pacer_.frames
          <<",\"work_ms_p50\":"<<(static_cast<double>(pacer_.work_median())/1e6)<<",\"base_ms\":"<<(static_cast<double>(pacer_.base)/1e6)
          <<",\"hold_ms\":"<<(static_cast<double>(pacer_.min_hold_ns)/1e6)<<",\"held_frames\":"<<pacer_.held_frames // plan 1.6
@@ -2500,14 +2530,21 @@ public:
          <<"\",\"gameplay_presents\":"<<spacewarp_gameplay_presents<<",\"not_kept\":"<<spacewarp_not_kept<<",\"not_kept_why\":\""<<spacewarp_not_kept_why
          <<"\",\"play_mismatch_mm\":"<<spacewarp_play_mismatch_mm<<",\"held_far_eyes\":"<<spacewarp_held_far_eyes
          <<",\"weapon_eyes\":"<<spacewarp_weapon_eyes<<",\"late_wait\":"<<spacewarp_late_wait<<",\"late_slot\":"<<spacewarp_late_slot
-         <<",\"thread\":"<<(spacewarp_thread && sw_thread_ok_?"true":"false")<<",\"v2\":{\"eyes\":"<<spacewarp_v2_eyes<<",\"no_mask\":"<<spacewarp_v2_no_mask<<",\"rig_buffers\":["<<rig_buffers_found.load()<<','<<rig_buffers_none.load()<<"]}"<<",\"thread_why\":\""<<spacewarp_thread_why<<"\",\"one_thread\":{\"on\":"<<(sw_full_?"true":"false")<<",\"real_calls\":"<<spacewarp_one_thread_calls<<",\"generated_ends\":"<<spacewarp_one_thread_ends<<",\"taken\":"<<spacewarp_one_thread_taken<<",\"repeats\":"<<spacewarp_one_thread_repeats<<",\"real_us\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=spacewarp_real_call_us[k];t+=(k?",[":"[")+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]}"<<",\"thread_frames\":"<<spacewarp_thread_frames<<",\"own_device\":"<<own_device_json_()
+         <<",\"thread\":"<<(spacewarp_thread && sw_thread_ok_?"true":"false")<<",\"v2\":{\"eyes\":"<<spacewarp_v2_eyes<<",\"glass_vote\":"<<spacewarp_glass_vote_eyes<<",\"strips\":"<<spacewarp_glass_strips_eyes<<",\"held_glass\":"<<spacewarp_held_glass_eyes<<",\"self\":"<<spacewarp_v2_self_eyes<<",\"hole\":"<<spacewarp_v2_hole_eyes<<",\"rigbg\":"<<spacewarp_v2_rigbg_eyes<<",\"body_fill\":"<<spacewarp_v2_body_fill_eyes<<",\"hole_runs\":"<<(sw_v2_?sw_v2_->holes:0u)<<",\"skeleton\":"<<spacewarp_v2_skel_eyes<<",\"no_mask\":"<<spacewarp_v2_no_mask<<",\"compiling\":"<<spacewarp_v2_compiling<<",\"rig_buffers\":["<<rig_buffers_found.load()<<','<<rig_buffers_none.load()<<"]}"<<",\"thread_why\":\""<<spacewarp_thread_why<<"\",\"one_thread\":{\"on\":"<<(sw_full_?"true":"false")<<",\"real_calls\":"<<spacewarp_one_thread_calls<<",\"generated_ends\":"<<spacewarp_one_thread_ends<<",\"taken\":"<<spacewarp_one_thread_taken<<",\"repeats\":"<<spacewarp_one_thread_repeats<<",\"ready_waits\":"<<ready_waits<<",\"ready_wait_us\":["<<ready_wait_us_sum/std::max<std::uint64_t>(1,ready_waits)<<','<<ready_wait_us_max<<"],\"ready_timeouts\":"<<ready_timeouts<<",\"repeats_in_gate\":"<<repeats_in_gate<<",\"block_hist\":["<<spacewarp_block_hist[0]<<','<<spacewarp_block_hist[1]<<','<<spacewarp_block_hist[2]<<','<<spacewarp_block_hist[3]<<','<<spacewarp_block_hist[4]<<','<<spacewarp_block_hist[5]<<"],\"fence_us\":["<<spacewarp_fence_us_sum/std::max<std::uint64_t>(1,spacewarp_fence_waits)<<','<<spacewarp_fence_us_max<<"]"
+         <<",\"resize_pacing\":{\"changes\":"<<pacer_.resizes<<",\"resize_spike_frames\":"<<pacer_.spike_frames<<",\"last_resize_recover_ms\":"<<static_cast<double>(pacer_.last_recover_ns)/1e6<<",\"discarding\":"<<(pacer_.discarding?"true":"false")<<",\"unlock_backoffs\":"<<pacer_.backoffs<<",\"unlock_backoff_s\":"<<static_cast<double>(pacer_.unlock_backoff_ns)/1e9<<"}"
+         <<",\"pacing\":{\"mode\":\""<<(sw_pinned_?(std::string("pinned-k")+std::to_string(pacer_.k)):sw_flow_?(pacer_.k>1?"flow-queued":"flow-full"):(pacer_.variable?"variable":pacer_.k>1?"half":"full"))<<"\",\"legacy\":"<<(steamvr_pacing?"false":"true")<<",\"switches\":"<<(pacer_.locks+pacer_.unlocks)<<",\"late_slot\":"<<spacewarp_late_slot<<",\"lead_us\":"<<spacewarp_thread_lead_us<<"}"
+         <<",\"real_hold\":{\"held\":"<<sw_hold_n_<<",\"hold_ms_mean\":"<<(sw_hold_n_?static_cast<double>(sw_hold_ns_sum_)/1e6/static_cast<double>(sw_hold_n_):0.)<<",\"hold_ms_max\":"<<static_cast<double>(sw_hold_ns_max_)/1e6<<",\"direct\":"<<sw_direct_n_<<",\"queue_half\":"<<(steamvr_queue_half?"true":"false")<<"}"
+         <<",\"queue\":{\"on\":"<<(steamvr_queued_real && !sw_q_off_.load()?"true":"false")<<",\"queued\":"<<spacewarp_q_queued<<",\"same_slot\":"<<spacewarp_q_same_slot<<",\"wait_hist\":["<<spacewarp_q_wait_hist[0]<<','<<spacewarp_q_wait_hist[1]<<','<<spacewarp_q_wait_hist[2]<<','<<spacewarp_q_wait_hist[3]<<','<<spacewarp_q_wait_hist[4]
+         <<"],\"pdt_miss\":"<<spacewarp_q_pdt_miss<<",\"backpressure\":"<<spacewarp_q_backpressure<<",\"cancelled\":"<<spacewarp_q_cancelled<<",\"gen_dropped\":"<<spacewarp_q_gen_dropped<<",\"end_failed\":"<<spacewarp_q_end_failed<<",\"uncopyable\":"<<spacewarp_q_uncopyable<<",\"off\":"<<(sw_q_off_.load()?"true":"false")<<"}"
+         <<",\"slot_src\":["<<spacewarp_slot_src[0]<<','<<spacewarp_slot_src[1]<<','<<spacewarp_slot_src[2]<<','<<spacewarp_slot_src[3]<<','<<spacewarp_slot_src[4]<<"]"
+         <<",\"real_us\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=spacewarp_real_call_us[k];t+=(k?",[":"[")+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]}"<<",\"thread_frames\":"<<spacewarp_thread_frames<<",\"own_device\":"<<own_device_json_()
          <<",\"thread_lead_us\":"<<spacewarp_thread_lead_us<<",\"stuck\":"<<spacewarp_stuck<<",\"steam\":{\"aimed\":"<<spacewarp_steam_aimed<<",\"gone\":"<<spacewarp_steam_gone<<",\"resets\":"<<spacewarp_steam_resets<<",\"known\":"<<(sw_steam_open_.n>=8?"true":"false")
          <<",\"begin_us\":["<<spacewarp_steam_begin_us[0]/std::max<std::uint64_t>(1,spacewarp_steam_calls)<<','<<spacewarp_steam_begin_us[1]<<"]"
          <<",\"end_us\":["<<spacewarp_steam_end_us[0]/std::max<std::uint64_t>(1,spacewarp_steam_calls)<<','<<spacewarp_steam_end_us[1]<<"]"
          <<",\"wait_us\":["<<spacewarp_inline_wait_us_sum/std::max<std::uint64_t>(1,spacewarp_inline_measured)<<','<<spacewarp_inline_wait_us_max<<"]}"
          <<",\"late_slot_inline\":"<<spacewarp_inline_late<<",\"grid_handoffs\":"<<spacewarp_grid_handoffs<<",\"cuts\":"<<spacewarp_cuts<<",\"cut_m\":"<<spacewarp_cut_m<<",\"cut_deg\":"<<spacewarp_cut_deg
          <<",\"variable\":{\"on\":"<<(pacer_.variable?"true":"false")<<",\"asked\":"<<(spacewarp_variable?"true":"false")<<",\"grace_ms\":"<<static_cast<double>(spacewarp_variable::grace(pacer_.base,spacewarp_variable_grace_ns))/1e6<<",\"period_ms\":"<<static_cast<double>(pacer_.base)/1e6
-         <<",\"retargeted\":"<<spacewarp_retargeted<<",\"not_needed\":"<<spacewarp_not_needed<<",\"line_frames\":"<<spacewarp_line_frames<<",\"turn_off_ms\":"<<sw_turn_line_.off*1000<<",\"old_slots\":"<<spacewarp_old_slots<<",\"pose_only\":["<<spacewarp_pose_only<<','<<spacewarp_pose_shown
+         <<",\"retargeted\":"<<spacewarp_retargeted<<",\"not_needed\":"<<spacewarp_not_needed<<",\"frames\":["<<spacewarp_variable_frames[0]<<','<<spacewarp_variable_frames[1]<<"],\"switches\":["<<spacewarp_variable_switches[0]<<','<<spacewarp_variable_switches[1]<<"]"<<",\"line_frames\":"<<spacewarp_line_frames<<",\"turn_off_ms\":"<<sw_turn_line_.off*1000<<",\"old_slots\":"<<spacewarp_old_slots<<",\"pose_only\":["<<spacewarp_pose_only<<','<<spacewarp_pose_shown
          <<"],\"clock_err\":["<<(sw_clock_n_[0]?sw_clock_err_[0]/static_cast<double>(sw_clock_n_[0]):0)<<','<<(sw_clock_n_[1]?sw_clock_err_[1]/static_cast<double>(sw_clock_n_[1]):0)<<','<<sw_clock_n_[0]<<"]"
          <<",\"real\":"<<spacewarp_claim_frames<<",\"claimed\":"<<spacewarp_claimed<<",\"steps\":["<<spacewarp_variable_steps[0]<<','<<spacewarp_variable_steps[1]<<','<<spacewarp_variable_steps[2]<<','<<spacewarp_variable_steps[3]
          <<"],\"slot_miss\":["<<spacewarp_variable_miss[0]<<','<<spacewarp_variable_miss[1]<<','<<spacewarp_variable_miss[2]<<','<<spacewarp_variable_miss[3]
@@ -2520,14 +2557,68 @@ public:
     // Spacewarp (docs/SPACEWARP-PLAN-2026-11-19.md section 10; knob build/spacewarp, true stereo only, set by dxgi_probe.cpp every
     // Present): while the pacer holds half rate, the frame between two real ones is generated from the last real frame right after that
     // one is submitted (spacewarp_pass.hpp, into the eye swapchains) and submitted at the next Present, before the real frame.
-    // variable-rate spacewarp (spacewarp_variable.hpp, knob build/spacewarp-variable; VDXR and the simulator only, where the waiting thread runs)
+    // variable-rate spacewarp (spacewarp_variable.hpp, knob build/spacewarp-variable; VDXR and the simulator with the waiting thread; SteamVR's one thread since v1589, where the real frame waits in the hold)
     bool spacewarp_variable{};std::int64_t spacewarp_variable_grace_ns{};  // 0: a fifth of the slot
+    bool spacewarp_variable_auto{true};   // 2026-12-05: the automatic exit (off above 1.9 periods of work, back after 5 s); build/spacewarp-variable-always turns it off.
+    // v1641 SteamVR: always-on in a GPU-bound room (~2T) left ~17 % of slots empty: unpaced real frames keep the GPU busy, so generated frames miss their slot.
     inline static std::atomic<std::int64_t> spacewarp_due_at{0};  // the open slot's generated frame goes out from then on (0: at once)
     std::uint64_t spacewarp_claimed{},spacewarp_claim_frames{};std::array<std::uint64_t,6> spacewarp_claim_hist{};  // [<=0.1 <1 <3 <5 <8 >=8 ms] slot open -> claim
     std::array<std::uint64_t,4> spacewarp_variable_steps{};XrTime sw_variable_prev_{};  // real frames 1, 2, 3, more slots after the last one
     std::array<std::uint64_t,4> spacewarp_variable_miss{};  // real frames shown: in the slot they were predicted for, a slot later, a slot earlier, farther
     std::int64_t sw_collect_wait_ns_{};
+    bool steamvr_queue_half_horizon{true};   // build/no-steamvr-queue-half-horizon: queue-half locates k periods ahead again
+    // 2026-12-07 (plan items 1/2): the frame thread's learned slot opening (display time + this, from its waits that blocked), and how its slots went: late generated waits that were
+    // still fill slots (the generated frame went in), fill slots (the last frame again before the real one)
+    std::int64_t sw_open_off_{};bool sw_open_known_{};std::uint64_t spacewarp_late_fills{},spacewarp_fills{};
+    // 2026-12-07 (plan "k=1" decision): when the GPU finished each Present's work (all the game and the mod queued before it), on a fence the device signals; a waiter thread stamps
+    // the time, so the render thread never waits for it. The pinned cadence's down rule reads max(CPU arrival, GPU done) - the slot before (the GPU-inclusive cost): at k >= 3 the GPU
+    // finishes inside the idle hold, so the CPU-only work of a GPU-bound game reads light and a down would miss (frame_pacer.hpp). No fence (D3D11.4 missing): no GPU cost.
+    struct GpuDoneClock {
+        Microsoft::WRL::ComPtr<ID3D11Fence> fence;Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context;HANDLE event{};std::thread waiter;std::atomic<bool> quit{false};
+        std::uint64_t value{};struct Stamp {std::atomic<std::uint64_t> value{};std::atomic<std::int64_t> at{};};std::array<Stamp,8> done{};
+        explicit GpuDoneClock(ID3D11DeviceContext* c) {
+            Microsoft::WRL::ComPtr<ID3D11Device> device;c->GetDevice(&device);Microsoft::WRL::ComPtr<ID3D11Device5> d5;
+            if(!device || FAILED(device.As(&d5)) || FAILED(c->QueryInterface(IID_PPV_ARGS(&context))) || FAILED(d5->CreateFence(0,D3D11_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)))) {fence.Reset();return;}
+            event=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!event) {fence.Reset();return;}
+            waiter=std::thread([this] {std::uint64_t seen=0;
+                while(!quit.load()) {WaitForSingleObject(event,100);const auto now=cpu_time_ns();const auto c=fence->GetCompletedValue();
+                    if(c==UINT64_MAX) break;   // the device is gone
+                    for(auto v=std::max(seen+1,c>8?c-7:1);c>seen && v<=c;++v) {done[v%8].at.store(now);done[v%8].value.store(v);}
+                    seen=std::max(seen,c);}});
+        }
+        ~GpuDoneClock() {quit=true;if(event) SetEvent(event);if(waiter.joinable()) waiter.join();if(event) CloseHandle(event);}
+        GpuDoneClock(const GpuDoneClock&)=delete;GpuDoneClock& operator=(const GpuDoneClock&)=delete;
+        bool ok() const noexcept {return fence!=nullptr && event;}
+        // Flush: the signal must reach the GPU now, not at the next flush point (the game's Present follows this hook anyway; without it WARP stamped the done time late)
+        std::uint64_t mark(bool flush=true) noexcept {if(!ok()) return 0;++value;if(FAILED(context->Signal(fence.Get(),value)) || FAILED(fence->SetEventOnCompletion(value,event))) return 0;if(flush) context->Flush();return value;}
+        std::int64_t done_at(std::uint64_t v) const noexcept {const auto& d=done[v%8];return v && d.value.load()==v?d.at.load():0;}
+    };
+    std::unique_ptr<GpuDoneClock> gpu_clock_;
+    struct GpuMark {std::uint64_t present{},value{},ours_value{};std::int64_t arrival{},prev_ret{},lab_done{},calls{},ours_end{},lab_ours_done{};};std::array<GpuMark,4> gpu_marks_{};std::int64_t sw_prev_ret_{};
+    inline static std::int64_t (*lab_gpu_done_ns)()=nullptr;
+    inline static std::int64_t (*lab_gpu_ours_done_ns)()=nullptr;   // lab: the GPU-done time of the mod's own tail of this Present (stands in for the second fence mark)   // lab: the GPU-done time of the work queued before this Present (stands in for the fence)
+    std::int64_t sw_call_spent_ns_{};   // Begin/End time of this Present's frame calls (runtime time, not the scene's work: plan item 3)
+    std::int64_t gpu_cost_ns_{},gpu_ours_stall_ns_{};std::uint64_t gpu_cost_known_{};   // status: the last GPU-inclusive cost handed to the pacer, how many were known
+    bool spacewarp_per_slot{};   // 2026-12-07 (plan item 4): fresh extrapolation per in-between slot at pinned k >= 3 (knob build/spacewarp-per-slot)
+    bool steamvr_pin_k1{};
+    bool vd_pin_k3{};   // 2026-12-07: Virtual Desktop's k >= 3 rule (knob build/vd-pin-k3)
+    bool sw_vd_pin_{};std::int64_t sw_vd_over_since_{},sw_vd_left_at_{};XrTime sw_vd_prev_disp_{};double sw_vd_slow_{},sw_vd_late_{};std::uint64_t spacewarp_vd_pins{};   // 2026-12-07 (plan "k=1"): the pinned cadence may go to k=1 (the native rate) on a GPU-inclusive cost <= 0.8 T for 10 s; off until lab-proven (knob build/steamvr-pin-k1)
+    int steamvr_pinned_k_force{};   // lab only: a fixed pinned cadence (LAB_PIN_K); 0 = from the runtime's period (FramePacer::pinned_cadence)
+    bool steamvr_half_pinned{true};   // 2026-12-06 (user decision): SteamVR one thread with Spacewarp is pinned to half rate (k=2): no auto lock/unlock, no variable, no flow queue; build/steamvr-auto-rate = the automatic v1656 switching
+    bool steamvr_pacing{false};   // 'flow' (v1657, build/steamvr-flow): queue every real frame; off by default now   // 2026-12-06 (SV round 3): SteamVR's default pacing (flow): the real frame is queued for the next slot it can reach, located for it, variable mode stays off; knob build/legacy-steamvr-pacing = v1656
+    bool steamvr_queue_half{false};   // 2026-12-06 (SV): queue the real frame also at half rate with variable off (knob build/steamvr-queue-half; lab LAB_QUEUE_HALF=1)
+    bool sw_flow_{},sw_pinned_{};   // flow pacing active this frame
+    std::uint64_t sw_hold_n_{},sw_hold_ns_sum_{},sw_hold_ns_max_{},sw_direct_n_{};   // 2026-12-06 (SV): real frames that waited >=0.5 ms in the collect/hold (count, sum, max), and the ones that did not (direct)
+    bool steamvr_queued_real{true};   // 2026-12-05 (step 2): knob build/no-steamvr-queued-real turns it off (dxgi_probe.cpp); the lab sets it directly
+    std::uint64_t spacewarp_q_queued{},spacewarp_q_same_slot{},spacewarp_q_pdt_miss{},spacewarp_q_backpressure{},spacewarp_q_cancelled{},spacewarp_q_gen_dropped{};
+    std::uint64_t spacewarp_q_end_failed{},spacewarp_q_uncopyable{};
+    std::array<std::uint64_t,5> spacewarp_q_wait_hist{},spacewarp_slot_src{};   // the queue's payload wait [<0.5 <2 <4 <8 >=8 ms]; real frames by slot source [own wait, claimed, hold taken, late slot, queued]
+    // 2026-12-05 (Fable 5.2, SteamVR variable): the Present's slot block per real frame [<0.5 <2 <4 <8 <12 >=12 ms], its fence wait [n, us sum, max],
+    // half-rate frames with variable on / off, and variable's switches [off, on]
+    std::array<std::uint64_t,6> spacewarp_block_hist{};std::uint64_t spacewarp_fence_waits{},spacewarp_fence_us_sum{},spacewarp_fence_us_max{};
+    std::array<std::uint64_t,2> spacewarp_variable_frames{},spacewarp_variable_switches{};
     // lab (tests/spacewarp_variable_xr_check.cpp): the play space (world-from-local) each displayed frame shows; generated or real
+    inline static void (*observe_real)(XrTime rendered,XrTime displayed)=nullptr;   // SV round 5 (lab): a real frame ended; the display time its image was rendered for, and the one it is submitted for
     inline static void (*observe_shown)(XrTime display,const SwRigid& play,bool generated)=nullptr;
     SwRigid sw_shown_{},sw_real_shown_{};
     spacewarp_variable::SlotOpening sw_opening_{};spacewarp_variable::Line sw_turn_line_{},sw_walk_line_{};  // the turn by real time, the walk by game time
@@ -2556,6 +2647,10 @@ public:
     // frame's calls. On by default (lab with SteamVR's measured call costs: more real frames, fewer empty slots, steadier turns than the inline
     // path); build/no-xr-frame-thread: the inline path (v1582). The lab forces it with spacewarp_force_one_thread (LAB_ONE_THREAD).
     bool spacewarp_one_thread{true},spacewarp_force_one_thread{};std::uint64_t spacewarp_one_thread_calls{},spacewarp_one_thread_ends{},spacewarp_one_thread_taken{},spacewarp_one_thread_repeats{};
+    // v1600: SteamVR one thread: present() takes no slot before the game's own GPU work of the frame has finished. Knob build/steamvr-finished-frame, default off.
+    bool steamvr_finished_gate{};std::uint64_t ready_waits{},ready_wait_us_sum{},ready_wait_us_max{},ready_timeouts{},repeats_in_gate{};
+    inline static bool (*lab_gpu_done)()=nullptr;   // lab: stands in for the fence's GetData
+    inline static std::atomic<bool> lab_real_end{};   // lab: true while the real frame's xrEndFrame runs
     bool spacewarp_thread{true};  // v1420: submit generated frames from their own thread (build/spacewarp-no-thread: the v1419 path)
     bool wrist_watch_force{};  // v1442: dev command `watch on|off` (sims: the watch held in view, its cluster composed every frame)
     // v1440 (user: "SteamVR - can we fix it?"; the user's v1438 SteamVR session: 17 % of generated frames late): where the runtime refuses
@@ -2763,7 +2858,11 @@ public:
     // (1), neither (2), and the last mean distances to this image's and the previous image's (mm)
     std::uint64_t spacewarp_torso_eyes{},spacewarp_leg_image_eyes{};double spacewarp_torso_step_mm{},spacewarp_torso_rho{1};unsigned spacewarp_leg_planted{};
     std::array<std::uint64_t,3> spacewarp_leg_phase{};std::array<double,2> spacewarp_leg_phase_mm{};
-    std::uint64_t sw_settle_until_{},spacewarp_resizes{},spacewarp_resize_settled_at{};  // v1438
+    std::uint64_t sw_settle_until_{},sw_settle_min_{},spacewarp_resizes{},spacewarp_resize_settled_at{};  // v1438
+    std::atomic<std::int64_t> render_change_ns_{};std::int64_t render_change_seen_{};bool steamvr_resize_recover{true};   // 2026-12-06 (SV round 4): note_render_change from any thread (FSR/DLSS rebuild, engine ResizeBuffers, resolution apply); build/legacy-resize-pacing = off
+public:
+    void note_render_change() noexcept {render_change_ns_.store(cpu_time_ns(),std::memory_order_relaxed);}
+public:
     SpacewarpLegs spacewarp_legs{};bool spacewarp_leg_rule{true};std::uint64_t spacewarp_leg_valid{},spacewarp_leg_insane{},spacewarp_leg_noshare{},spacewarp_leg_interpolated{};std::array<double,3> spacewarp_leg_hip{},spacewarp_leg_root{};double spacewarp_leg_step_m{};const char* spacewarp_leg_why="";int spacewarp_crack_reach{4};bool spacewarp_hand_scenery{true};std::uint64_t spacewarp_leg_eyes{};
     double spacewarp_body_up_dot{},spacewarp_body_eye_height{};std::uint64_t spacewarp_body_eyes{};  // v1432 status (up agreement, the root's depth)  // v1432: the eye overlays redrawn on generated frames (build/spacewarp-baked-overlays: off, v1431 warped them)
     std::uint64_t spacewarp_overlay_draws{},spacewarp_overlay_failures{},spacewarp_layers_moved{},spacewarp_cylinders{};
@@ -2839,7 +2938,16 @@ public:
     // the avatar body's draws are in it (only its 255 texels are body); truth alt bit 2048 (`spacewarp alt mask`) flips the mask in the -alt pass
     bool spacewarp_rig_mask{},spacewarp_rig_body{};std::uint64_t spacewarp_rig_eyes{};
     inline static std::atomic<std::uint64_t> rig_buffers_found{0},rig_buffers_none{0};   // v1586: publish_rig_buffers (dxgi_probe): a frame with / without the arms' skin buffers
-    bool spacewarp_v2{};std::uint64_t spacewarp_v2_eyes{},spacewarp_v2_no_mask{};   // v1562: build/spacewarp-v2 (needs the paired rig mask; without it: v1)
+    bool spacewarp_v2_self{true};std::uint64_t spacewarp_v2_self_eyes{};   // 2026-12-04 (v1602): build/spacewarp-no-v2-self-occlusion; eyes that ran v2 with it
+    bool spacewarp_v2_rigbg{true};std::uint64_t spacewarp_v2_rigbg_eyes{};   // 2026-12-05 (trail, Fable 5.2 design): build/spacewarp-v2-rig-background; eyes whose v2 ran with Hidden's bit 2 SET (both hands drawn; not eyes where it actually filled a cell)
+    bool spacewarp_dump_v2_inputs{false};SpacewarpV2Params sw_v2_dump_q_[2]{};Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sw_v2_dump_glass_[2],sw_v2_dump_side_[2];   // 2026-12-06 (H3): build/spacewarp-dump-v2-inputs (with truth captures): each capture also saves v2's depth, rig, motion, glass, held side and the SpacewarpV2Params bytes (a reusable real-frame lab set)
+    bool spacewarp_v2_body_fill{true};std::uint64_t spacewarp_v2_body_fill_eyes{};   // 2026-12-06 (H3): build/spacewarp-no-body-fill; eyes whose v2 ran with the body-over-world fill rule
+    bool spacewarp_v2_hole{false};std::uint64_t spacewarp_v2_hole_eyes{};   // 2026-12-05 (v1603): opt-in build/spacewarp-v2-skeleton-hole; eyes whose v2 ran the HandHole pass (needs the skeleton)
+    bool spacewarp_v2_skel_side{true},spacewarp_v2_skel_fill{true},spacewarp_v2_skel_wrist{true};std::uint64_t spacewarp_v2_skel_eyes{};   // 2026-12-04: build/spacewarp-no-v2-skeleton-side|fill|wrist; eyes that ran v2 with the skeleton
+    bool spacewarp_glass_strips{true};std::uint64_t spacewarp_glass_strips_eyes{};   // 2026-12-04 (v1603): build/no-spacewarp-glass-strips; eyes whose vote ran with the glass tint / strips / stabiliser (truth alt "strips" = 32768 flips it)
+    bool spacewarp_held_glass_vote{true};std::uint64_t spacewarp_held_glass_eyes{};   // 2026-12-05 (v1603): build/no-spacewarp-held-glass-vote; eyes whose vote had a carried bottle's hand pose (truth alt "heldglass" 65536 flips it)
+    bool spacewarp_glass_vote{true};std::uint64_t spacewarp_glass_vote_eyes{};   // v1600: build/no-spacewarp-glass-vote; eyes whose generated frame ran the vote (previous colour + glass layer there)
+    bool spacewarp_v2{};std::uint64_t spacewarp_v2_eyes{},spacewarp_v2_no_mask{},spacewarp_v2_compiling{};   // v1562: build/spacewarp-v2 (needs the paired rig mask; without it: v1)
     // 2026-11-29 truth mode: a second pass of the same source with these options flipped (1 gather, 2 carry fix, 4 forearm, 8 depth jitter),
     // saved as -alt beside -predicted: a paired A/B against the same truth
     unsigned spacewarp_truth_alt{};std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_truth_alt_target_;
@@ -2847,7 +2955,7 @@ public:
         if(eye<2) {stale_depth_[eye]=depth;stale_depth_width_[eye]=width;stale_depth_height_[eye]=height;stale_depth_frame_[eye]=frame;}
     }
     // AFW renderer: the fresh eye's motion vectors (same render rectangle as its depth) and raster jitter, for this Present.
-    void afw_eye_motion(UINT eye,ID3D11Texture2D* motion,float jitter_x,float jitter_y,std::uint64_t frame) noexcept { // AFW: the fresh eye's motion copy (unused by the VR Stereo Hub rebuild, which works from depth and poses)
+    void afw_eye_motion(UINT eye,ID3D11Texture2D* motion,float jitter_x,float jitter_y,std::uint64_t frame) noexcept { // AFW: the fresh eye's motion copy (unused by the open AFW rebuild, which works from depth and poses)
         if(eye<2) {afw_motion_[eye]=motion;afw_motion_jitter_[eye]={jitter_x,jitter_y};afw_motion_frame_[eye]=frame;}
     }
     std::string xr_runtime_name,xr_system_name; // OpenXR runtime and headset names (PSVR2 triggers need SteamVR + PlayStation VR2)
@@ -3140,7 +3248,7 @@ public:
             std::vector<int64_t> formats(count);checked(enumerate_formats(session_,count,&count,formats.data()),"Read XR formats");
             if(std::find(formats.begin(),formats.end(),static_cast<int64_t>(format))==formats.end()) throw std::runtime_error("Game colour format is unsupported by XR");
             resize(width,height,format);
-            device->GetImmediateContext(&context_);frame_fence_.Reset();frame_fence_pending_=false;
+            device->GetImmediateContext(&context_);frame_fence_.Reset();ready_fence_.Reset();frame_fence_pending_=false;
             prepare_overlays();
         } catch(...) {close();throw;}
     }
@@ -3155,7 +3263,7 @@ public:
         if(frame_open_) throw std::runtime_error("Cannot resize an open XR frame");
         drain_spacewarp_();release_spacewarp_images_();sw_pending_=false;spacewarp_inline_pending.store(false,std::memory_order_relaxed);sw_colour_={};sw_colour_srv_={};  // spacewarp: a generated frame would name the old swapchains
         if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}  // v1450
-        sw_settle_until_=GetTickCount64()+1000;++spacewarp_resizes;  // v1438: a second without generated frames (the skip above)
+        sw_settle_until_=GetTickCount64()+1000;sw_settle_min_=GetTickCount64()+250;++spacewarp_resizes;note_render_change();  // v1438: a second without generated frames (the skip above)
         for(auto& prev:sw_prev_) prev.valid=false;
         if(!width || !height || width>system_maximum_.width || height>system_maximum_.height ||
            width>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
@@ -3353,7 +3461,7 @@ public:
             prev.tan={std::tan(fov.angleLeft),std::tan(fov.angleRight),std::tan(fov.angleUp),std::tan(fov.angleDown)};
             prev.width=stale_depth_width_[eye];prev.height=stale_depth_height_[eye];prev.frame=alternate_frame;prev.valid=true;
             prev.colour_ok=false;   // 2026-11-29 (temporal fill): this frame's colour too, with its colour camera
-            if(spacewarp_temporal_fill && sw_colour_[eye] && sw_colour_srv_[eye]) {
+            if((spacewarp_temporal_fill || spacewarp_glass_vote) && sw_colour_[eye] && sw_colour_srv_[eye]) {   // v1600: the glass vote needs the previous colour too
                 D3D11_TEXTURE2D_DESC cd{};sw_colour_[eye]->GetDesc(&cd);
                 if(sw_prev_colour_[eye]) {D3D11_TEXTURE2D_DESC h{};sw_prev_colour_[eye]->GetDesc(&h);if(h.Width!=cd.Width || h.Height!=cd.Height || h.Format!=cd.Format) {sw_prev_colour_[eye].Reset();sw_prev_colour_srv_[eye].Reset();}}
                 if(!sw_prev_colour_[eye]) {
@@ -3371,7 +3479,7 @@ public:
     void release_spacewarp_images_() noexcept {
         for(UINT eye=0;eye<2;++eye) if(sw_acquired_[eye]) {
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            if(XR_FAILED(xrReleaseSwapchainImage(chains_[eye],&release))) ++spacewarp_failures;
+            if(!(sw_q_sent_ && defer_release_(eye)) && XR_FAILED(xrReleaseSwapchainImage(chains_[eye],&release))) ++spacewarp_failures;   // step 2: after a queued real frame the release waits for its end
             sw_acquired_[eye]=false;
         }
     }
@@ -3425,19 +3533,45 @@ public:
         return sw_retarget_mask_;
     }
     unsigned sw_retarget_mask_{};bool sw_pose_only_{};
-    void generate_spacewarp_(const XrFrameEndInfo& real,bool retarget=false) noexcept {
+    // plan item 4 (knob build/spacewarp-per-slot): the in-between slots 2 and 3 of a pinned k >= 3 get their own extrapolation (one thread; at most 3 distinct frames, then repeats)
+    std::array<std::array<XrSwapchain,2>,2> gen_chains_{};std::array<std::array<std::vector<XrSwapchainImageD3D11KHR>,2>,2> gen_images_;
+    std::array<std::array<UINT,2>,2> gen_w_{},gen_h_{};DXGI_FORMAT gen_fmt_{};
+    std::array<std::array<XrCompositionLayerProjectionView,2>,4> sw_extra_views_{};std::array<SwRigid,4> sw_extra_shown_{};unsigned sw_extra_ok_{};
+    std::uint64_t spacewarp_extra_frames{},spacewarp_extra_shown{};
+    void generate_extra_slots_(const XrFrameEndInfo& real) noexcept {
+        sw_extra_ok_=0;
+        if(!spacewarp_per_slot || !sw_full_ || !sw_pinned_ || pacer_.variable || pacer_.k<3 || spacewarp_truth || !sw_keep_ || !width_ || !height_) return;
+        const int m=std::min(pacer_.k-1,3);
+        try {
+            if(gen_fmt_!=format_) for(auto& w:gen_w_) w={};   // a new format: rebuilt
+            for(int j=2;j<=m;++j) for(UINT eye=0;eye<2;++eye) {const auto q=static_cast<std::size_t>(j-2);
+                rebuild_overlay_chain(gen_chains_[q][eye],gen_images_[q][eye],gen_w_[q][eye],gen_h_[q][eye],width_,height_,"spacewarp slot "+std::to_string(j)+" eye "+std::to_string(eye));}
+            gen_fmt_=format_;
+        } catch(...) {++spacewarp_failures;return;}
+        const auto play=sw_play_;const auto off=sw_hand_off_;
+        for(int j=2;j<=m;++j) {generate_spacewarp_(real,false,j);sw_play_=play;sw_hand_off_=off;if(sw_extra_ok_>>j&1u) ++spacewarp_extra_frames;}
+    }
+    void destroy_gen_chains_() noexcept {
+        for(std::size_t q=0;q<2;++q) for(UINT eye=0;eye<2;++eye) {auto& c=gen_chains_[q][eye];if(c) {try {destroy_overlay_chain(c,"Destroy spacewarp slot chain");} catch(...) {}c=XR_NULL_HANDLE;}
+            gen_images_[q][eye].clear();gen_w_[q][eye]=gen_h_[q][eye]=0;}
+        sw_extra_ok_=0;
+    }
+    // 2026-12-07 (PLAN-pacing-crossreview item 4): extra = j (2..3): the j-th in-between slot of a pinned k >= 3, its own extrapolation (display + j T, its own predicted head and
+    // grips) into its own swapchains (gen_chains_[j-2]); like a retarget pass it changes nothing the next pass starts from (the caller restores the play history) and posts nothing
+    void generate_spacewarp_(const XrFrameEndInfo& real,bool retarget=false,int extra=0) noexcept {
+        const bool side_pass=retarget || extra>0;const XrTime slot_j=extra>0?extra:1;
         struct PrevSwap {GameXr& g;~PrevSwap() {for(UINT eye=0;eye<2;++eye) if(g.sw_prev_swap_[eye]) {   // v1547: see keep_spacewarp_prev_
             std::swap(g.sw_prev_colour_[eye],g.sw_colour_[eye]);std::swap(g.sw_prev_colour_srv_[eye],g.sw_colour_srv_[eye]);g.sw_prev_swap_[eye]=false;g.sw_kept_[eye]=false;}}} prev_swap{*this};
         release_spacewarp_images_();sw_pending_=false;
         if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}  // v1450: a frame never sent nor dropped (not expected)
-        if(!retarget && !capture_pending_.empty()) afw_capture_pump_();   // 2026-11-29 truth captures, one a frame
-        const auto skip=[&](const char* why) {release_spacewarp_images_();if(retarget) return;spacewarp_skip=why;++spacewarp_unusable;};
+        if(!side_pass && !capture_pending_.empty()) afw_capture_pump_();   // 2026-11-29 truth captures, one a frame
+        const auto skip=[&](const char* why) {release_spacewarp_images_();if(side_pass) return;spacewarp_skip=why;++spacewarp_unusable;};
         if(!sw_keep_) return;
         if(!sw_kept_[0] || !sw_kept_[1]) return skip("no eye image");
         // v1438 (user, headset v1437: after a resolution change "it breaks the warping ... I see double image and ghosting"; not reproduced
         // in the sim, also not with the headset's canted FOV): no generated frame for a second after the eye swapchains were resized, while
         // the upscaler, the game's output size and the runtime settle on the new size
-        if(sw_settle_until_ && GetTickCount64()<sw_settle_until_) return skip("resize settle");
+        if(sw_settle_until_ && GetTickCount64()<sw_settle_until_ && (!steamvr_resize_recover || pacer_.discarding || GetTickCount64()<sw_settle_min_)) return skip("resize settle");   // SV round 4: history invalid only until the warm-up frames are over (3 calm frames, at least 250 ms), at most the old 1 s
         if(sw_settle_until_) {sw_settle_until_=0;spacewarp_resize_settled_at=spacewarp_generated;}
         for(UINT eye=0;eye<2;++eye)
             if(rendered_camera_frame_[eye]!=alternate_frame || stale_depth_frame_[eye]!=alternate_frame || !stale_depth_[eye]) return skip("no camera or depth");
@@ -3450,8 +3584,8 @@ public:
             // `display + period` came before the image's own head time and the generated frame turned back between two real frames.
             const XrTime period=pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;
             const bool variable=pacer_.variable && !spacewarp_truth && spacewarp_retarget;
-            const XrTime display=frame_.predictedDisplayTime,slot_time=retarget?display:display+period;
-            const XrTime source_time=rendered_display_times_[0]>0?rendered_display_times_[0]:display,target_time=variable?slot_time:source_time+period;
+            const XrTime display=frame_.predictedDisplayTime,slot_time=retarget?display:display+slot_j*period;
+            const XrTime source_time=rendered_display_times_[0]>0?rendered_display_times_[0]:display,target_time=variable?slot_time:source_time+slot_j*period;
             if(!(display>0) || !(period>0)) return skip("display times");
             // the head and both grips at the source and the target time, located now (one consistent pair each)
             std::array<std::array<XrView,2>,2> at{};
@@ -3545,7 +3679,7 @@ public:
                         if(dg<-1e-6) break;   // the clock went back (a load)
                         if(dg>.5/120) {if(dg<.2) {game_span=dg;loco_clock=O*hist[k].O.inverse();clock_ok=true;}break;}
                     }
-                if(eye==0 && !retarget) {   // the display-time line, once a real frame (both eyes share the frame's display and game times)
+                if(eye==0 && !side_pass) {   // the display-time line, once a real frame (both eyes share the frame's display and game times)
                     if(cam.clock.valid && !cut) {
                         const double y=static_cast<double>(display)*1e-9-cam.clock.global;
                         if(!sw_lat_ok_ || std::abs(y-sw_lat_mean_)>.02) sw_lat_mean_=y; else sw_lat_mean_+=(y-sw_lat_mean_)/8;
@@ -3588,7 +3722,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 }
                 // Is the recorded clock the one of the image's own frame (the engine renders a frame behind)? In a steady turn the yaw step over
                 // the same interval's clock step is constant, over the next interval's it is not (status variable.clock_err: [same, next], 0..1).
-                if(!retarget && eye==0 && hist[0].valid && hist[0].frame+1==alternate_frame && hist[0].clock.valid && cam.clock.valid) {
+                if(!side_pass && eye==0 && hist[0].valid && hist[0].frame+1==alternate_frame && hist[0].clock.valid && cam.clock.valid) {
                     const double yaw=(O*hist[0].O.inverse()).angle(),dg=cam.clock.global-hist[0].clock.global;
                     if(sw_clock_prev_yaw_>.005 && sw_clock_prev_dg_>1e-4 && dg>1e-4) {
                         const double r[2]{sw_clock_prev_yaw_/sw_clock_prev_dg_,sw_clock_prev_yaw_/dg};
@@ -3601,6 +3735,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 if(clock_used) {locomotion=loco_clock;++spacewarp_loco_clock_n;spacewarp_loco_ahead_ms=game_ahead*1000;spacewarp_loco_span_ms=game_span*1000;spacewarp_loco_ticks=cam.clock.ticks;}
                 if(eye==0) {
                     if(retarget) sw_real_shown_=locomotion*O;
+                    else if(extra>0) sw_extra_shown_[static_cast<std::size_t>(extra)]=locomotion*O;
                     else {if(observe_shown) observe_shown(display,sw_retargeted_?sw_real_shown_:O,false);sw_shown_=locomotion*O;}
                 }
                 for(unsigned k=3;k>0;--k) hist[k]=hist[k-1];
@@ -3660,7 +3795,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     const double pixel=std::max(1e-4,static_cast<double>(view.fov.angleRight-view.fov.angleLeft)/std::max(1u,width_));
                     if(locomotion.angle()<1.5*pixel && locomotion.step_at(S.t)<.002 && head.step()<.002 && head.angle()<.004 && hand<.004) return;
                 }
-                if(eye==0 && !retarget) learn_hand_steps_(cam,O,grip_step,display,period);   // 2026-11-29: the online hand-step blend (once a real frame)
+                if(eye==0 && !side_pass) learn_hand_steps_(cam,O,grip_step,display,period);   // 2026-11-29: the online hand-step blend (once a real frame)
                 const auto hand_step_drawn=hand_step;   // v1536 production (the paired alt `spacewarp alt drawn`)
                 if(spacewarp_hand_blend) for(unsigned side=0;side<2;++side) {
                     // the controller's weight: A (A^-1 B)^w from the drawn step A to the controller's B. 2026-11-29 (paired truth A/B, v1545: in the
@@ -3678,7 +3813,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 const auto motion=spacewarp_eye_motion(S,V,locomotion,head,hand_step);
                 // v1551: the paired alt `drawn`/`ctrl` = every hand by its controller's located step (production: drawn steps for weapon / filtered hands)
                 const auto motion_other=(spacewarp_truth_alt&32u)?spacewarp_eye_motion(S,V,locomotion,head,grip_step):motion;(void)hand_step_drawn;
-                if(spacewarp_trace && !retarget && eye==0 && sw_trace_rows_<200000 && !afw_capture_dir.empty()) try {   // 2026-11-29: one row a real frame
+                if(spacewarp_trace && !side_pass && eye==0 && sw_trace_rows_<200000 && !afw_capture_dir.empty()) try {   // 2026-11-29: one row a real frame
                     auto& o=sw_trace_;
                     if(!sw_trace_rows_) {o<<"frame,display_ns,slot_ns,source_ns,game,global,ticks,clock_ok,O_t0,O_t1,O_t2";for(int i=0;i<9;++i) o<<",O_r"<<i;
                         o<<",V_t0,V_t1,V_t2,steps_t0,steps_t1,steps_t2,steps_ang,clock_t0,clock_t1,clock_t2,clock_ang,clock_used,ahead_ms,span_ms,cut,world_share,mover_share";
@@ -3983,9 +4118,15 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 // v2 (spacewarp_v2.hpp) - one motion per layer, ownership from the rig mask only: the world by the camera (depth unprojected with its
                 // jitter), movers by their motion vectors at the display share, arms/held items by their side's rigid hand step, the body by the play
                 // space's step; forward splat with a depth test, holes from the background only. Same inputs as v1 (p, in); no mask: v1.
-                const auto run_v2=[&](ID3D11RenderTargetView* target_view,const SpacewarpParams& pp)->bool {
+                const auto run_v2=[&](ID3D11RenderTargetView* target_view,const SpacewarpParams& pp,bool alt=false)->bool {
                     if(!rig_mask) {++spacewarp_v2_no_mask;return false;}
-                    if(!sw_v2_) sw_v2_=std::make_unique<SpacewarpV2>(device.Get());
+                    if(!sw_v2_) {   // v1602 (sim 2026-12-04: the game froze ~70-90 s in D3DCompile at the first generated frame): compile off the render thread, v1 meanwhile
+                        if(!SpacewarpV2::warm_done()) {
+                            static std::once_flag kick;std::call_once(kick,[] {try {std::thread([] {SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);SpacewarpV2::warm_cache();}).detach();} catch(...) {}});
+                            ++spacewarp_v2_compiling;return false;
+                        }
+                        sw_v2_=std::make_unique<SpacewarpV2>(device.Get());   // the shader cache answers now: only the Create calls
+                    }
                     SpacewarpV2Params q{};q.source_tan=pp.source_tan;q.target_tan=pp.target_tan;q.m10=pp.m10;q.m11=pp.m11;q.m=pp.m;q.c=pp.c;
                     q.jitter={stale_depth_jitter_[eye][0],stale_depth_jitter_[eye][1]};
                     q.colour_camera=pp.colour_camera;q.colour_m=pp.colour_m;q.colour_tan=pp.colour_tan;
@@ -3998,17 +4139,34 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     q.leg_cap=pp.leg_cap;q.legs_local=pp.legs_local;q.torso_on=pp.torso_on;q.torso_step=pp.torso_step;q.torso_rho=pp.torso_rho;
                     q.torso_pelvis_h=pp.torso_pelvis_h;q.torso_neck_h=pp.torso_neck_h;   // the body rule's steps (v1's fill_body), ownership by the mask
                     q.world_to_source=pp.world_to_source;q.motion_share=pp.motion_share;q.mover_cap=pp.mover_cap;q.sharp=pp.sharp_resample;q.encode_srgb=pp.encode_srgb;
+                    // 2026-12-04: the drawn skeletons (every drawn hand has one, else today's rules): side by nearest bone, rig fill, hand step from the wrist
+                    const bool skel_all=cam.hand_bits!=0 && (cam.hand_bits&cam.hand_joint_bits)==cam.hand_bits;
+                    q.self_occlusion=spacewarp_v2_self!=(alt && (spacewarp_truth_alt&8192u)!=0);   // v1602 (truth alt "self": the paired frame flips it)
+                    q.body_fill=spacewarp_v2_body_fill!=(alt && (spacewarp_truth_alt&524288u)!=0);q.rig_background=skel_all && spacewarp_v2_skel_fill && spacewarp_v2_rigbg!=(alt && (spacewarp_truth_alt&262144u)!=0);   // 2026-12-05 (trail): truth alt "rigbg" flips the rig-as-background fill. Only with the skeleton fill: there the bench is flat (+0.001/+0.008 ms/eye), without it +0.03
+                    if(skel_all) {q.hand_joint=pp.hand_joint;q.skel_side=spacewarp_v2_skel_side;q.skel_fill=spacewarp_v2_skel_fill;q.skel_wrist=spacewarp_v2_skel_wrist;q.skel_hole=spacewarp_v2_hole!=(alt && (spacewarp_truth_alt&131072u)!=0);}   // 2026-12-05: truth alt "hole" flips the HandHole pass
                     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> glass;   // the glass layer of this eye's render (made with the mask: its size)
                     if(spacewarp_glass_[eye] && spacewarp_glass_frame_[eye]==alternate_frame) {
                         if(FAILED(device->CreateShaderResourceView(spacewarp_glass_[eye].Get(),nullptr,&glass))) glass.Reset();else ++spacewarp_glass_eyes;}
                     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> held_side;   // each held texel's own hand (made with the mask: its size)
                     if(spacewarp_side_[eye] && spacewarp_side_frame_[eye]==alternate_frame) {
                         if(FAILED(device->CreateShaderResourceView(spacewarp_side_[eye].Get(),nullptr,&held_side))) held_side.Reset();else ++spacewarp_side_eyes;}
-                    const SpacewarpV2Inputs v{in.colour,in.depth,in.motion,rig_mask.Get(),in.width,in.height,glass.Get(),held_side.Get()};
+                    // v1600 glass vote: the previous real frame of this eye (its colour, source camera and colour camera). A retarget pass and the generated
+                    // pass of the same real frame N both run before keep_spacewarp_prev_ replaces `prev` (it follows the first non-retarget pass, and the
+                    // colour swap waits for generate_spacewarp_'s exit), so every generated frame of N votes against frame N-1 with identical inputs.
+                    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> prev_colour;
+                    q.glass_strips=spacewarp_glass_strips!=(alt && (spacewarp_truth_alt&32768u)!=0);   // v1603 (needs the vote: truth alt "strips" flips it)
+                    if((spacewarp_glass_vote!=(alt && (spacewarp_truth_alt&16384u)!=0)) && glass && prev.valid && prev.frame+1==alternate_frame && prev.colour_ok && sw_prev_colour_srv_[eye]) {
+                        prev_colour=sw_prev_colour_srv_[eye];q.glass_vote=true;q.prev_world=to_pass(prev.S.inverse()*S);q.prev_colour_m=prev.colour_m;q.prev_colour_tan=prev.colour_tan;
+                        // 2026-12-05 (v1603): a carried bottle's glass rides its hand into the previous frame (v1's expression: this camera -> the previous camera for a point carried with the hand)
+                        q.held_glass_vote=spacewarp_held_glass_vote!=(alt && (spacewarp_truth_alt&65536u)!=0);
+                        if(q.held_glass_vote) for(unsigned side=0;side<2;++side) if((cam.hand_bits&prev.hand_bits)>>side&1u) {const SwRigid dh=prev.S.inverse()*prev.grips[side]*grips_now[side].inverse()*S;if(dh.step()<.15 && dh.angle()<.6) {q.prev_hand[side]=to_pass(dh);q.prev_hand_on[side]=true;}}   // 2026-12-05 (review E3): the drawn-step sanity bound (3660), a glitched grip never reaches PH
+                    }
+                    const SpacewarpV2Inputs v{in.colour,in.depth,in.motion,rig_mask.Get(),in.width,in.height,glass.Get(),held_side.Get(),prev_colour.Get()};
                     if(!sw_v2_->run(context_.Get(),v,q,target_view,width_,height_)) return false;
-                    ++spacewarp_v2_eyes;return true;
+                    if(spacewarp_dump_v2_inputs) {sw_v2_dump_q_[eye]=q;sw_v2_dump_glass_[eye]=glass;sw_v2_dump_side_[eye]=held_side;}
+                    ++spacewarp_v2_eyes;if(q.glass_vote) ++spacewarp_glass_vote_eyes;if(q.glass_vote && q.glass_strips) ++spacewarp_glass_strips_eyes;if(q.glass_vote && q.held_glass_vote && (q.prev_hand_on[0] || q.prev_hand_on[1])) ++spacewarp_held_glass_eyes;if(q.self_occlusion) ++spacewarp_v2_self_eyes;if(q.skel_side || q.skel_fill || q.skel_wrist) {++spacewarp_v2_skel_eyes;if(q.skel_hole) ++spacewarp_v2_hole_eyes;}if(q.rig_background && q.hand_on[0] && q.hand_on[1]) ++spacewarp_v2_rigbg_eyes;if(q.body_fill) ++spacewarp_v2_body_fill_eyes;return true;
                 };
-                if(variable && !retarget && eye==0) {   // is the next slot's frame needed at all? (the frame's bookkeeping above is kept either way)
+                if(variable && !side_pass && eye==0) {   // is the next slot's frame needed at all? (the frame's bookkeeping above is kept either way)
                     need=spacewarp_variable::needed(cpu_time_ns(),pacer_.work_percentile(100),sw_opening_.open(slot_time),spacewarp_variable::grace(period,spacewarp_variable_grace_ns));
                     if(!need) ++spacewarp_not_needed;
                 }
@@ -4036,6 +4194,16 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                         wchar_t n[64];swprintf_s(n,L"sw-truth-%02d-e%u-",sw_capture_index_,eye);
                         afw_capture_save_(sw_colour_[eye].Get(),std::wstring(n)+L"source");afw_capture_save_(sw_truth_target_[eye].Get(),std::wstring(n)+L"predicted");
                         if(sw_pass_->words() && sw_pass_->cells()) {afw_capture_save_(sw_pass_->words(),std::wstring(n)+L"words");afw_capture_save_(sw_pass_->cells(),std::wstring(n)+L"cells");}
+                        if(spacewarp_dump_v2_inputs && spacewarp_v2) {   // 2026-12-06 (H3): everything v2 read, for tools/spacewarp_v2_replay (the source colour above is its colour; the truth follows)
+                            const auto save_srv=[&](ID3D11ShaderResourceView* v,const wchar_t* tag) {
+                                if(!v) return;Microsoft::WRL::ComPtr<ID3D11Resource> r;v->GetResource(&r);Microsoft::WRL::ComPtr<ID3D11Texture2D> t;
+                                if(r && SUCCEEDED(r.As(&t))) afw_capture_save_(t.Get(),std::wstring(n)+tag);
+                            };
+                            save_srv(in.depth,L"v2depth");save_srv(in.motion,L"v2motion");save_srv(rig_mask.Get(),L"v2rig");save_srv(sw_v2_dump_glass_[eye].Get(),L"v2glass");save_srv(sw_v2_dump_side_[eye].Get(),L"v2side");
+                            static_assert(std::is_trivially_copyable_v<SpacewarpV2Params>,"v2 params dump");
+                            std::string bytes(reinterpret_cast<const char*>(&sw_v2_dump_q_[eye]),sizeof(SpacewarpV2Params));
+                            std::thread([text=std::move(bytes),path=afw_capture_dir+L"\\"+std::wstring(n)+L"v2params.bin"] {try {std::ofstream(path,std::ios::binary|std::ios::trunc).write(text.data(),static_cast<std::streamsize>(text.size()));} catch(...) {}}).detach();
+                        }
                         try {   // 2026-11-29: what the pass was given (hands on, palms and their reach, the steps), beside the images; written by a
                             // thread (a file write here made the capture frame late, and the timing check then refused every capture: truth pr1)
                             std::ostringstream j;
@@ -4068,7 +4236,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> artv;
                         const bool alt_v2=spacewarp_v2!=((spacewarp_truth_alt&4096u)!=0);   // v1562: truth alt bit 4096 = v2 on <-> off
                         if(sw_truth_alt_target_[eye] && SUCCEEDED(device->CreateRenderTargetView(sw_truth_alt_target_[eye].Get(),&rv,&artv)) &&
-                           ((alt_v2 && run_v2(artv.Get(),pa)) || sw_pass_->run(context_.Get(),ina,pa,artv.Get(),width_,height_)) &&
+                           ((alt_v2 && run_v2(artv.Get(),pa,true)) || sw_pass_->run(context_.Get(),ina,pa,artv.Get(),width_,height_)) &&
                            sw_truth_pending_[eye]==sw_capture_index_ && sw_truth_frame_==alternate_frame) {
                             wchar_t n[64];swprintf_s(n,L"sw-truth-%02d-e%u-alt",sw_capture_index_,eye);afw_capture_save_(sw_truth_alt_target_[eye].Get(),n);}
                     }
@@ -4077,20 +4245,22 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     continue;
                 }
                 XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};uint32_t index{};
-                checked(xrAcquireSwapchainImage(chains_[eye],&acquire,&index),"Acquire spacewarp eye");
+                const XrSwapchain chain=extra>0?gen_chains_[static_cast<std::size_t>(extra-2)][eye]:chains_[eye];
+                auto& chain_images=extra>0?gen_images_[static_cast<std::size_t>(extra-2)][eye]:images_[eye];
+                checked(xrAcquireSwapchainImage(chain,&acquire,&index),"Acquire spacewarp eye");
                 XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                 bool drawn=false;
                 try {
                     XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};wait.timeout=1'000'000'000;
-                    const auto ready=xrWaitSwapchainImage(chains_[eye],&wait);checked(ready,"Wait spacewarp eye");
+                    const auto ready=xrWaitSwapchainImage(chain,&wait);checked(ready,"Wait spacewarp eye");
                     if(ready==XR_TIMEOUT_EXPIRED) throw std::runtime_error("Spacewarp eye wait timed out");
-                    ID3D11Texture2D* target=images_[eye].at(index).texture;D3D11_TEXTURE2D_DESC td{};target->GetDesc(&td);
+                    ID3D11Texture2D* target=chain_images.at(index).texture;D3D11_TEXTURE2D_DESC td{};target->GetDesc(&td);
                     D3D11_RENDER_TARGET_VIEW_DESC rv{};rv.Format=sw_srgb_(td.Format);rv.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
                     p.encode_srgb=rv.Format==td.Format && (td.Format==DXGI_FORMAT_R8G8B8A8_UNORM || td.Format==DXGI_FORMAT_B8G8R8A8_UNORM);  // typed UNORM: encode ourselves
                     if(p.encode_srgb) rv.Format=td.Format;
                     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
                     if(SUCCEEDED(device->CreateRenderTargetView(target,&rv,&rtv))) drawn=(spacewarp_v2 && run_v2(rtv.Get(),p)) || sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_);
-                    if(drawn && !retarget && eye==0 && spacewarp_capture_requested.load()>0 && !afw_capture_dir.empty()) {  // `spacewarp capture`
+                    if(drawn && !side_pass && eye==0 && spacewarp_capture_requested.load()>0 && !afw_capture_dir.empty()) {  // `spacewarp capture`
                         wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-",sw_capture_index_);
                         afw_capture_save_(sw_colour_[0].Get(),std::wstring(n)+L"real");afw_capture_save_(target,std::wstring(n)+L"generated");
                         {   // v1424 A/B on the same inputs: the frame with the other edge rule (generated-alt), then this one drawn again for submission
@@ -4115,7 +4285,14 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                         if(eye==0 && sw_capture_pending_ && sw_capture_frame_==alternate_frame) {
                             wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-generated-ui",sw_capture_index_);afw_capture_save_(target,n);}
                     }
-                } catch(...) {xrReleaseSwapchainImage(chains_[eye],&release);throw;}
+                } catch(...) {xrReleaseSwapchainImage(chain,&release);throw;}
+                if(extra>0) {   // its own chain: released at once (its last released image is what its slot shows)
+                    if(XR_FAILED(xrReleaseSwapchainImage(chain,&release))) {++spacewarp_failures;return;}
+                    if(!drawn) return;
+                    auto& v=sw_extra_views_[static_cast<std::size_t>(extra)][eye];v={XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};v.pose=sw_to_pose(head*Vimg);v.fov=image_fov;
+                    v.subImage.swapchain=chain;v.subImage.imageRect.extent={static_cast<int32_t>(width_),static_cast<int32_t>(height_)};
+                    if(eye==1) sw_extra_ok_|=1u<<extra;
+                    continue;}
                 if(!drawn && retarget && sw_colour_[eye]) {context_->CopyResource(images_[eye].at(index).texture,sw_colour_[eye].Get());}  // the image as it was: the real layer shows this swapchain image now
                 sw_acquired_[eye]=true;  // released just before the generated frame's xrEndFrame (submit_spacewarp_)
                 if(!drawn && retarget) continue;
@@ -4127,7 +4304,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 sw_views_[eye].subImage.swapchain=chains_[eye];
                 sw_views_[eye].subImage.imageRect.extent={static_cast<int32_t>(width_),static_cast<int32_t>(height_)};
             }
-            if(retarget) return;
+            if(side_pass) return;
             if(!need && !pose_ok) {spacewarp_skip="";return;}
             if(spacewarp_truth) {spacewarp_skip="";return;}   // truth mode: generated in shadow only
             sw_projection_={XR_TYPE_COMPOSITION_LAYER_PROJECTION};sw_projection_.space=local_;sw_projection_.viewCount=2;sw_projection_.views=sw_views_.data();
@@ -4182,12 +4359,14 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     }
     // v1420: hand the generated frame (sw_views_, sw_layers_, sw_target_time_; its images already released) to the submit thread
     void post_spacewarp_job_() {
-        drain_spacewarp_();  // none in flight: present() collects before it generates (a safety net only)
+        if(!sw_q_sent_) drain_spacewarp_();  // none in flight: present() collects before it generates (a safety net only); step 2: with a queued real frame the thread is still in its hold and the queue drain would wait for it
         {std::lock_guard<std::mutex> l(sw_job_mutex_);
          sw_no_hold_=sw_end_now_=sw_repeat_now_=false;   // v1583
-         sw_job_=SwJob{};sw_job_.state=SwJob::posted;sw_job_.target=sw_target_time_;sw_job_.period=pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;
-         sw_job_.space=local_;sw_job_.views=sw_views_;sw_job_.layers=sw_layers_;
-         sw_job_.shown=sw_shown_;sw_job_.pose_only=sw_pose_only_;sw_job_.variable=pacer_.variable;sw_job_.grace_ns=spacewarp_variable::grace(sw_job_.period,spacewarp_variable_grace_ns);sw_job_.open_ns=sw_opening_.open(sw_target_time_);
+         sw_job_=SwJob{};sw_job_.seq=++sw_job_seq_;sw_job_.state=SwJob::posted;sw_job_.after_queued=sw_q_sent_;sw_job_.target=sw_target_time_;sw_job_.period=pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;
+         sw_job_.space=local_;sw_job_.views=sw_views_;sw_job_.layers=sw_layers_;sw_job_.extra_views=sw_extra_views_;sw_job_.extra_shown=sw_extra_shown_;sw_job_.extra_ok=sw_extra_ok_;
+         sw_job_.shown=sw_shown_;sw_job_.pose_only=sw_pose_only_;sw_job_.variable=pacer_.variable;
+         if(sw_pinned_ && (sw_full_ || sw_vd_pin_) && !pacer_.variable && pacer_.k>=2) {sw_job_.k=pacer_.k;sw_job_.real_slot=frame_.predictedDisplayTime+pacer_.k*sw_job_.period;}   // k in the job, never a lagging atomic (plan item 2)
+         sw_job_.grace_ns=spacewarp_variable::grace(sw_job_.period,spacewarp_variable_grace_ns);sw_job_.open_ns=sw_opening_.open(sw_target_time_);
          if(!spacewarp_variable::worth_waiting(cpu_time_ns()+pacer_.work_percentile(50),sw_job_.open_ns,sw_job_.grace_ns)) sw_job_.grace_ns=0;
          if(!sw_thread_alive_) {
              if(sw_thread_.joinable()) sw_thread_.join();  // a thread that stopped on an error
@@ -4207,17 +4386,32 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 if(kind>=0 && kind<3) {auto& c=spacewarp_real_call_us[static_cast<std::size_t>(kind)];++c[0];c[1]+=us;c[2]=std::max(c[2],us);}
                 sw_call_result_=r;sw_call_state_=2;++spacewarp_one_thread_calls;sw_job_cv_.notify_all();continue;
             }
-            sw_job_.state=SwJob::waiting;
+            sw_job_.state=SwJob::waiting;bool hold_first=false;
             const XrTime target=sw_job_.target,period=sw_job_.period;
+            SwJob snapshot;if(steamvr_queued_real && sw_full_) snapshot=sw_job_;   // step 2: a Present may take this slot for its real frame; the job is then not ours any more
+            const auto my_seq=sw_job_.seq;
             l.unlock();
             XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};XrFrameState slot{XR_TYPE_FRAME_STATE};XrResult result=XR_ERROR_RUNTIME_FAILURE;
+            const auto wait_from=cpu_time_ns();
             try {result=xrWaitFrame(session_,&wait,&slot);} catch(...) {}
             const auto waited=cpu_time_ns();
             l.lock();
+            if(XR_SUCCEEDED(result)) note_slot_open_(wait_from,waited,slot.predictedDisplayTime);
+            if(sw_q_.state==1 || sw_q_.state==2) {   // 2026-12-05 (step 2): a Present promised its real frame to this slot while we waited for it: the generated frame is dropped
+                if(XR_FAILED(result)) queue_wait_failed_(result);
+                else {++spacewarp_q_gen_dropped;sw_pre_=slot;sw_pre_ret_=waited;queued_slot_(l,slot,waited,snapshot);}
+                if(sw_job_.seq==my_seq && sw_job_.state==SwJob::waiting) sw_job_.state=SwJob::idle;   // no newer job: nothing for the next Present to collect
+                sw_job_cv_.notify_all();continue;
+            }
             sw_job_.result=result;sw_job_.waited_ns=waited;
             if(XR_FAILED(result)) {sw_job_.fault=xr_result_session_fatal(result);sw_job_.rejected=!sw_job_.fault;sw_job_.what="wait failed";sw_job_.state=SwJob::done;}
-            else if(slot.predictedDisplayTime>target+period/2) {sw_job_.late_slot=true;sw_job_.handed=slot;sw_job_.state=SwJob::done;}  // the real frame's slot: its wait
-            else {sw_job_.slot=slot;sw_job_.state=SwJob::due;
+            else if(slot.predictedDisplayTime>target+period/2 && sw_full_ && sw_job_.real_slot>0 && slot.predictedDisplayTime>=sw_job_.real_slot-period/2) {
+                // 2026-12-07 (plan item 1, the one-thread latch): the late wait is the real frame's slot. It becomes the hold's first wait here and now; parked for the next Present
+                // (sw_job_.handed, one game frame later) the real frame began and ended in a stale slot, its generated job went out late again, and that latched (cad 120 16: 599/599)
+                sw_job_.held_late=true;sw_job_.state=SwJob::done;sw_pre_=slot;sw_pre_ret_=waited;hold_first=true;}
+            else if(slot.predictedDisplayTime>target+period/2 && !(sw_job_.real_slot>0 && (sw_full_ || slot.predictedDisplayTime<sw_job_.real_slot-period/2))) {sw_job_.late_slot=true;sw_job_.handed=slot;sw_job_.state=SwJob::done;}  // the real frame's slot: its wait
+            else {if(slot.predictedDisplayTime>target+period/2) ++spacewarp_late_fills;   // plan item 1: late, but still a fill slot before the real one: the generated frame goes in it now
+                sw_job_.slot=slot;sw_job_.state=SwJob::due;
                 spacewarp_due_at.store(sw_job_.variable?(sw_job_.open_ns>0?std::max(waited,sw_job_.open_ns+sw_job_.grace_ns):waited+sw_job_.grace_ns):0,std::memory_order_relaxed);
                 if(!sw_full_) spacewarp_due.store(true,std::memory_order_release);}  // the render thread ends it (v1583: on SteamVR this thread does)
             sw_job_cv_.notify_all();
@@ -4228,6 +4422,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 sw_job_cv_.wait_for(l,std::chrono::nanoseconds(at-cpu_time_ns()));
             }
             if(sw_full_ && sw_job_.state==SwJob::done && sw_job_.submitted) hold_next_slot_(l);
+            else if(hold_first) hold_next_slot_(l,true);
         }
         } catch(...) {  // a lock or condition-variable failure: hand back what is in flight and stop (the next post starts a new thread)
             try {std::lock_guard<std::mutex> l(sw_job_mutex_);if(sw_job_.state==SwJob::waiting) {sw_job_.fault=true;sw_job_.what="thread error";sw_job_.state=SwJob::done;}} catch(...) {}
@@ -4251,7 +4446,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             spacewarp_due.store(false,std::memory_order_relaxed);
             auto& job=sw_job_;
             XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
-            job.result=xrBeginFrame(session_,&begin);
+            job.result=rt_timed_([&] {return xrBeginFrame(session_,&begin);});
             // a waited frame that could not be begun leaves the runtime waiting on it: a session fault (as v1393 for the real frame)
             if(XR_FAILED(job.result)) {job.fault=true;job.what="begin failed";}
             else {
@@ -4262,8 +4457,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 for(const auto& q:job.layers) if(n<list.size()) list[n++]=q.header();
                 XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=job.slot.predictedDisplayTime;end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
                 end.layerCount=n;end.layers=list.data();
-                job.result=xrEndFrame(session_,&end);job.ended_ns=cpu_time_ns();
-                if(XR_SUCCEEDED(job.result)) {job.submitted=true;job.at_safe_point=!at_present;if(job.pose_only) ++spacewarp_pose_shown;if(observe_shown) observe_shown(job.slot.predictedDisplayTime,job.shown,true);}
+                job.result=rt_timed_([&] {return xrEndFrame(session_,&end);});job.ended_ns=cpu_time_ns();
+                if(XR_SUCCEEDED(job.result)) {job.submitted=true;sw_last_end_display_=job.slot.predictedDisplayTime;job.at_safe_point=!at_present;if(job.pose_only) ++spacewarp_pose_shown;if(observe_shown) observe_shown(job.slot.predictedDisplayTime,job.shown,true);}
                 else {job.fault=xr_result_session_fatal(job.result);job.rejected=!job.fault;job.what="frame rejected";}
             }
             if(job.ended_ns>job.waited_ns) {
@@ -4291,7 +4486,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(sw_job_.state==SwJob::due && sw_job_.variable && !spacewarp_variable::claims(cpu_time_ns(),std::max(sw_job_.waited_ns,sw_job_.open_ns),sw_job_.period)) ++spacewarp_old_slots;
         else if(sw_job_.state==SwJob::due && sw_job_.variable) {  // variable rate: the real frame is here before the generated one went out, so the open slot is its own
             spacewarp_due.store(false,std::memory_order_relaxed);
-            sw_handed_frame_=sw_job_.slot;sw_handed_=true;sw_handed_wait_ns_=sw_job_.waited_ns;++spacewarp_claimed;
+            sw_handed_frame_=sw_job_.slot;sw_handed_=true;sw_handed_wait_ns_=sw_job_.waited_ns;++spacewarp_claimed;sw_src_=1;if(sw_job_.after_queued) ++spacewarp_q_gen_dropped;
             const auto age=cpu_time_ns()-sw_job_.waited_ns;++spacewarp_claim_hist[age<=100'000?0u:age<1'000'000?1u:age<3'000'000?2u:age<5'000'000?3u:age<8'000'000?4u:5u];
             sw_job_.state=SwJob::idle;return 1;
         }
@@ -4301,7 +4496,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         const auto now=cpu_time_ns();
         if(job.fault) {++spacewarp_failures;spacewarp_skip=job.what;throw XrSessionFault(std::string("Spacewarp thread: ")+job.what+" "+std::to_string(job.result));}
         if(job.rejected) {++spacewarp_failures;spacewarp_skip=job.what;return 0;}
-        if(job.late_slot) {sw_handed_frame_=job.handed;sw_handed_=true;sw_handed_wait_ns_=job.waited_ns;++spacewarp_late;++spacewarp_late_slot;return 1;}
+        if(job.held_late) {++spacewarp_late;++spacewarp_late_slot;return 0;}   // plan item 1: its slot is the hold's (quiesce_hold_ takes it)
+        if(job.late_slot) {sw_vd_late_+=1;sw_handed_frame_=job.handed;sw_handed_=true;sw_handed_wait_ns_=job.waited_ns;sw_src_=3;++spacewarp_late;++spacewarp_late_slot;return 1;}
         if(job.submitted) {
             ++spacewarp_submitted;++spacewarp_thread_frames;(job.at_safe_point?spacewarp_safe_frames:spacewarp_fallback_frames)+=1;
             if(job.ended_ns && now>job.ended_ns) spacewarp_thread_lead_us=static_cast<std::uint64_t>((now-job.ended_ns)/1000);
@@ -4317,62 +4513,250 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     // A real frame not here by 3/5 of the slot: the slot gets the last frame again (its images are still the last released: the real frame
     // releases its own only after it took a slot), then the next one is held, at most 3 times in a row. A call the render thread hands over
     // ends the hold first. Called with the job lock held.
-    void hold_next_slot_(std::unique_lock<std::mutex>& l) {
+    // 2026-12-07 (plan items 1/2): the slots are told apart by display time, not by counting waits. A slot before the real frame's (job.real_slot - T/2) is a fill: the last
+    // frame again at once (SteamVR re-poses it for the head); the first one from there is held for the real frame. have: a slot this thread already waited for (the generated
+    // job's late wait at the real slot, sw_pre_): it is held first, never parked. A job without real_slot (not pinned) holds as before (no fill).
+    void note_slot_open_(std::int64_t from,std::int64_t ret,XrTime display) noexcept {if(ret-from>1'000'000) {sw_open_off_=ret-display;sw_open_known_=true;}}   // a wait that blocked returned at the slot's opening
+    void hold_next_slot_(std::unique_lock<std::mutex>& l,bool have=false) {
         const SwJob last=sw_job_;const XrTime period=last.period>0?last.period:pacer_.base>0?pacer_.base:11'111'111;
-        for(int repeats=0;repeats<3 && !sw_quit_ && !sw_no_hold_ && sw_call_state_==0;++repeats) {
-            sw_pre_state_=1;l.unlock();
-            XrFrameWaitInfo w{XR_TYPE_FRAME_WAIT_INFO};XrFrameState f{XR_TYPE_FRAME_STATE};XrResult r=XR_ERROR_RUNTIME_FAILURE;
-            try {r=xrWaitFrame(session_,&w,&f);} catch(...) {}
-            const auto ret=cpu_time_ns();l.lock();
-            if(XR_FAILED(r)) {sw_pre_state_=0;sw_job_cv_.notify_all();return;}
-            sw_pre_=f;sw_pre_ret_=ret;sw_pre_state_=2;sw_job_cv_.notify_all();
-            // held until the real frame takes it, or 3/5 of the slot; once the Present quiesces the hold (sw_no_hold_) the Present decides
-            const auto deadline=ret+period*3/5;
-            while(sw_pre_state_==2 && !sw_quit_ && sw_call_state_==0 && !sw_repeat_now_ && (sw_no_hold_ || cpu_time_ns()<deadline))
-                sw_job_cv_.wait_for(l,sw_no_hold_?std::chrono::nanoseconds(50'000'000):std::chrono::nanoseconds(std::max<std::int64_t>(deadline-cpu_time_ns(),1)));
-            if(sw_pre_state_!=2) return;   // taken
+        const XrTime real_slot=last.real_slot;
+        XrFrameState f=have?sw_pre_:XrFrameState{XR_TYPE_FRAME_STATE};std::int64_t ret=have?sw_pre_ret_:0;
+        XrTime prev=have?0:last.slot.predictedDisplayTime;   // the last slot this thread ended
+        for(int holds=0;!sw_quit_;) {
+            if(!have) {
+                const bool fill_next=real_slot>0 && prev>0 && prev+period<real_slot-period/2;
+                if(sw_call_state_!=0 || holds>=3 || (sw_no_hold_ && !fill_next)) return;
+                sw_pre_state_=1;l.unlock();
+                XrFrameWaitInfo w{XR_TYPE_FRAME_WAIT_INFO};f=XrFrameState{XR_TYPE_FRAME_STATE};XrResult r=XR_ERROR_RUNTIME_FAILURE;
+                const auto from=cpu_time_ns();
+                try {r=xrWaitFrame(session_,&w,&f);} catch(...) {}
+                ret=cpu_time_ns();l.lock();
+                if(XR_FAILED(r)) {sw_pre_state_=0;if(sw_q_.state==1 || sw_q_.state==2) queue_wait_failed_(r);sw_job_cv_.notify_all();return;}
+                note_slot_open_(from,ret,f.predictedDisplayTime);
+                if(sw_q_.state==1 || sw_q_.state==2) {sw_pre_=f;sw_pre_ret_=ret;queued_slot_(l,f,ret,last);return;}   // 2026-12-05 (step 2): a Present promised its frame to this slot
+                sw_pre_=f;sw_pre_ret_=ret;
+            }
+            have=false;prev=f.predictedDisplayTime;
+            const bool fill=real_slot>0 && f.predictedDisplayTime<real_slot-period/2;
+            if(fill) ++spacewarp_fills;
+            else {
+                ++holds;sw_pre_state_=2;sw_job_cv_.notify_all();
+                // held until the real frame takes it, or 3/5 of the slot from its opening (a late wait: the opening learned from the waits that blocked); once the Present
+                // quiesces the hold (sw_no_hold_) the Present decides
+                const auto opened=sw_open_known_?std::min<std::int64_t>(ret,f.predictedDisplayTime+sw_open_off_):ret;
+                const auto deadline=opened+period*3/5;
+                while(sw_pre_state_==2 && !sw_quit_ && sw_call_state_==0 && !sw_repeat_now_ && (sw_no_hold_ || cpu_time_ns()<deadline))
+                    sw_job_cv_.wait_for(l,sw_no_hold_?std::chrono::nanoseconds(50'000'000):std::chrono::nanoseconds(std::max<std::int64_t>(deadline-cpu_time_ns(),1)));
+                if(sw_pre_state_!=2) return;   // taken
+            }
             sw_repeat_now_=false;sw_pre_state_=3;l.unlock();   // the last frame again in this slot (a waited slot is always begun and ended)
-            XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};bool ok=XR_SUCCEEDED(xrBeginFrame(session_,&begin));
+            // plan item 4: the slot's own extrapolation when there is one (slot j after the real frame: j = 2, 3; later slots the newest there is)
+            int use=1;if(last.k>=3 && real_slot>0) {const XrTime from=real_slot-static_cast<XrTime>(last.k)*period;const auto j=static_cast<int>((f.predictedDisplayTime-from+period/2)/period);
+                for(int jj=std::min(j,3);jj>=2;--jj) if(last.extra_ok>>jj&1u) {use=jj;break;}}
+            const auto& views=use>1?last.extra_views[static_cast<std::size_t>(use)]:last.views;const auto& shown=use>1?last.extra_shown[static_cast<std::size_t>(use)]:last.shown;
+            XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};bool ok=XR_SUCCEEDED(rt_timed_([&] {return xrBeginFrame(session_,&begin);}));
             if(ok) {
                 XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-                projection.space=last.space;projection.viewCount=2;projection.views=last.views.data();
+                projection.space=last.space;projection.viewCount=2;projection.views=views.data();
                 std::array<const XrCompositionLayerBaseHeader*,12> list{};uint32_t n=0;
                 list[n++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
                 for(const auto& q:last.layers) if(n<list.size()) list[n++]=q.header();
                 XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=f.predictedDisplayTime;end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
                 end.layerCount=n;end.layers=list.data();
-                ok=XR_SUCCEEDED(xrEndFrame(session_,&end));
-                if(ok && observe_shown) observe_shown(f.predictedDisplayTime,last.shown,true);
+                ok=XR_SUCCEEDED(rt_timed_([&] {return xrEndFrame(session_,&end);}));
+                if(ok && observe_shown) observe_shown(f.predictedDisplayTime,shown,true);
             }
-            l.lock();sw_pre_state_=0;if(ok) ++spacewarp_one_thread_repeats;sw_job_cv_.notify_all();
+            l.lock();sw_pre_state_=0;if(ok && use>1) ++spacewarp_extra_shown;if(ok) {++spacewarp_one_thread_repeats;sw_last_end_display_=f.predictedDisplayTime;}sw_job_cv_.notify_all();
             if(!ok) return;
         }
     }
+    // 2026-12-05 (step 2, Fable 5.2 design). The queue is free again (lock held): the generated images that waited for the real frame's end go back to the
+    // runtime now (their mirror copy ran in the Present, defer_release_; the release itself under the runtime-call lock), the payload goes.
+    void queue_close_() noexcept {
+        {std::lock_guard<std::mutex> rt(sw_rt_mutex_);
+         for(UINT eye=0;eye<2;++eye) if(sw_q_.defer[eye]) {
+            XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&release))) ++spacewarp_failures;
+            sw_q_.defer[eye]=false;}}
+        sw_q_.items.clear();sw_q_.state=0;sw_q_.in_slot=false;
+    }
+    // (lock held) the thread's xrWaitFrame failed with a promise made: nobody is in the slot, so the promise goes (0, never 3: state 3 exists only inside queued_slot_)
+    void queue_wait_failed_(XrResult r) noexcept {
+        ++spacewarp_failures;if(xr_result_session_fatal(r)) try {sw_inline_fault_="waited slot failed "+std::to_string(r);} catch(...) {}
+        if(sw_q_.state==2) queue_close_();else sw_q_.state=0;
+    }
+    // Begin and End of one queued slot under the runtime-call lock (the Present's swapchain calls take it once a payload is out): the payload, or with
+    // none the last frame again. `began`: the Begin worked.
+    XrResult queue_begin_end_(const XrFrameState& f,std::vector<SwQItem>* items,XrEnvironmentBlendMode blend,const SwJob& last,bool& began) noexcept {
+        std::lock_guard<std::mutex> rt(sw_rt_mutex_);
+        try {
+            XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};const XrResult b=rt_timed_([&] {return xrBeginFrame(session_,&begin);});began=XR_SUCCEEDED(b);if(!began) return b;
+            std::array<const XrCompositionLayerBaseHeader*,16> list{};uint32_t n=0;XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+            if(items) {
+                for(auto& it:*items) {
+                    if(n>=list.size()) break;
+                    if(it.kind==0) {it.proj.views=it.views.data();it.proj.next=nullptr;list[n++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&it.proj);}
+                    else {XrBaseOutStructure* chain=it.scaled?reinterpret_cast<XrBaseOutStructure*>(&it.scale):nullptr;
+                        if(it.kind==2) it.layer.cylinder.next=chain;else it.layer.quad.next=chain;list[n++]=it.layer.header();}
+                }
+            } else {   // the last frame again in this slot
+                projection.space=last.space;projection.viewCount=2;projection.views=last.views.data();
+                list[n++]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+                for(const auto& q:last.layers) if(n<12) list[n++]=q.header();
+            }
+            XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=f.predictedDisplayTime;end.environmentBlendMode=items?blend:XR_ENVIRONMENT_BLEND_MODE_OPAQUE;end.layerCount=n;end.layers=list.data();
+            return rt_timed_([&] {return xrEndFrame(session_,&end);});
+        } catch(...) {return XR_ERROR_RUNTIME_FAILURE;}
+    }
+    // The thread, a slot a Present has promised its real frame to has opened (lock held, state 1 or 2): wait for the payload with the slot open (no Begin yet:
+    // a frame stays open only for one Begin+End pair), up to 250 ms; then Begin and End it at the slot's actual display time, or with none (cancelled, timed
+    // out) the last frame again, as every waited slot is begun and ended.
+    void queued_slot_(std::unique_lock<std::mutex>& l,const XrFrameState& f,std::int64_t ret,const SwJob& last) {
+        sw_pre_state_=3;sw_q_.in_slot=true;const bool ready=sw_q_.state==2;
+        {const auto diff=sw_q_.predicted.predictedDisplayTime-f.predictedDisplayTime;const auto half=sw_q_.predicted.predictedDisplayPeriod/2;if(diff>half || diff<-half) ++spacewarp_q_pdt_miss;}
+        const auto until=ret+250'000'000;
+        while(sw_q_.state==1 && !sw_quit_ && cpu_time_ns()<until) sw_job_cv_.wait_for(l,std::chrono::milliseconds(20));
+        const bool payload=sw_q_.state==2;std::vector<SwQItem> items;XrEnvironmentBlendMode blend=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        if(payload) {items=std::move(sw_q_.items);sw_q_.items.clear();blend=sw_q_.blend;}
+        else {if(sw_q_.state==1) sw_q_.state=3;++spacewarp_q_cancelled;}
+        l.unlock();
+        bool began=false;const XrResult r=queue_begin_end_(f,payload?&items:nullptr,blend,last,began);
+        const auto at=cpu_time_ns();
+        l.lock();
+        const bool ok=XR_SUCCEEDED(r);
+        if(!ok) {++spacewarp_failures;if(!began || xr_result_session_fatal(r)) try {sw_inline_fault_=std::string(began?"queued real frame ":"queued slot begin ")+std::to_string(r);} catch(...) {}}   // a waited slot that could not be begun: a session fault, as 4318
+        if(payload) {
+            if(ok) {sw_last_real_display_=f.predictedDisplayTime;if(observe_real && sw_q_.rendered) observe_real(sw_q_.rendered,f.predictedDisplayTime);sw_q_.end_fail_run=0;if(ready) ++spacewarp_q_same_slot;const auto ms=static_cast<double>(at-ret)/1e6;++spacewarp_q_wait_hist[ms<.5?0u:ms<2?1u:ms<4?2u:ms<8?3u:4u];}
+            else {++spacewarp_q_end_failed;if(++sw_q_.end_fail_run>=3) sw_q_off_=true;}   // three rejected Ends in a row: the old one-thread path for the rest of the session
+        } else if(ok && observe_shown) observe_shown(f.predictedDisplayTime,last.shown,true);
+        if(ok) sw_last_end_display_=f.predictedDisplayTime;
+        queue_close_();sw_pre_state_=0;sw_job_cv_.notify_all();
+    }
     // The Present (take=true) and drain/stop (take=false): no hold from here on. A held slot goes to the real frame (sw_handed_, as a late
     // generated frame's wait) or, for drain, the thread ends it with the last frame. false: the thread did not settle within 1 s.
-    bool quiesce_hold_(bool take) noexcept {
+    // plan item 2: the display time a queued real frame is promised one period after. Pinned: the real grid (the last REAL frame's display + k periods; fills and generated Ends
+    // move sw_last_end_display_, not this); otherwise the last End's (flow and variable: the next free slot)
+    XrTime promise_after_() const noexcept {
+        const auto real=sw_last_real_display_.load();const auto base=pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;
+        return sw_pinned_ && real>0 && pacer_.k>=2?real+(pacer_.k-1)*base:sw_last_end_display_.load();
+    }
+    bool quiesce_hold_(bool take,bool promise=false) noexcept {
         if(!sw_full_) return true;
         try {
             std::unique_lock<std::mutex> l(sw_job_mutex_);
             sw_no_hold_=true;sw_job_cv_.notify_all();
+            // 2026-12-05 (step 2): the thread is still waiting for the slot after its last frame: promise this Present's real frame to it instead of
+            // waiting for it (sw_q_mine_), posed for the predicted display time (the last frame's plus the period; the End uses the actual one)
+            if(promise && take) {
+                const auto base=pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;const auto last_end=promise_after_();
+                if(sw_pre_state_==1 && sw_q_.state==0 && sw_thread_alive_ && sw_call_state_==0 && last_end>0 && base>0 && last_end+base>frame_.predictedDisplayTime) {
+                    sw_q_.predicted=frame_;sw_q_.predicted.type=XR_TYPE_FRAME_STATE;sw_q_.predicted.next=nullptr;sw_q_.predicted.predictedDisplayTime=last_end+base;sw_q_.predicted.predictedDisplayPeriod=base;
+                    sw_q_.items.clear();sw_q_.defer={};sw_q_.state=1;sw_q_mine_=true;return true;}
+            }
             if(!sw_job_cv_.wait_for(l,std::chrono::seconds(1),[&] {return (sw_pre_state_==0 || sw_pre_state_==2) || !sw_thread_alive_;})) return false;
             if(sw_pre_state_!=2) return true;
-            if(take) {sw_handed_frame_=sw_pre_;sw_handed_=true;sw_handed_wait_ns_=sw_pre_ret_;sw_pre_state_=0;++spacewarp_one_thread_taken;sw_job_cv_.notify_all();return true;}
+            if(take) {sw_handed_frame_=sw_pre_;sw_handed_=true;sw_handed_wait_ns_=sw_pre_ret_;sw_pre_state_=0;++spacewarp_one_thread_taken;if(!sw_src_) sw_src_=2;sw_job_cv_.notify_all();return true;}
             sw_repeat_now_=true;sw_job_cv_.notify_all();
             return sw_job_cv_.wait_for(l,std::chrono::seconds(1),[&] {return sw_pre_state_==0 || !sw_thread_alive_;});
         } catch(...) {return false;}
     }
     // v1583: a frame call made by the waiting thread on the render thread's behalf (one thread on SteamVR); the caller waits for it. The
     // job is idle here (present() collected it). Not in one-thread mode, or with no thread: the call itself.
+    // 2026-12-07: every runtime Begin/End is timed; the longest since the last real frame tells the pinned cadence about a runtime hitch (FramePacer::pin_rt_stall)
+    std::atomic<std::int64_t> sw_rt_max_ns_{};
+    template<class F> XrResult rt_timed_(F&& f) {const auto from=cpu_time_ns();const XrResult r=f();const auto d=cpu_time_ns()-from;if(d>sw_rt_max_ns_.load(std::memory_order_relaxed)) sw_rt_max_ns_.store(d,std::memory_order_relaxed);return r;}
     template<class F> XrResult frame_call_(int kind,F&& f) {
         if(!sw_full_ || !sw_thread_alive_ || std::this_thread::get_id()==sw_thread_id_) return f();
         std::unique_lock<std::mutex> l(sw_job_mutex_);
+        const auto posted=cpu_time_ns();
         sw_call_=std::function<XrResult()>(std::forward<F>(f));sw_call_kind_=kind;sw_call_state_=1;sw_job_cv_.notify_all();
         if(!sw_job_cv_.wait_for(l,std::chrono::seconds(2),[&] {return sw_call_state_!=1 || !sw_thread_alive_;}) && sw_call_state_==1) {
             sw_call_state_=0;sw_call_={};++spacewarp_stuck;return XR_ERROR_RUNTIME_FAILURE;}   // never picked up: the session's recovery
+        // plan item 3: the time this call waited for the frame thread to pick it up (behind its own wait or hold) is pacing, not the scene's work; the runtime's own time
+        // running it (SteamVR's End, 1.6 ms mean) stays work: it is on the render thread's path every frame (left out, a 22 ms frame read as fitting 2 periods and missed 12 %)
+        if(kind>0) sw_call_spent_ns_+=cpu_time_ns()-posted;
         sw_job_cv_.wait(l,[&] {return sw_call_state_==2 || (sw_call_state_==1 && !sw_thread_alive_);});   // in the runtime: as long as it takes
         if(sw_call_state_==1) {auto call=std::move(sw_call_);sw_call_state_=0;l.unlock();return call();}   // the thread stopped first
         sw_call_state_=0;return sw_call_result_;
+    }
+    // 2026-12-05 (step 2), the Present's side. Backpressure: the previous queued real frame has been ended (and its generated images released) before
+    // this one starts; the only block the queue adds, and it triggers when the game outruns the display. false: the thread did not finish within 2 s.
+    bool queue_backpressure_() noexcept {
+        try {
+            std::unique_lock<std::mutex> l(sw_job_mutex_);
+            if(sw_q_.state==0) return true;
+            ++spacewarp_q_backpressure;
+            const bool ok=sw_job_cv_.wait_for(l,std::chrono::seconds(2),[&] {return sw_q_.state==0 || (sw_q_.state==3 && sw_pre_state_==0) || !sw_thread_alive_;});
+            if(sw_q_.state!=0) queue_close_();   // an orphan (the thread left it) or a thread that never came back
+            return ok;
+        } catch(...) {return false;}
+    }
+    // The thread is waiting for the slot of the generated frame (job posted or waiting, not open yet): promise that slot to this real frame instead. The
+    // thread drops the generated frame when its wait returns (spacewarp_q_gen_dropped). Posed for the job's target display time.
+    bool queue_yield_() noexcept {
+        try {
+            std::lock_guard<std::mutex> l(sw_job_mutex_);
+            if(sw_q_.state!=0 || !sw_thread_alive_ || sw_call_state_!=0 || sw_quit_) return false;
+            if(sw_job_.state!=SwJob::posted && sw_job_.state!=SwJob::waiting) return false;
+            const auto base=pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;
+            const auto last_end=promise_after_();if(!(base>0) || last_end<=0 || !(last_end+base>frame_.predictedDisplayTime)) return false;
+            sw_q_.predicted=frame_;sw_q_.predicted.type=XR_TYPE_FRAME_STATE;sw_q_.predicted.next=nullptr;sw_q_.predicted.predictedDisplayTime=last_end+base;sw_q_.predicted.predictedDisplayPeriod=base;
+            sw_q_.items.clear();sw_q_.defer={};sw_q_.state=1;sw_q_mine_=true;return true;
+        } catch(...) {return false;}
+    }
+    // The real frame's End as a payload for the thread: the layers (projection, quads, cylinders, a quad's colour scale) copied by value. false: a layer
+    // that cannot be copied, or the promise was cancelled: the thread repeats the last frame in that slot and this frame is not shown.
+    bool queue_real_(const XrFrameEndInfo& end) noexcept {
+        try {
+            const auto uncopyable=[this] {++spacewarp_q_uncopyable;if(++sw_q_uncopyable_run_>=3) sw_q_off_=true;return false;};   // Fable re-review N4
+            std::vector<SwQItem> items;items.reserve(end.layerCount);
+            for(uint32_t k=0;k<end.layerCount;++k) {
+                const auto* h=end.layers[k];if(!h) continue;
+                SwQItem it{};
+                if(h->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                    const auto* p=reinterpret_cast<const XrCompositionLayerProjection*>(h);
+                    if(p->viewCount!=2 || !p->views) return uncopyable();
+                    it.kind=0;it.proj=*p;it.proj.next=nullptr;it.proj.views=nullptr;
+                    for(int e=0;e<2;++e) {it.views[static_cast<std::size_t>(e)]=p->views[e];it.views[static_cast<std::size_t>(e)].next=nullptr;}
+                } else if(h->type==XR_TYPE_COMPOSITION_LAYER_QUAD || h->type==XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) {
+                    const auto* next=static_cast<const XrBaseInStructure*>(h->next);
+                    if(next) {   // the comfort ring's colour scale: the one extension a layer of ours carries
+                        if(next->type!=XR_TYPE_COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR || next->next) return uncopyable();
+                        it.scale=*reinterpret_cast<const XrCompositionLayerColorScaleBiasKHR*>(next);it.scale.next=nullptr;it.scaled=true;
+                    }
+                    if(h->type==XR_TYPE_COMPOSITION_LAYER_QUAD) {it.kind=1;it.layer.quad=*reinterpret_cast<const XrCompositionLayerQuad*>(h);it.layer.quad.next=nullptr;}
+                    else {it.kind=2;it.layer.cylinder=*reinterpret_cast<const XrCompositionLayerCylinderKHR*>(h);it.layer.cylinder.next=nullptr;it.layer.is_cylinder=true;}
+                } else return uncopyable();
+                items.push_back(std::move(it));
+            }
+            if(items.empty() || items.size()>16) return uncopyable();
+            sw_q_uncopyable_run_=0;
+            std::lock_guard<std::mutex> l(sw_job_mutex_);
+            if(sw_q_.state!=1) return false;
+            sw_q_.items=std::move(items);sw_q_.blend=end.environmentBlendMode;sw_q_.queued_ns=cpu_time_ns();sw_q_.state=2;sw_q_sent_=true;++spacewarp_q_queued;
+            sw_job_cv_.notify_all();return true;
+        } catch(...) {return false;}
+    }
+    // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it
+    struct QueueGuard {GameXr& g;~QueueGuard() {g.queue_cancel_();}};
+    void queue_cancel_() noexcept {
+        if(!sw_q_mine_) return;
+        sw_q_mine_=false;
+        try {std::lock_guard<std::mutex> l(sw_job_mutex_);if(sw_q_.state==1) {if(sw_q_.in_slot) sw_q_.state=3;else {sw_q_.state=0;sw_no_hold_=false;}sw_job_cv_.notify_all();}} catch(...) {}   // before the slot opens: the old path (the generated job goes out, or the hold repeats on its deadline)
+    }
+    // One of the generated frame's images, to be released while the real frame is still queued: the mirror copy now (this thread), the runtime's release
+    // by the thread once it has ended the real frame. false: nothing queued (anymore): release it as always.
+    bool defer_release_(UINT eye) noexcept {
+        try {
+            {std::lock_guard<std::mutex> l(sw_job_mutex_);if(sw_q_.state!=2) return false;}
+            if(own_device_active_) own_.released(chain_key_(chains_[eye]));   // the mirror copy first, outside the lock (a slot opening must not wait for it)
+            if(auto* lease=find_lease_(chains_[eye])) {if(lease->waited) --lease->waited;if(lease->acquired) --lease->acquired;}
+            eye_released_since_capture_=true;
+            {std::lock_guard<std::mutex> l(sw_job_mutex_);if(sw_q_.state==2) {sw_q_.defer[eye]=true;return true;}}
+            XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};   // the thread ended the real frame meanwhile: release it here (copy done)
+            if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&release))) ++spacewarp_failures;
+            return true;
+        } catch(...) {return false;}
     }
     bool drain_spacewarp_() noexcept {
         try {
@@ -4380,6 +4764,12 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             if((sw_job_.state==SwJob::posted || sw_job_.state==SwJob::waiting) && sw_thread_alive_ &&
                !sw_job_cv_.wait_for(l,std::chrono::seconds(2),[&] {return sw_job_.state==SwJob::due || sw_job_.state==SwJob::done;})) return false;
             if(sw_job_.state==SwJob::due && !frame_open_) {l.unlock();submit_due_spacewarp_(true);l.lock();}  // a waited frame must be begun
+            if(sw_full_ && sw_q_.state!=0) {   // 2026-12-05 (step 2): the queued real frame goes out first (its payload names the chains a resize destroys)
+                if(sw_q_.state==1) {if(sw_q_.in_slot) sw_q_.state=3;else sw_q_.state=0;}
+                sw_job_cv_.notify_all();
+                if(!sw_job_cv_.wait_for(l,std::chrono::seconds(2),[&] {return sw_q_.state==0 || (sw_q_.state==3 && sw_pre_state_==0) || !sw_thread_alive_;})) return false;
+                if(sw_q_.state!=0) queue_close_();
+            }
             if(sw_full_) {l.unlock();const bool settled=quiesce_hold_(false);l.lock();if(!settled) return false;}   // v1583: a held slot ends first
             sw_job_.state=SwJob::idle;sw_handed_=false;spacewarp_due.store(false,std::memory_order_relaxed);
             return true;
@@ -4388,7 +4778,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     void stop_spacewarp_thread_() noexcept {
         try {
             const bool drained=drain_spacewarp_();
-            {std::lock_guard<std::mutex> l(sw_job_mutex_);sw_quit_=true;}
+            {std::lock_guard<std::mutex> l(sw_job_mutex_);sw_quit_=true;if(!drained) {sw_q_.items.clear();sw_q_.defer={};sw_q_.state=0;}}   // Fable re-review N2: no payload End after a failed drain
             sw_job_cv_.notify_all();
             if(sw_thread_.joinable()) {if(drained) sw_thread_.join();else sw_thread_.detach();}  // stuck in the runtime: let it go
         } catch(...) {}
@@ -4427,7 +4817,12 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             ++spacewarp_inline_measured;spacewarp_inline_wait_us_sum+=waited_us;spacewarp_inline_after_us_sum+=after_us;
             spacewarp_inline_wait_us_max=std::max(spacewarp_inline_wait_us_max,waited_us);spacewarp_inline_after_us_max=std::max(spacewarp_inline_after_us_max,after_us);
         }
-        if(slot.predictedDisplayTime>sw_target_time_+pacer_.base/2) {
+        // 2026-12-07 (plan item 1, the inline path): a late slot that is still before the real frame's (pinned k >= 3: this frame's display + k periods) is a fill slot: the
+        // generated frame goes in it now (whoever waited a slot ends it inside that slot); only the real frame's own slot is handed to it
+        const bool late_fill=at_safe_point && sw_pinned_ && pacer_.k>=3 && slot.predictedDisplayTime>sw_target_time_+pacer_.base/2 &&
+            slot.predictedDisplayTime<sw_target_time_+(pacer_.k-1)*pacer_.base-pacer_.base/2;
+        if(late_fill) ++spacewarp_late_fills;
+        else if(slot.predictedDisplayTime>sw_target_time_+pacer_.base/2) {
             release_spacewarp_images_();++spacewarp_late;++spacewarp_late_slot;record_mid_(safe_mid::late_slot,cpu_time_ns(),wait_start,wait_ns,call_start,point);
             if(at_safe_point) {  // v1440: the real frame's
                 sw_handed_frame_=slot;sw_handed_=true;sw_handed_wait_ns_=cpu_time_ns();++spacewarp_inline_late;
@@ -4444,7 +4839,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             frame_=slot;sw_real_wait_ns_=cpu_time_ns();return true;}
         XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
         const auto begin_from=cpu_time_ns();
-        if(const auto began=xrBeginFrame(session_,&begin);XR_FAILED(began)) {
+        if(const auto began=rt_timed_([&] {return xrBeginFrame(session_,&begin);});XR_FAILED(began)) {
             release_spacewarp_images_();if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}throw XrSessionFault("Begin spacewarp frame: "+std::to_string(began));}
         const auto begin_ns=cpu_time_ns()-begin_from;
         frame_open_=true;
@@ -4455,7 +4850,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=slot.predictedDisplayTime;end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         end.layerCount=n;end.layers=list.data();
         const auto end_from=cpu_time_ns();
-        const auto ended=xrEndFrame(session_,&end);frame_open_=false;
+        const auto ended=rt_timed_([&] {return xrEndFrame(session_,&end);});frame_open_=false;
         if(sw_inline_mode_) {   // v1582: µs per call (wait in inline_wait_us), sums and maxima
             const auto b=static_cast<std::uint64_t>(std::max<std::int64_t>(begin_ns,0)/1000),e=static_cast<std::uint64_t>(std::max<std::int64_t>(cpu_time_ns()-end_from,0)/1000);
             ++spacewarp_steam_calls;spacewarp_steam_begin_us[0]+=b;spacewarp_steam_end_us[0]+=e;
@@ -4537,7 +4932,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(eyes_clean && last_good_projection_.usable(chains_,GetTickCount64(),pose_epoch())) layer=last_good_projection_.header();
         else if(const auto black=black_fallback_layer_()) {quad=*black;layer=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);}
         if(layer) {end.layerCount=1;end.layers=&layer;}
-        const auto ended=frame_call_(2,[&] {return xrEndFrame(session_,&end);});
+        const auto ended=frame_call_(2,[&] {return rt_timed_([&] {return xrEndFrame(session_,&end);});});
         if(XR_FAILED(ended) && xr_result_session_fatal(ended)) checked(ended,"End abandoned XR frame");
     }
     void close() noexcept {
@@ -4555,9 +4950,9 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         } catch(...) {return;}
         if(frame_open_ && xrEndFrame) {
             XrFrameEndInfo end{};end.type=XR_TYPE_FRAME_END_INFO;end.displayTime=frame_.predictedDisplayTime;
-            end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;xrEndFrame(session_,&end);frame_open_=false;
+            end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;rt_timed_([&] {return xrEndFrame(session_,&end);});frame_open_=false;
         }
-        context_.Reset();invalidate_overlays();chain_generations_.clear();leases_.clear(); // a restarted session re-renders every overlay
+        gpu_clock_.reset();context_.Reset();invalidate_overlays();chain_generations_.clear();leases_.clear(); // a restarted session re-renders every overlay
         imgui_menu_.reset();settings_texture_.Reset();settings_compositor_.reset();
         world_ui_source_.Reset();world_ui_images_.clear();
         hud_window_source_.Reset();hud_window_images_.clear();
@@ -4592,6 +4987,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(vignette_chain_ && xrDestroySwapchain) {xrDestroySwapchain(vignette_chain_);vignette_chain_=XR_NULL_HANDLE;}
         if(view_space_ && xrDestroySpace) {xrDestroySpace(view_space_);view_space_=XR_NULL_HANDLE;}
         for(auto& kind:hand_spaces_) for(auto& space:kind) if(space && xrDestroySpace) {xrDestroySpace(space);space=XR_NULL_HANDLE;}
+        if(xrDestroySwapchain) destroy_gen_chains_();
         for(auto& chain:chains_) if(chain && xrDestroySwapchain) {xrDestroySwapchain(chain);chain=XR_NULL_HANDLE;}
         if(floor_space_ && xrDestroySpace) {xrDestroySpace(floor_space_);floor_space_=XR_NULL_HANDLE;}calibration_floor_y_.reset();grip_pose_tick_=0;grip_velocity_hands=0;
         if(local_ && xrDestroySpace) {xrDestroySpace(local_);local_=XR_NULL_HANDLE;}
@@ -4623,17 +5019,35 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         // after the next frame's views were located (v832 headset: 12-15 ms on every third frame), so images showed stale poses and the
         // queue added latency. Waiting here for the previous submit's fence moves that wait before xrWaitFrame and the locate; it stays
         // outside timing.wait_ns, so the perf governor counts it as frame work.
-        if(frame_fence_pending_) {
+        // v1600: SteamVR one thread, knob on: also wait for this frame's own draws (queued after the last frame's fence, so one poll covers both)
+        const bool ready_gate=steamvr_finished_gate && sw_full_ && (own_device_active_ || lab_gpu_done) && pacer_.active && pacer_.k>1;   // half rate only: at full rate nothing fills the slot and CPU+GPU would serialise (Fable review)
+        if(ready_gate && !ready_fence_ && context_) {Microsoft::WRL::ComPtr<ID3D11Device> device;context_->GetDevice(&device);D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT,0};device->CreateQuery(&desc,&ready_fence_);}
+        const bool gated=ready_gate && (ready_fence_ || lab_gpu_done);
+        if(gated && ready_fence_) context_->End(ready_fence_.Get());
+        if(frame_fence_pending_ || gated) {
+            const auto gate_start=cpu_time_ns();const auto repeats0=spacewarp_one_thread_repeats;
+            const auto done=[&] {return gated?(lab_gpu_done?lab_gpu_done():context_->GetData(ready_fence_.Get(),nullptr,0,0)!=S_FALSE):context_->GetData(frame_fence_.Get(),nullptr,0,0)!=S_FALSE;};
             frame_fence_pending_=false;
-            const auto deadline=cpu_time_ns()+40'000'000;
-            while(context_->GetData(frame_fence_.Get(),nullptr,0,0)==S_FALSE && cpu_time_ns()<deadline) {
+            const auto deadline=gate_start+40'000'000;
+            while(!done() && cpu_time_ns()<deadline) {
                 // v1444: the SteamVR path's generated frame, due while the GPU finishes the last submit (GPU-bound): out now, not after this
                 // wait. No call of this Present's own frame is in flight yet, and the probe's XrGraphicsScope is on.
                 if(spacewarp_inline_pending.load(std::memory_order_relaxed) && cpu_time_ns()>=sw_inline_due_ns_) {++spacewarp_fence_frames;submit_inline_spacewarp_(safe_mid::present_fence);}
                 SwitchToThread();
             }
+            if(gated) {
+                const auto us=static_cast<std::uint64_t>((cpu_time_ns()-gate_start)/1000);++ready_waits;ready_wait_us_sum+=us;ready_wait_us_max=std::max(ready_wait_us_max,us);
+                if(!done()) ++ready_timeouts;
+                repeats_in_gate+=spacewarp_one_thread_repeats-repeats0;
+            }
+            {const auto us=static_cast<std::uint64_t>((cpu_time_ns()-gate_start)/1000);++spacewarp_fence_waits;spacewarp_fence_us_sum+=us;spacewarp_fence_us_max=std::max(spacewarp_fence_us_max,us);}
         }
         timing={};timing.start_ns=cpu_time_ns();++present_count_;
+        if(sw_pinned_ && context_) {   // plan "k=1": stamp this Present's GPU work (see GpuDoneClock)
+            auto& m=gpu_marks_[present_count_%gpu_marks_.size()];m={present_count_,0,0,timing.start_ns,sw_prev_ret_,0,sw_call_spent_ns_,0,0};   // calls: the runtime's Begin/End time since that slot, left out as from the work
+            if(lab_gpu_done_ns) m.lab_done=lab_gpu_done_ns();
+            else {if(!gpu_clock_) gpu_clock_=std::make_unique<GpuDoneClock>(context_.Get());m.value=gpu_clock_->mark();}
+        }
         sw_waits_[1]=sw_waits_[0];sw_waits_[0]=timing.start_ns;   // 2026-11-29 truth mode: the game's frame intervals (Present to Present)
         if(tracked_pair_()) {
             timing.rendered_display_times=rendered_display_times_;
@@ -4654,11 +5068,24 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         // v1421: the spacewarp submit thread's frame first: from here to the end of this Present the thread is idle, so no OpenXR call of the
         // Present thread (events, xrEndSession, overlays, input, haptics, the real frame) ever runs beside the thread's frame calls
         const auto collect_start=cpu_time_ns();
-        if(collect_spacewarp_()==2) {++spacewarp_stuck;return;}
-        if(!quiesce_hold_(true)) {++spacewarp_stuck;return;}   // v1583 (Fable 5.2): no runtime call of the thread beside this Present's own
+        sw_q_mine_=false;sw_q_sent_=false;sw_src_=0;QueueGuard queue_guard{*this};   // 2026-12-05 (step 2): a promise this Present makes is cancelled on every way out
+        // 2026-12-05 (step 2, Fable 5.2 design): the queued real frame. Only on SteamVR's one thread, in half-rate variable gameplay with the session focused
+        const bool queue_wanted=steamvr_queued_real && sw_full_ && spacewarp_enabled && !alternate_enabled && !spacewarp_truth && (pacer_.variable || steamvr_queue_half || steamvr_pacing) && pacer_.active && pacer_.k>1 &&
+            gameplay && !authored_camera && state==XR_SESSION_STATE_FOCUSED && running_ && !exit_requested && !sw_handed_ && !runtime_timing_stalled_ && !resolution_change_ && capture_pending_.empty() && !sw_q_off_.load();
+        if(sw_q_off_.load() && !sw_q_off_logged_) {sw_q_off_logged_=true;refresh_log_("queued real frame: 3 Ends (or layer sets) in a row rejected, off for this session");}
+        if(steamvr_queued_real && sw_full_ && !queue_backpressure_()) {++spacewarp_stuck;return;}   // the previous queued real frame is out first
+        if(queue_wanted && queue_yield_()) {}   // the slot the thread is waiting for the generated frame is this real frame's: no wait, the generated frame is dropped
+        else {
+            if(collect_spacewarp_()==2) {++spacewarp_stuck;return;}
+            if(!quiesce_hold_(true,queue_wanted && !sw_handed_)) {++spacewarp_stuck;return;}   // v1583 (Fable 5.2): no runtime call of the thread beside this Present's own
+        }
+        const bool queued_real=sw_q_mine_;
         sw_collect_wait_ns_=cpu_time_ns()-collect_start;
-        if(!sw_inline_fault_.empty()) {  // v1440: an OpenXR error at a safe point: the session's recovery, as a fault here would be
-            const auto why=sw_inline_fault_;sw_inline_fault_.clear();++spacewarp_failures;spacewarp_skip="safe point fault";
+        if(sw_full_ && spacewarp_enabled && !alternate_enabled) {if(sw_collect_wait_ns_>=500'000 && !queued_real) {++sw_hold_n_;sw_hold_ns_sum_+=static_cast<std::uint64_t>(sw_collect_wait_ns_);sw_hold_ns_max_=std::max<std::uint64_t>(sw_hold_ns_max_,static_cast<std::uint64_t>(sw_collect_wait_ns_));} else ++sw_direct_n_;}
+        if(spacewarp_enabled && !alternate_enabled) {const auto ms=static_cast<double>(sw_collect_wait_ns_)/1e6;++spacewarp_block_hist[ms<.5?0u:ms<2?1u:ms<4?2u:ms<8?3u:ms<12?4u:5u];}
+        std::string why;{std::lock_guard<std::mutex> l(sw_job_mutex_);why.swap(sw_inline_fault_);}   // Fable re-review N3: the thread writes it under this lock
+        if(!why.empty()) {  // v1440: an OpenXR error at a safe point: the session's recovery, as a fault here would be
+            ++spacewarp_failures;spacewarp_skip="safe point fault";
             throw XrSessionFault("Spacewarp safe point: "+why);}
         flush_pulses_();
         XrEventDataBuffer event{};event.type=XR_TYPE_EVENT_DATA_BUFFER;
@@ -4679,7 +5106,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     if(const auto began=xrBeginSession(session_,&begin);XR_FAILED(began)) throw XrSessionFault("Begin game XR session: "+std::to_string(began));
                     running_=true;
                 } else if(state==XR_SESSION_STATE_STOPPING) {
-                    if(running_) {running_=false;if(const auto ended=xrEndSession(session_);XR_FAILED(ended)) throw XrSessionFault("End game XR session: "+std::to_string(ended));}
+                    if(running_) {if(sw_q_mine_) {queue_cancel_();drain_spacewarp_();}running_=false;if(const auto ended=xrEndSession(session_);XR_FAILED(ended)) throw XrSessionFault("End game XR session: "+std::to_string(ended));}
                 }
             }
             if(event.type==XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR) {
@@ -4698,6 +5125,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         }
         if(result!=XR_EVENT_UNAVAILABLE) checked(result,"Poll game XR events");
         if(!running_ || exit_requested) {
+            if(sw_q_mine_) {queue_cancel_();drain_spacewarp_();}   // step 2 (review M2): the thread idle again before the session goes
             if(!running_) sw_handed_=false;  // v1421: the session ended: a wait the thread handed on is void
             controller_input={};views_valid_=false;rendered_mask_=0;
             settings_.calibration_status(avatar_calibration_.synchronize(reference_epoch(),false));
@@ -4709,8 +5137,13 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         // Spacewarp: the frame generated after the last real one goes into its own slot first (counted as idle, like the pacing sleep).
         // If the runtime is already at the real frame's slot, that wait is the real frame's.
         bool spacewarp_waited=false;  // v1420/v1421: the thread's handed wait (collected at the start), else (no thread) the v1419 path
-        if(sw_handed_) {frame_=sw_handed_frame_;sw_handed_=false;spacewarp_waited=true;sw_real_wait_ns_=sw_handed_wait_ns_;}
-        else spacewarp_waited=submit_spacewarp_();
+        if(queued_real) {   // 2026-12-05 (step 2): the slot is promised, not here: this frame is posed for the predicted state; its Begin and End are the thread's
+            {std::lock_guard<std::mutex> l(sw_job_mutex_);frame_=sw_q_.predicted;}
+            spacewarp_waited=true;sw_real_wait_ns_=cpu_time_ns();
+            if(sw_full_) ++spacewarp_slot_src[4];
+        }
+        else if(sw_handed_) {frame_=sw_handed_frame_;sw_handed_=false;spacewarp_waited=true;sw_real_wait_ns_=sw_handed_wait_ns_;if(sw_full_) ++spacewarp_slot_src[sw_src_?static_cast<std::size_t>(sw_src_):2u];}
+        else {spacewarp_waited=submit_spacewarp_();if(sw_full_ && !spacewarp_waited) ++spacewarp_slot_src[0];}
         if(!spacewarp_waited) {
             frame_={};frame_.type=XR_TYPE_FRAME_STATE;
             if(const auto wake=pacer_.wake(cpu_time_ns())) { // v841: sleep to the locked cadence (the bulk on a high-resolution timer, the rest spun)
@@ -4741,17 +5174,61 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         pacer_.fast_lock=spacewarp_paced;  // v1420: lock on the first missed slots, keep slow frames in the window
         const auto waited_ns=cpu_time_ns();
         // variable rate: a wait for the thread's slot is idle time (else the work never falls under the threshold that leaves spacewarp)
-        if(const bool fits=spacewarp_variable::fits(sw_variable_on_,pacer_.work_median(),pacer_.base);fits!=sw_variable_on_ && (!fits || waited_ns-sw_variable_off_at_>5'000'000'000)) {
-            sw_variable_on_=fits;if(!fits) sw_variable_off_at_=waited_ns;  // held 5 s: this mode's own work (the retarget pass) is larger than half rate's, and the two would alternate
+        // 2026-12-05 (user, SteamVR v1639: "variable mode should be enabled always. It's new default. Why it wasn't enabled?"): the automatic exit
+        // below turned it off above 1.9 periods of work, and a GPU-bound SteamVR frame sat right there (on 19 % of the session, 61 switches).
+        // v1641 kept it always on and was worse (empty slots, see spacewarp_variable_auto), so the exit is the default again;
+        // build/spacewarp-variable-always keeps it on.
+        if(!spacewarp_variable_auto) sw_variable_on_=true;
+        else if(const bool fits=spacewarp_variable::fits(sw_variable_on_,pacer_.work_median(),pacer_.base);fits!=sw_variable_on_ && !(steamvr_pacing && sw_full_) && (!fits || waited_ns-sw_variable_off_at_>5'000'000'000)) {   // flow pacing: no variable enter/exit at all
+            sw_variable_on_=fits;if(!fits) sw_variable_off_at_=waited_ns;++spacewarp_variable_switches[fits?1u:0u];  // held 5 s: this mode's own work (the retarget pass) is larger than half rate's, and the two would alternate
         }
-        pacer_.variable=spacewarp_variable && spacewarp_paced && sw_thread_ok_ && sw_variable_on_;   // v1589 (user 2026-12-02): with one thread too (SteamVR)
+        // 2026-12-07 (user): every runtime but Virtual Desktop is pinned, on the one thread (sw_full_) and on the inline path alike (SteamVR without the own device, Meta/Oculus, WMR, Pimax, Varjo, ...)
+        // 2026-12-07 (plan, Virtual Desktop; knob build/vd-pin-k3): VD keeps its k 1<->2 and variable rate; a game that does not fit two periods (work median over 2.1 T for 1 s)
+        // gets the pinned k rule for k >= 3 (variable off there; VD's own xrWaitFrame picks every slot, no hold), and goes back once the rule comes down to k=2
+        if(vd_pin_k3 && spacewarp_paced && sw_thread_ok_ && !sw_full_) {
+            if(!sw_vd_pin_) {
+                // the work median is clipped at k periods there: what tells is the real frames' display step (> 2.5 T on most frames: the game misses k=2)
+                const XrTime d=frame_.predictedDisplayTime;if(sw_vd_prev_disp_>0 && d>sw_vd_prev_disp_ && pacer_.base>0) sw_vd_slow_+=((d-sw_vd_prev_disp_)*2>pacer_.base*5?1.:0.)-sw_vd_slow_*.05;   // EMA x20
+                sw_vd_prev_disp_=d;
+                sw_vd_late_-=sw_vd_late_*.05;   // generated frames that missed their slot (EMA x20)
+                const bool over=pacer_.k>=2 && (sw_vd_slow_>6 || sw_vd_late_>10);   // or half the generated frames late: the game does not fit 2T   // > 30 % of recent frames (a 2.4 T game alternates 2- and 3-period steps)
+                if(!over) sw_vd_over_since_=0;else if(!sw_vd_over_since_) sw_vd_over_since_=waited_ns;
+                else if(waited_ns-sw_vd_over_since_>1'000'000'000 && waited_ns-sw_vd_left_at_>5'000'000'000) {sw_vd_pin_=true;sw_vd_over_since_=0;pacer_.pin_restart();++spacewarp_vd_pins;}
+            } else if(pacer_.pin_settled() && pacer_.pinned_k<=2) {sw_vd_pin_=false;sw_vd_left_at_=waited_ns;sw_vd_slow_=sw_vd_late_=0;sw_vd_prev_disp_=0;}
+        } else sw_vd_pin_=false;
+        sw_pinned_=steamvr_half_pinned && spacewarp_paced && (sw_full_ || (spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_vd_pin_);pacer_.pin_auto=sw_pinned_;pacer_.pin_frozen=steamvr_pinned_k_force>0;if(!pacer_.pin_auto) pacer_.pinned_k=0;else if(pacer_.pin_frozen) pacer_.pinned_k=steamvr_pinned_k_force;   // a forced k still measures (lab: the cost at a fixed k)
+        sw_flow_=steamvr_pacing && sw_full_ && spacewarp_paced && !sw_pinned_;   // flow: the one thread queues every real frame (queue_wanted); variable's claim/retarget machinery stays off, so there is no variable enter/exit to flap
+        pacer_.variable=spacewarp_variable && spacewarp_paced && sw_thread_ok_ && sw_variable_on_ && !sw_flow_ && !sw_pinned_;   // v1589 (user 2026-12-02): with one thread too (SteamVR)
+        if(spacewarp_variable && spacewarp_paced && pacer_.k>1) ++spacewarp_variable_frames[pacer_.variable?0u:1u];
         const bool steam=spacewarp_paced && ((spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_full_);   // v1581: SteamVR's one-thread path
+        pacer_.backoff_enabled=sw_flow_;
+        if(sw_flow_) {pacer_.lock_tenths=10;pacer_.unlock_tenths=7;}   // flow hysteresis: lock above 1.0 periods of work, leave below 0.7 (was 0.9 / 0.8), read on the 80th percentile, 15 s hold
         if(steam) pacer_.min_hold_ns=15'000'000'000;   // headset v1580: 35 changes of rate in 8 min, each a visible hitch; leave half rate after 15 calm seconds
         const auto inline_spent=sw_inline_spent_ns_;sw_inline_spent_ns_=0;   // v1582 (Fable 5.2): SteamVR's call time inside the frame is not scene work
-        pacer_.update(waited_ns,timing.wait_ns+inline_spent+(pacer_.variable?sw_collect_wait_ns_:0),frame_.predictedDisplayTime,frame_.predictedDisplayPeriod,steady_pacing && !alternate_enabled);
+        // 2026-12-05 (Fable 5.2): on SteamVR's one thread the real frame waits for its slot in the collect/hold above, never in xrWaitFrame: idle
+        // with variable off too (else the work read 2T, variable could never come back and the pacer never left half rate before a menu)
+        if(const auto rc=render_change_ns_.load(std::memory_order_relaxed);rc!=render_change_seen_) {   // a render size / FSR mode change: the pacer drops the spike (frame_pacer.hpp begin_resize)
+            render_change_seen_=rc;if(steamvr_resize_recover) {pacer_.begin_resize(waited_ns);for(auto& prev:sw_prev_) prev.valid=false;sw_settle_until_=GetTickCount64()+1000;sw_settle_min_=GetTickCount64()+250;}}
+        // 2026-12-07 (PLAN-pacing-crossreview): the one thread's slot is the only clock (no pacing sleep); the pinned cadence samples focused gameplay only, its work leaves the runtime's
+        // Begin/End time out, and its down rule reads the GPU-inclusive cost of the Present before this one (max(arrival, GPU done) - the slot before; not done yet: now, a lower bound)
+        pacer_.thread_paced=sw_full_;pacer_.pin_k1=steamvr_pin_k1;pacer_.pin_rt_stall=sw_rt_max_ns_.exchange(0);
+        pacer_.pin_sample=gameplay && !authored_camera && state==XR_SESSION_STATE_FOCUSED && !resolution_change_;
+        pacer_.pin_gpu_cost=0;
+        if(sw_pinned_) if(const auto& m=gpu_marks_[(present_count_-1)%gpu_marks_.size()];m.present==present_count_-1 && m.prev_ret>0) {
+            std::int64_t done=m.lab_done?m.lab_done:gpu_clock_?gpu_clock_->done_at(m.value):0;
+            if(m.lab_done || m.value) {if(!done || done>waited_ns) done=waited_ns;
+                // the mod's own tail of the Present before (this frame's game work is queued behind it): its GPU-done time (FramePacer::pin_gpu_cost_of)
+                std::int64_t ours_end=0,ours_done=0;
+                if(const auto& o=gpu_marks_[(present_count_-2)%gpu_marks_.size()];o.present==present_count_-2 && o.ours_end>0) {ours_end=o.ours_end;ours_done=o.lab_ours_done?o.lab_ours_done:gpu_clock_?gpu_clock_->done_at(o.ours_value):0;if(!ours_done && o.ours_value) ours_done=waited_ns;}   // marked, not done yet: still stalling now
+                gpu_ours_stall_ns_=ours_done>ours_end && ours_end>0?ours_done-ours_end:0;
+                pacer_.pin_gpu_cost=gpu_cost_ns_=pacer_.pin_gpu_cost_of(m.prev_ret,m.arrival,done,m.calls,ours_end,ours_done);++gpu_cost_known_;}
+        }
+        const auto call_spent=sw_pinned_?sw_call_spent_ns_:0;sw_call_spent_ns_=0;
+        pacer_.update(waited_ns,timing.wait_ns+inline_spent+call_spent+((pacer_.variable || sw_full_)?sw_collect_wait_ns_:0),frame_.predictedDisplayTime,frame_.predictedDisplayPeriod,steady_pacing && !alternate_enabled);
+        sw_prev_ret_=waited_ns;
         if(pacer_.period_changes!=sw_period_changes_) {   // v1584: the measured refresh period changed (the user switched the rate)
             sw_period_changes_=pacer_.period_changes;char text[96];std::snprintf(text,sizeof text,"xr-refresh: measured display period -> %.1f Hz",pacer_.base>0?1e9/static_cast<double>(pacer_.base):0.);refresh_log_(text);}
-        if(pacer_.variable && sw_real_wait_ns_>0) sw_opening_.add(sw_real_wait_ns_,frame_.predictedDisplayTime);
+        if(pacer_.variable && sw_real_wait_ns_>0 && !queued_real) sw_opening_.add(sw_real_wait_ns_,frame_.predictedDisplayTime);   // step 2: a promised slot has no measured opening
         if(pacer_.variable && pacer_.k>1 && pacer_.base>0) {
             ++spacewarp_claim_frames;const auto base=pacer_.base;
             if(sw_variable_prev_>0) {const auto step=(frame_.predictedDisplayTime-sw_variable_prev_+base/2)/base;++spacewarp_variable_steps[step<=1?0u:step==2?1u:step==3?2u:3u];}
@@ -4766,8 +5243,10 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         stage_start=cpu_time_ns();
         // v1393: a failed xrBeginFrame after a successful xrWaitFrame leaves a waited frame that was never begun (the next xrWaitFrame may
         // block on it), and there is no open frame to abandon: a session fault.
-        if(const auto began=frame_call_(1,[&] {return xrBeginFrame(session_,&begin);});XR_FAILED(began)) throw XrSessionFault("Begin game XR frame: "+std::to_string(began));
-        frame_open_=true;
+        if(!queued_real) {   // step 2: a queued frame's Begin is the thread's, at the slot's opening
+            if(const auto began=frame_call_(1,[&] {return rt_timed_([&] {return xrBeginFrame(session_,&begin);});});XR_FAILED(began)) throw XrSessionFault("Begin game XR frame: "+std::to_string(began));
+            frame_open_=true;
+        }
         timing.begin_ns=cpu_time_ns()-stage_start;stage_start=cpu_time_ns();
         XrViewLocateInfo locate{};locate.type=XR_TYPE_VIEW_LOCATE_INFO;locate.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         // Native eyes are prepared after this Present, rendered in the next interval and submitted at the Present after that (the engine
@@ -4775,8 +5254,9 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         // ahead. locate_periods 1 (knob build/legacy-locate-horizon) is the pre-v794 horizon, one period short of the image.
         // v890: unlocked, the median measured step (frame_pacer.hpp DisplayHorizon; knob build/legacy-display-horizon = the period rule).
         display_horizon_.add(frame_.predictedDisplayTime);
-        const auto period_horizon=pacer_.period(frame_.predictedDisplayPeriod)*locate_periods; // v841: the locked cadence, not the runtime's flip-flopping period
-        locate_display_time_=frame_.predictedDisplayTime+(median_horizon && !(pacer_.active && pacer_.k>1 && !pacer_.variable)?
+        const bool queued_half=queued_real && !pacer_.variable && steamvr_queue_half_horizon;   // 2026-12-06 (SV): a queued real frame at half rate is shown at the next free slot, one period after the last End, as in variable mode: locate for that slot, not k periods ahead
+        const auto period_horizon=(queued_half?(pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod):pacer_.period(frame_.predictedDisplayPeriod))*locate_periods; // v841: the locked cadence, not the runtime's flip-flopping period
+        locate_display_time_=frame_.predictedDisplayTime+(median_horizon && !(pacer_.active && pacer_.k>1 && !pacer_.variable && !queued_half)?
             display_horizon_.ahead(static_cast<unsigned>(locate_periods),period_horizon):period_horizon);
         locate.displayTime=locate_display_time_;locate.space=local_;
         XrViewState view_state{};view_state.type=XR_TYPE_VIEW_STATE;
@@ -5136,7 +5616,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                             }
                             if(!stale_layers_[eye]) ++stale_eye_parallax_misses;
                         }
-                        // AFW (alternate frame warping, afw_vsh.hpp: VR Stereo Hub's open held-eye rebuild): this eye rebuilt from the fresh eye
+                        // AFW (alternate frame warping, afw_vsh.hpp: the open held-eye rebuild): this eye rebuilt from the fresh eye
                         // captured this present and its own last image. Any refusal leaves the built-in warp below for this frame.
                         ID3D11Texture2D* afw_image=nullptr;
                         if(afw::runtime().requested.load() && !afw::runtime().hard_failed() && fresh_now) {
@@ -5573,8 +6053,14 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             }
         }
         bool real_frame_ended=false;
-        if(const auto ended=frame_call_(2,[&] {return xrEndFrame(session_,&end);});XR_SUCCEEDED(ended)) {
-            real_frame_ended=true;
+        XrResult ended=XR_SUCCESS;bool queue_dropped=false;
+        if(queued_real) {   // 2026-12-05 (step 2): the End as a payload; no frame call here
+            sw_q_.rendered=timing.rendered_display_times[0];
+            if(!queue_real_(end)) {queue_dropped=true;queue_cancel_();}
+        } else {lab_real_end.store(true);ended=frame_call_(2,[&] {return rt_timed_([&] {return xrEndFrame(session_,&end);});});lab_real_end.store(false);}
+        if(queue_dropped) {}   // the thread repeats the last frame in the promised slot; nothing of this frame is shown
+        else if(XR_SUCCEEDED(ended)) {
+            real_frame_ended=true;if(!queued_real) {sw_last_end_display_=sw_last_real_display_=frame_.predictedDisplayTime;if(observe_real && timing.rendered_display_times[0]) observe_real(timing.rendered_display_times[0],frame_.predictedDisplayTime);}
             if(own_device_active_ && ++own_frames_ended_==own_device_proving_frames) own_device_strikes=0;  // v1453: the own device works here
         }
         else {
@@ -5604,9 +6090,11 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         frame_open_=false;
         // Spacewarp: the next slot's frame from this one, while the GPU is free and this frame's depth is still in place
         if(sw_keep_) {
-            if(real_frame_ended && real_layers && !runtime_timing_stalled_) generate_spacewarp_(end);
+            if(real_frame_ended && real_layers && !runtime_timing_stalled_) {generate_extra_slots_(end);generate_spacewarp_(end);}
             else {sw_pending_=false;spacewarp_skip=runtime_timing_stalled_?"runtime timing stalled":"real frame not shown";++spacewarp_unusable;if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}}
         }
+        if(sw_pinned_ && context_) if(auto& m=gpu_marks_[present_count_%gpu_marks_.size()];m.present==present_count_) {   // the mod's own tail of this Present is queued (pin_gpu_cost_of)
+            m.ours_end=cpu_time_ns();if(lab_gpu_ours_done_ns) m.lab_ours_done=lab_gpu_ours_done_ns();else if(gpu_clock_) m.ours_value=gpu_clock_->mark(false);}   // no Flush: the mod's tail goes to the GPU when it did before (the game's next flush); its idle wait is bounded in pin_gpu_cost_of
         if(gpu_queue_limit && context_) {
             if(!frame_fence_) {Microsoft::WRL::ComPtr<ID3D11Device> device;context_->GetDevice(&device);D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT,0};device->CreateQuery(&desc,&frame_fence_);}
             if(frame_fence_) {context_->End(frame_fence_.Get());frame_fence_pending_=true;}

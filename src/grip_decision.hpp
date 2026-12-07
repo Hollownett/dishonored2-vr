@@ -19,7 +19,8 @@ struct GripAloneInput {std::optional<PalmTarget> native;std::optional<FocusScore
     bool fast_native{};
     bool native_corpse{};
     bool native_carry{};
-    bool native_limb{};};   // v1088: the native target is a severed limb (arkSeveredLimb): never the game's carry (below). v1087: the native target is a native carryable (arkCpntPickable_Simple: a bottle, a severed limb), kind loot by takeable(), whose Use is only the game's HoldObject carry   // Ruling V1: the native Use target is a corpse (dead or unconscious body): grip never issues its carry Use   // fast_native (fix round 1, I2): the left hand is in the hip-draw zone or a gun is drawn: a native action that must not wait the 150 ms
+    bool native_limb{};
+    bool hand_at_neck{};};   // v1655: the palm is within 12 cm of his neck or head (npc_talk_choke_policy): the choke's, never a living grab   // v1088: the native target is a severed limb (arkSeveredLimb): never the game's carry (below). v1087: the native target is a native carryable (arkCpntPickable_Simple: a bottle, a severed limb), kind loot by takeable(), whose Use is only the game's HoldObject carry   // Ruling V1: the native Use target is a corpse (dead or unconscious body): grip never issues its carry Use   // fast_native (fix round 1, I2): the left hand is in the hip-draw zone or a gun is drawn: a native action that must not wait the 150 ms
 inline constexpr std::uint64_t grip_alone_fresh_wait_ms=100;   // the existing 100 ms intent window, never longer (spec G3)
 // Rules, in order:
 //  1. an occupied hand, a choke that owns the squeeze or an offered takedown: use (today's path);
@@ -28,7 +29,19 @@ inline constexpr std::uint64_t grip_alone_fresh_wait_ms=100;   // the existing 1
 //  4. (a corpse only; a living NPC's own native target is Use) the native target IS the physical pick's entity (a corpse's own carry): grab. Else both scored with the same probe, the lower cost wins: loot or usable -> use, prop, bone or living (ruling H6) -> grab; a tie goes to Use;
 //     a native target beyond the palm's 0.20 m pickup gate (a gaze Use) still wins over nothing;
 //  5. nothing in reach (ruling H1): pending while the grab buffer runs (grab_buffer_ms from the edge, 0.10 m gate), then use (today's role).
-inline GripAloneChoice decide_grip_alone(const GripAloneInput& in,const GrabTuning& tuning,double hover_radius) noexcept {
+inline GripAloneChoice decide_grip_alone(const GripAloneInput& raw_in,const GrabTuning& tuning,double hover_radius) noexcept {
+    // v1655 (user, headset v1653: "I cannot grab NPC joints"; a limb is grabbed by the grip): grip ALONE grabs a
+    // living NPC's joint the palm is on (hand, forearm, upper arm, torso, thigh, calf) - Talk is on Y and pickpocket on the trigger, so his own native target no longer
+    // needs the grip. The choke keeps what it owns: the neck and head, a hand at his neck (hand_at_neck), and the chest while his choke or takedown is offered; an arm
+    // or leg is a grab even then (never a choke, dxgi_probe choke_occupied). The fist (grip + trigger) skips this decision and grabs the same joints.
+    GripAloneInput in=raw_in;
+    if(in.physical && in.physical->kind==PalmKind::living) {
+        const auto& f=*in.physical;
+        const bool reach=std::isfinite(f.distance) && f.distance>=0 && f.distance<=tuning.body_gate_m && std::isfinite(f.cost);
+        const bool choke_zone=in.hand_at_neck || f.bone==3 || f.bone==4 || ((in.choke_owns || in.takedown_offered) && !living_limb_bone(f.bone));
+        if(!reach || in.occupied || choke_zone || (in.fast_native && !in.native_corpse)) in.physical.reset();   // not his grab: the rules below (Use, the choke)
+        else if(!in.native_corpse && !in.native_limb) return GripAloneChoice::grab;
+    }
     // v1088 (user, v1087 headset: "not fixed ... make it hold like it holds bottles and glasses, the hand in full contact with the limb"): a severed limb
     // is never the game's carry - its HoldObject floats the limb a whole-limb cylinder (r ~0.27 m) off the palm, the "sphere at a distance" of v1085-v1087.
     // The grab takes it when its own pick is that limb within limb_reach_m, or the other prop or corpse bone it picked within the usual gates (as the cost
@@ -50,9 +63,12 @@ inline GripAloneChoice decide_grip_alone(const GripAloneInput& in,const GrabTuni
     // An occupied hand and the choke that owns this squeeze still win.
     if(!in.occupied && !in.choke_owns && (in.takedown_offered || in.fast_native) && in.physical && in.physical->kind==PalmKind::bone &&
        std::isfinite(in.physical->distance) && in.physical->distance>=0 && in.physical->distance<=tuning.body_gate_m && std::isfinite(in.physical->cost)) return GripAloneChoice::grab;
-    if(in.occupied || in.choke_owns || in.takedown_offered || in.fast_native) return GripAloneChoice::use;
+    // 2026-12-05 (user, headset v1642: "my grip near a body was rejected, it did not start the drag as usual"; log: 30 right-grip presses gated native_use,
+    // no candidate): the gun hand's fast_native sent a grip on a corpse to the game's Use, which the v637 body guard then blocks - nothing happened. A corpse's
+    // Use is never the grip's, so fast_native does not apply to it: it takes the native_corpse rule below (grab, or the buffer then grab).
+    if(in.occupied || in.choke_owns || in.takedown_offered || (in.fast_native && !in.native_corpse)) return GripAloneChoice::use;
     const bool physical=in.physical && (in.physical->kind==PalmKind::prop || in.physical->kind==PalmKind::bone || in.physical->kind==PalmKind::living) &&
-        std::isfinite(in.physical->distance) && in.physical->distance>=0 && in.physical->distance<=(in.physical->kind==PalmKind::prop?grab_acquire_distance:in.physical->kind==PalmKind::bone?tuning.body_gate_m:tuning.grip_alone_gate_m)   /* v1141 (user feedback 2026-11-11: "grabbing an enemy and a lying body are different controls"): a lying body's bone reaches body_gate_m (living keeps the hand-on-him gate) */ && std::isfinite(in.physical->cost);
+        std::isfinite(in.physical->distance) && in.physical->distance>=0 && in.physical->distance<=(in.physical->kind==PalmKind::prop?grab_acquire_distance:(in.physical->kind==PalmKind::bone || in.physical->kind==PalmKind::living)?tuning.body_gate_m:tuning.grip_alone_gate_m)   /* v1141 (user feedback 2026-11-11: "grabbing an enemy and a lying body are different controls"): a lying body's bone reaches body_gate_m (living keeps the hand-on-him gate) */ && std::isfinite(in.physical->cost);
     // A corpse's native carry target must not swallow a nearer prop. All grip-only
     // props use the hand sphere; bones keep their contact gate; shoulder carry still needs its torso hold.
     if(in.native_corpse) {
@@ -80,7 +96,9 @@ inline GripAloneChoice decide_grip_alone(const GripAloneInput& in,const GrabTuni
     if(physical && in.native && in.physical->kind==PalmKind::bone && in.physical->entity && in.native->id==in.physical->entity) return GripAloneChoice::grab;
     // v1141 (user feedback 2026-11-11: "grabbing an enemy and a lying body are different controls"): the v674 rule (a body offering Loot is looted by the grip) is gone:
     // the TRIGGER owns a body's Loot like Pickpocket (NpcOffer::loot), the grip always grabs the body.
-    if(physical && in.native && in.physical->kind==PalmKind::living && in.physical->entity && in.native->id==in.physical->entity) return GripAloneChoice::use;
+    // 2026-12-05: Talk is on Y and pickpocket on the trigger, so his own native target no longer needs the grip: the grip holds him
+    // (a takedown/choke offer returned Use above).
+    if(physical && in.native && in.physical->kind==PalmKind::living && in.physical->entity && in.native->id==in.physical->entity) return GripAloneChoice::grab;
     // v1086 (user: "severed limbs and other props should follow the same pattern as bottles: in my hand, not floating like normal game use"):
     // a prop the physical grab can hold that is ALSO the game's Use target (a severed limb: its HoldObject drives a jointed body softly) is
     // grabbed - the sticking hold - whatever the two costs. Loot stays Use; bottles and glasses are no physical candidates (their Use stays).
@@ -93,6 +111,13 @@ inline GripAloneChoice decide_grip_alone(const GripAloneInput& in,const GrabTuni
     if(in.native) return GripAloneChoice::use;
     if(tuning.grab_buffer_ms>0 && static_cast<double>(elapsed)<tuning.grab_buffer_ms) return GripAloneChoice::pending;
     return GripAloneChoice::use;
+}
+// v1654: the physical lane's verdict on a living NPC's picked bone for a squeeze it decides (the fist: grip_alone false; the grip alone never reaches
+// the lane for him, decide_grip_alone). far: the bone is beyond the acquisition gate; reserved: his choke/takedown is offered, so only his arms and
+// hands are a grab (the chest and collar keep the choke). The fist never starts a choke (dxgi_probe choke_occupied).
+enum class LivingVerdict {offer,too_far,choke_reserved};
+inline constexpr LivingVerdict living_verdict(double distance,double gate,bool reserved,int bone) noexcept {
+    return !(distance>=0 && distance<=gate)?LivingVerdict::too_far:(reserved && !living_limb_bone(bone))?LivingVerdict::choke_reserved:LivingVerdict::offer;
 }
 // A body put on the shoulder by hand stays there, held by physics (user, headset v627: "take it with one or two hands and throw it onto the
 // shoulder", then the user's choice of a physical shoulder: the game will not take a body held up in the air into its own carry, sim v632).

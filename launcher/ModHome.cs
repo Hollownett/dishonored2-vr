@@ -159,6 +159,8 @@ public static class ModHome
                 var text = File.ReadAllText(sw);
                 if (File.ReadAllText(swTo) != text) { File.WriteAllText(swTo, text); changed.Add("spacewarp mode"); }
             }
+            var dp = Path.Combine(d2, "dlss-preset"); var dpTo = Path.Combine(doto, "dlss-preset");   // the DLSS model row (Settings page)
+            if (File.Exists(dp) && (!File.Exists(dpTo) || File.ReadAllText(dpTo) != File.ReadAllText(dp))) { File.Copy(dp, dpTo, true); changed.Add("DLSS model"); }
             if (changed.Count > 0) log?.Invoke("Death of the Outsider features follow the launcher's Settings: " + string.Join(", ", changed) + ".");
         }
         catch (Exception ex) { log?.Invoke("Could not sync the launcher's features to Death of the Outsider: " + ex.Message); }

@@ -107,7 +107,7 @@ Before launch `GameKeys.PrepareConfig` appends `win_pauseOnFocusLoss "0"` and `i
 - Windows APIs with Wine caveats:
   - `D3DCompile` (d3dcompiler_47) at runtime for CAS/SMAA/mirror/FSR-TAA shaders (src/eye_sharpen.hpp:38 etc.). Wine's builtin
     d3dcompiler_47 (vkd3d-shader) can miscompile/refuse some HLSL → install native d3dcompiler_47 in the prefix (same fix used for
-    Skyrim/Nolvus and Lost Alpha on this machine).
+    a flat Havok game/Nolvus and Lost Alpha on this machine).
   - VC++ runtime /MD: Wine builtin msvcp140 is incomplete → `protontricks 403640 vcrun2022` (or ship the DLLs next to the mod and
     load with LOAD_WITH_ALTERED_SEARCH_PATH).
   - `WinVerifyTrust` Authenticode check of the AMD FSR4 provider (fsr4_eye_upscaler.hpp:88-104) — Wine has no real Authenticode

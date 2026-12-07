@@ -72,7 +72,7 @@ scope and a nonempty completed alpha crop. If Iggy emits a batch after that
 scope, the capture cannot yet be relied upon; do not force an unverified flush.
 Per-instance goal/NPC marker node-to-worldpoint bindings remain separate work.
 
-The pinned [D1 native HUD reference](https://raw.githubusercontent.com/VR-Stereo-Hub/Dishonored-VR/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec/src/core/gfx/hud_layout.cpp)
+The pinned D1 native HUD reference
 uses measured owned native draws, dedicated sinks, and separate full-screen
 effect treatment. Its rectangles and engine layouts are not D2 ownership proof.
 

@@ -211,7 +211,11 @@ public:
     // create: builds userdata (ud+8 = owner), sphere and cinfo in `s`, then createBody(world,&id,cinfo,1,1) with 0x8a7820 re-read false right
     // before it. false: refused with no createBody call. Throws HandBodyEngineFault (with the handle of a record holding our userdata, if a
     // faulting or unverified create left one). g2_at_create (optional): the G2 counters taken just before the call.
-    static bool create(R1BodyStorage& s,std::uintptr_t world,std::uintptr_t owner,Vec3 at,double radius,std::uint32_t& handle,G2Counts* g2_at_create=nullptr) {
+    // Compound hand body (src/hand_compound_native.hpp): the body gets this shape instead of the sphere, with its orientation (cinfo +0x40,
+    // x y z w), quality (+0x16; 0xca6810 stores it at record +0x69), filter (+0x10) and mass (+0x70). The sphere is then not built.
+    struct CreateShape {std::uintptr_t shape{};std::array<float,4> orientation{0,0,0,1};unsigned char quality{0xff};std::uint32_t filter{R1Recipe::filter};float mass{R1Recipe::mass_kg};};
+    static bool create(R1BodyStorage& s,std::uintptr_t world,std::uintptr_t owner,Vec3 at,double radius,std::uint32_t& handle,G2Counts* g2_at_create=nullptr,
+                       const CreateShape* extra=nullptr) {
         if(!world || !finite(at) || !(radius>0 && radius<.2) || !hand_body_probe_detail::user_pointer(owner) || busy_now()) return false;
         std::memset(s.userdata.data(),0,s.userdata.size());std::memset(s.sphere.data(),0,s.sphere.size());std::memset(s.cinfo.data(),0,s.cinfo.size());
         using Ctor=void* (__fastcall*)(void*);
@@ -224,21 +228,22 @@ public:
         bool built=false;
         auto build=[&] {
             ud(s.userdata.data());
-            sphere(s.sphere.data(),centre.data(),static_cast<float>(radius));
+            if(!extra) sphere(s.sphere.data(),centre.data(),static_cast<float>(radius));
             cinfo_ctor(s.cinfo.data());
             built=true;
         };
         if(!guarded_call(build) || !built) throw HandBodyEngineFault("userdata/sphere/cinfo ctor faulted");
         std::uintptr_t ud_vtable{},sphere_vtable{};std::memcpy(&ud_vtable,s.userdata.data(),8);std::memcpy(&sphere_vtable,s.sphere.data(),8);
-        if(ud_vtable!=base_+userdata_vtable_rva || sphere_vtable!=base_+sphere_vtable_rva) return false;
+        if(ud_vtable!=base_+userdata_vtable_rva || (!extra && sphere_vtable!=base_+sphere_vtable_rva) || (extra && !extra->shape)) return false;
         std::memcpy(s.userdata.data()+8,&owner,8);                              // 0x694c20 (ud, owner): the single store ud+8 = owner
         const std::uint16_t mem_size=0;std::memcpy(s.sphere.data()+0x10,&mem_size,2);   // Q2: memSize 0, refcount ops become no-ops
         const auto put=[&s](std::size_t at_offset,const void* v,std::size_t n) {std::memcpy(s.cinfo.data()+at_offset,v,n);};
-        const std::uintptr_t shape=reinterpret_cast<std::uintptr_t>(s.sphere.data()),user=reinterpret_cast<std::uintptr_t>(s.userdata.data());
-        const std::uint32_t flags=R1Recipe::flags,filter=R1Recipe::filter;const std::uint16_t material=0;const unsigned char motion_type=R1Recipe::motion_type;
-        const std::array<float,4> position{static_cast<float>(at.x),static_cast<float>(at.y),static_cast<float>(at.z),0};const float mass=R1Recipe::mass_kg;
+        const std::uintptr_t shape=extra?extra->shape:reinterpret_cast<std::uintptr_t>(s.sphere.data()),user=reinterpret_cast<std::uintptr_t>(s.userdata.data());
+        const std::uint32_t flags=R1Recipe::flags,filter=extra?extra->filter:R1Recipe::filter;const std::uint16_t material=0;const unsigned char motion_type=R1Recipe::motion_type;
+        const std::array<float,4> position{static_cast<float>(at.x),static_cast<float>(at.y),static_cast<float>(at.z),0};const float mass=extra?extra->mass:R1Recipe::mass_kg;
         put(0x00,&shape,8);put(0x08,&flags,4);put(0x10,&filter,4);put(0x14,&material,2);put(0x20,&user,8);put(0x28,&motion_type,1);
         put(0x30,position.data(),16);put(0x70,&mass,4);   // +0x40 orientation stays the ctor's identity, +0x80 props 0xffff (dynamic preset, gravity 1)
+        if(extra) {put(0x40,extra->orientation.data(),16);put(0x16,&extra->quality,1);}   // compound: its orientation and body quality
         std::uint32_t id=no_handle;std::uint32_t* out=nullptr;
         auto call=[&] {out=create_body(reinterpret_cast<void*>(world),&id,s.cinfo.data(),1,1);};
         CrashOperation operation("hand body createBody");

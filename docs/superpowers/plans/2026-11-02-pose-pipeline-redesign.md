@@ -37,7 +37,7 @@ base period) and `locate_display_time_ = predictedDisplayTime + paced_period() x
 Setup used: head and both grips come from that one locate, and nothing re-predicts them afterwards (the v830 refresh is off with the
 image skin).
 
-## 3. Target design (what native VR games and the rival mod do)
+## 3. Target design (what native VR games and the reference do)
 
 - One sample per image: the Setup's runtime sample and camera anchor (the tracking space's world map) are the image's. Nothing else.
 - A stick/snap turn rotates the tracking space (the rig): camera, body and hands turn in the same image. The body solver's memory

@@ -1,7 +1,7 @@
-# Performance port from the Cosmic Tangerine fork: what applied (2026-11-21)
+# Performance port from the older Dishonored 2 fork: what applied (2026-11-21)
 
-Source reviewed: Indurhra/dishonored-2-vr `docs/PERFORMANCE-REFERENCE.md`, `docs/RELEASE-0.7.0.md` and the commits behind them
-(the old fork is a different codebase: Game.cpp / GpuTrace.cpp / DlssLive.cpp / XRSession.cpp, per-draw transform rewriting, PureDark
+Source reviewed: another D2 VR build's `docs/PERFORMANCE-REFERENCE.md`, `docs/RELEASE-0.7.0.md` and the commits behind them
+(the old fork is a different codebase: Game.cpp / GpuTrace.cpp / DlssLive.cpp / XRSession.cpp, per-draw transform rewriting, the closed plugin
 AFW). Every item was checked against this mod's own code and against a profile of it, not ported by name.
 
 Target: branch `perf/ct-port-v1300` from `26aebd5` (v1299). Renderer under test: AFW (the user's saved choice), unchanged.

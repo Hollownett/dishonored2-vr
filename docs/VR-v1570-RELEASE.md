@@ -58,7 +58,7 @@ The launcher now installs and starts Death of the Outsider as well as Dishonored
 
 ## Also new
 
-- **AFW in performance mode**, VR Stereo Hub's open-source warp, added by Indurhra (PR #7). Thank you.
+- **AFW in performance mode**, the open-source warp, added by Indurhra (PR #7). Thank you.
 - **DLSS** always starts with output regions, so it no longer falls back to FSR 3.
 - **Loading a save during play** no longer crashes the Linux builds.
 - **Second gun after taking a mine.** No second gun appears on the right forearm any more.

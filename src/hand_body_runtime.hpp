@@ -18,6 +18,7 @@
 #include <windows.h>
 #include "hand_body.hpp"
 #include "hand_body_native.hpp"
+#include "hand_compound_native.hpp"
 #include "hand_body_probe.hpp"
 #include "native_world_query_source.hpp"
 #include "native_world_trace.hpp"
@@ -51,9 +52,12 @@ struct HandBodyHandsInput {unsigned tracked{};std::array<Vec3,2> palm{};bool aut
     double target_time_s{std::numeric_limits<double>::quiet_NaN()};   // v613 item 6: QPC seconds when the render thread published the targets (set by publish_hands)
     std::array<std::uint32_t,2> filter{{R1Recipe::filter,R1Recipe::filter}};
     unsigned holding{};     // B16 fix round 2: sides that hold something (B14's snaps are suppressed for them) ...
-    unsigned hold_snap_ok{};};   // final review P2-1: ... except a native hold whose object is free (a snag on the hand alone: the stuck snap runs)
+    unsigned hold_snap_ok{};   // final review P2-1: ... except a native hold whose object is free (a snag on the hand alone: the stuck snap runs)
+    unsigned separated{};
+    std::array<Vec3,2> target_velocity{},target_spin{},target_accel{},target_spin_accel{};};   // phase 2: the target's own velocity and world spin over the last render frame (CompoundTargetMotion), the compound drive's feed-forward   // phase 2 (compound): sides whose body is separated from the controller (CompoundHandDraw): the least-colliding allowed word, the glide drive
 // One body's mod memory and identity (free: reusable; in_use: our body may exist; retired: never reused, the engine may still read it).
-struct HandBodySlot {enum State {free,in_use,retired} state{free};R1BodyStorage storage{};std::uintptr_t world{};std::uint32_t handle{0xffffffffu};};
+struct HandBodySlot {enum State {free,in_use,retired} state{free};R1BodyStorage storage{};std::uintptr_t world{};std::uint32_t handle{0xffffffffu};
+    CompoundBodyStorage compound{};bool is_compound{};};   // build/hand-body-compound: the compound's shapes (same lifetime rule as storage); is_compound: this body was created as one
 struct HandBodyEvent {std::uint64_t t_ms{};unsigned side{};const char* kind{""};std::uint32_t handle{};std::uintptr_t world{};std::uint32_t generation{};unsigned logic{};bool release{};};
 
 class HandBodyRuntime {
@@ -72,12 +76,28 @@ public:
     // The reason a requested hand body is off (review P3-4: kept for the status). Control thread.
     static void note_install_failure(const std::string& why) {std::lock_guard<std::mutex> lock(install_mutex_);install_why_=why;}
     static void legacy_stuck(bool on) {legacy_stuck_.store(on);}   // build/legacy-hand-stuck (before install): a wedged body is never released
+    // build/hand-body-compound (before install): each body is a compound hand (hand_compound_native.hpp) with this body quality (cinfo +0x16;
+    // 7 CRITICAL by default: velocity-expanded AABBs [I], 3 DYNAMIC is the R1 sphere's), angular drive, hand x hand filter. Off: the R1 sphere.
+    static void compound(bool on,unsigned char quality) {compound_.store(on);compound_quality_.store(quality);compound_fallen_.store(false);compound_create_failures_.store(0);}
+    static void legacy_compound_servo(bool on) {legacy_compound_servo_.store(on);}   // build/legacy-compound-servo (before install): B9's servo drives the compound's position
+    // Phase 2: the compound is what new bodies are (requested and not fallen back to the sphere after repeated build failures). Any thread.
+    static bool compound_on() {return compound_.load() && !compound_fallen_.load();}
+    static bool compound_fallen() {return compound_fallen_.load();}
+    // Phase 2: the pose with its read-back time and whether it carries the compound's own orientation (render thread).
+    static HandBodyPoseSlot::Timed pose_timed(unsigned side) {const auto* body=body_.load(std::memory_order_acquire);return active() && body?body->pose_timed(side):HandBodyPoseSlot::Timed{};}
+    // The held item's children in the HAND frame (hand_compound::children_in_hand); empty = the bare hand. Render thread, any time: the
+    // dispatcher gives the live body that shape (setBodyShape) at its next G1 tick, and again to every new body. Compound knob only.
+    static void set_held(unsigned side,const hand_compound::Children& held) {
+        if(side>=2) return;
+        std::lock_guard<std::mutex> lock(held_mutex_);held_want_[side]=held;++held_version_[side];
+    }
     static bool install(std::uintptr_t base,Read read,Logic logic,Camera camera,const std::filesystem::path& output,std::string& why) {
         note_install_failure("");
         if(!stop()) {why="a previous hand body is still alive";note_install_failure(why);return false;}
         base_=base;read_=read;logic_=logic;camera_=camera;output_=output;
         if(HandBodyFault::tripped()) {why="HandBodyFault latched";note_install_failure(why);return false;}
         if(!HandBodyNative::verify(base,read,why)) {note_install_failure(why);return false;}
+        if(compound_.load() && !HandCompoundNative::verify(base,read,why)) {note_install_failure(why);return false;}
         if(!HandBodyNative::install_hooks(base,read,why)) {note_install_failure(why);return false;}
         g1_violation_.store(nullptr);
         for(auto& side:storage_) for(auto& slot:side) if(slot.state==Slot::in_use) slot.state=Slot::retired;   // none after a clean stop; retired stays retired
@@ -93,6 +113,8 @@ public:
         cycles_per_us_=calibrate_cycles_per_us();
         auto* body=new HandBody(engine(),true);   // never freed: a render-thread reader may still hold the previous one (tiny, per install)
         if(legacy_stuck_.load()) body->set_stuck_release_s(0);
+        body->set_compound(compound_.load());body->set_compound_linear(!legacy_compound_servo_.load());
+        for(auto& a:held_applied_) a={};
         body_.store(body,std::memory_order_release);
         for(auto& s:last_status_) s={};
         for(auto& s:last_drive_) s={};
@@ -234,7 +256,11 @@ public:
          <<",\"g2_events\":"<<g2_events_.load()<<",\"storage_retired\":"<<retired_.load()<<",\"storage_exhausted\":"<<storage_exhausted_.load()
          <<",\"cast_excluded_hits\":"<<cast_excluded_hits.load()<<",\"cast_continuations\":"<<cast_continuations.load()
          <<",\"cast_continuation_exhausted\":"<<cast_continuation_exhausted.load()<<",\"dropped_events\":"<<dropped_events_.load()
-         <<",\"filter_readback_mismatches\":"<<(body->status(0).filter_readback_mismatches+body->status(1).filter_readback_mismatches)<<'}';
+         <<",\"filter_readback_mismatches\":"<<(body->status(0).filter_readback_mismatches+body->status(1).filter_readback_mismatches)
+         <<",\"compound\":{\"enabled\":"<<(body->compound()?"true":"false")<<",\"quality\":"<<static_cast<int>(compound_quality_.load())
+         <<",\"angular_writes\":["<<d0.angular_writes<<','<<d1.angular_writes<<"],\"torque_capped\":["<<d0.torque_capped<<','<<d1.torque_capped
+         <<"],\"angle_rad\":["<<d0.angle_rad<<','<<d1.angle_rad<<"],\"fallen_back\":"<<(compound_fallen_.load()?"true":"false")<<",\"create_build_failures\":"<<compound_create_failures_.load()
+         <<",\"feedforward\":"<<(legacy_compound_servo_.load()?"false":"true")<<",\"native\":"<<HandCompoundNative::status_json()<<'}'<<'}';
         return o.str();
     }
 
@@ -245,7 +271,10 @@ private:
     inline static std::array<unsigned,2> current_{{no_slot,no_slot}};   // dispatcher thread only
     inline static std::array<unsigned,2> last_pick_{{storage_per_side-1,storage_per_side-1}};   // P3-4: the storage last created into (dispatcher thread)
     inline static std::atomic<HandBody*> body_{nullptr};
-    inline static std::atomic<bool> active_{},stop_requested_{},legacy_stuck_{};
+    inline static std::atomic<bool> active_{},stop_requested_{},legacy_stuck_{},compound_{},compound_fallen_{},legacy_compound_servo_{};inline static std::atomic<unsigned> compound_create_failures_{};
+    inline static std::atomic<unsigned char> compound_quality_{hand_compound::quality_critical};
+    inline static std::mutex held_mutex_;inline static std::array<hand_compound::Children,2> held_want_{};inline static std::array<std::uint64_t,2> held_version_{};   // render -> dispatcher
+    struct HeldApplied {std::uint32_t handle{0xffffffffu};std::uint64_t version{};};inline static std::array<HeldApplied,2> held_applied_{};   // dispatcher thread
     inline static std::atomic<unsigned> dispatch_inflight_{};
     inline static std::uintptr_t base_{};inline static Read read_{};inline static Logic logic_{};inline static Camera camera_{};
     inline static std::filesystem::path output_;
@@ -275,6 +304,18 @@ private:
     inline static double cycles_per_us_{};   // fix round 1: QueryThreadCycleTime calibration (set by install before the manager exists)
     inline static std::atomic<std::uint32_t> tick_generation_{};inline static std::atomic<unsigned> tick_logic_{};inline static std::atomic<bool> tick_release_{};
 
+    // Compound: give each live body the held shape the render thread last asked for (once per request and per new body). A refusal is retried
+    // next tick; an engine fault throws (the tick latches HandBodyFault, as every other engine fault does).
+    static void apply_held(HandBody& body) {
+        std::array<hand_compound::Children,2> want;std::array<std::uint64_t,2> version{};
+        {std::unique_lock<std::mutex> lock(held_mutex_,std::try_to_lock);if(!lock.owns_lock()) return;want=held_want_;version=held_version_;}
+        for(unsigned side=0;side<2;++side) {
+            Slot* s=slot_of(side);
+            if(!s || !s->is_compound || !body.ready(side) || (held_applied_[side].handle==s->handle && held_applied_[side].version==version[side])) continue;
+            if(held_applied_[side].handle!=s->handle && !version[side]) {held_applied_[side]={s->handle,0};continue;}   // nothing ever asked: the born shape is right
+            if(HandCompoundNative::set_held(s->storage,s->compound,HandBodyNative::world_now(),s->world,s->handle,side,want[side])) held_applied_[side]={s->handle,version[side]};
+        }
+    }
     static Slot* slot_of(unsigned side) {return side<2 && current_[side]!=no_slot?&storage_[side][current_[side]]:nullptr;}
     static void exclude(unsigned side,std::uint32_t handle) {
         cast_excluded_bodies[side].store(handle,std::memory_order_relaxed);HandBodyNative::watch_handle(side,handle);
@@ -314,7 +355,19 @@ private:
             Slot& s=storage_[side][pick];
             G2Counts g2{};
             try {
-                if(!HandBodyNative::create(s.storage,world,*owner,at,R1Recipe::radius,handle,&g2)) return false;
+                s.is_compound=false;
+                bool made=false;
+                if(compound_on()) {   // the compound hand, born in the target's orientation at the free palm
+                    WorldTrackedPose pose=last_hands_.target[side];pose.position=at;
+                    const auto failures=HandCompoundNative::counters.build_failures.load();
+                    made=HandCompoundNative::create(s.storage,s.compound,world,*owner,pose,side,compound_quality_.load(),handle,&g2);
+                    s.is_compound=made;
+                    // phase 2 (e): a compound that could not be BUILT (not a busy or owner refusal) twice in a row: this session's new bodies are spheres
+                    if(made) compound_create_failures_.store(0);
+                    else if(HandCompoundNative::counters.build_failures.load()!=failures && compound_create_failures_.fetch_add(1)+1>=2) {compound_fallen_.store(true);note_event(side,"compound_fallback",0);}
+                    if(!made && !compound_fallen_.load()) return false;
+                }
+                if(!made && !HandBodyNative::create(s.storage,world,*owner,at,R1Recipe::radius,handle,&g2)) return false;
             } catch(const HandBodyEngineFault& f) {
                 current_[side]=pick;last_pick_[side]=pick;s.state=Slot::in_use;s.world=world;s.handle=f.handle;
                 if(f.handle!=HandBodyNative::no_handle) exclude(side,f.handle);   // a record holding our userdata exists: it gets its one destroy
@@ -371,6 +424,7 @@ private:
         e.motion=[](unsigned side,std::uint32_t handle)->std::optional<BodyMotion> {   // B14 read-back (raw; the manager judges garbage)
             const Slot* s=slot_of(side);
             if(!s) return std::nullopt;
+            if(s->is_compound) return HandCompoundNative::motion(HandBodyNative::world_now(),handle,s->storage);
             return HandBodyNative::motion(HandBodyNative::world_now(),handle,s->storage);
         };
         e.now_us=[] {return qpc_us();};
@@ -477,9 +531,14 @@ private:
         // its layer; otherwise the R1 default, which returns only through the keeper's SafeRelease or with a new body). Only from a fresh
         // publication (a stale one means no gameplay: the body is going anyway), one filter write per side per tick, idle only (write() refuses).
         if(fresh) for(unsigned side=0;side<2;++side) {
-            const std::uint32_t want=last_hands_.filter[side];
-            if(body->ready(side) && body->filter_word(side)!=want && hand_filter_word_allowed(want)) body->write_filter(side,want);
+            std::uint32_t want=last_hands_.filter[side];
+            // the R1 default means "free": hand x hand on; phase 2: a separated compound keeps the R1 default (the least-colliding allowed word: no
+            // hand x hand, no DEBRIS; the world stays, hand_filter_word_allowed keeps every world layer) until it is back within 3 cm and clear
+            if(compound_.load() && !((last_hands_.separated>>side)&1u)) want=hand_compound::compound_word_for(want,R1Recipe::filter);
+            if(body->ready(side) && body->filter_word(side)!=want && (hand_filter_word_allowed(want) || (compound_.load() && hand_compound::filter_allowed(want))))
+                body->write_filter(side,want);
         }
+        if(compound_.load()) apply_held(*body);
         // B14: drive both hands in the same tick, once per game frame (this tick's cadence: the 0x89fb0 G1 point, first dispatch of each
         // 0x8ad260 frame; ~100/s in the sim against 7-11k dispatches/s). The servo's dt is QPC time since that side's last drive.
         const double now_s=static_cast<double>(qpc_us())*1e-6;
@@ -491,6 +550,8 @@ private:
             d.player_root=fresh?last_hands_.player_root:std::nullopt;d.locomotion=last_hands_.locomotion;d.player_velocity=fresh?last_hands_.player_velocity:Vec3{};d.target_time_s=last_hands_.target_time_s;d.root_feedforward_gate=fresh && last_hands_.root_feedforward_gate && !(last_hands_.root_gate_blocked&(1u<<side));
             d.holding=fresh && ((last_hands_.holding>>side)&1u)!=0;   // B16 fix round 2: no snap while this hand holds something ...
             d.hold_snap_ok=fresh && ((last_hands_.hold_snap_ok>>side)&1u)!=0;   // ... unless the held object is free (P2-1)
+            if(fresh) {d.target_velocity=last_hands_.target_velocity[side];d.target_spin=last_hands_.target_spin[side];d.target_accel=last_hands_.target_accel[side];
+                       d.target_spin_accel=last_hands_.target_spin_accel[side];d.glide=((last_hands_.separated>>side)&1u)!=0;}
             body->drive(d);
         }
         g2_watching_=body->any_alive();

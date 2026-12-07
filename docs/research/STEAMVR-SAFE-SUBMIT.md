@@ -272,7 +272,7 @@ The v1450 status measures the real distribution: `due_phase`, and per point `sen
 
 ## 10. Secondary: SteamVR's "Use Legacy Reprojection Mode" (`disableAsync`)
 
-- **Indurhra's finding** (github.com/Indurhra/dishonored-2-vr `docs/VERIFICATION-2026-10-26.md`, "Real PSVR2 half-rate diagnosis";
+- **the upstream port's finding** (another D2 VR build's `docs/VERIFICATION-2026-10-26.md`, "Real PSVR2 half-rate diagnosis";
   PSVR2 on SteamVR, 90 Hz, native stereo, no frame generation):
   - with the async compositor path, the game held 45-46 fps, the desktop Present took about 6.4 ms, and the compositor showed two
     presents per frame ("async flag 4");

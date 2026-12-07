@@ -16,7 +16,7 @@ for /f "usebackq tokens=1,* delims==" %%A in (`python tools\doto\target.py folde
 if not defined OUT (echo cannot read the target folders & exit /b 1)
 call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>nul
 if not exist "%OUT%" mkdir "%OUT%"
-rem VR Stereo Hub AFW (third_party\vsh_afw, zlib license): its object, as tools\build-msvc.cmd builds it
+rem the open AFW (third_party\vsh_afw, zlib license): its object, as tools\build-msvc.cmd builds it
 if not exist "%R%\build\vsh" mkdir "%R%\build\vsh"
 if not exist "%R%\build\vsh\afw_warp.obj" (cl /nologo /c /std:c++20 /utf-8 /EHsc /W3 /O2 /MD /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I%R%\third_party\vsh_afw %R%\third_party\vsh_afw\core\gfx\afw_warp.cpp /Fo:%R%\build\vsh\afw_warp.obj || exit /b 1)
 pushd "%SRC%"

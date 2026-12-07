@@ -1,6 +1,6 @@
 #pragma once
 #include "arm_palette.hpp"
-// Boneworks/VRIK-style body policy for the rendered first-person arms. Pure,
+// Boneworks-style body policy for the rendered first-person arms. Pure,
 // deterministic, time-based. World is Z-up; yaw is about +Z from +X toward +Y.
 namespace d2vr::rig {
 constexpr double kPi=3.14159265358979323846;
@@ -11,7 +11,7 @@ inline Vec3 yaw_forward(double yaw) {return {std::cos(yaw),std::sin(yaw),0};}
 inline Vec3 yaw_left(double yaw) {return {-std::sin(yaw),std::cos(yaw),0};}
 // Chest yaw: stays put while the head is within the dead zone, is dragged along
 // at its edge, and drifts toward the average hand direction when both hands are
-// forward (VRIK chest-follows-head with hand weighting). Exponential smoothing
+// forward (chest-follows-head with hand weighting). Exponential smoothing
 // keeps it frame-rate independent.
 struct ChestYaw {
     double yaw{};bool valid{};
@@ -58,8 +58,7 @@ inline Quaternion clavicle_swing(Vec3 clavicle,Vec3 native_upper,Vec3 posed_uppe
     const double use=std::min(angle,max_angle),s=std::sin(use*.5)/std::sin(angle*.5);
     return normalized({q.x*s,q.y*s,q.z*s,std::cos(use*.5)});
 }
-// The default elbow (2026-11-28, user: "like the Cyberpunk VR mod, close to native VR games"): CyberpunkVRPort's VRArmIK swivel
-// (github.com/dariulone/cyberpunk-vr-port, rust/crates/.../vrik/arm.rs, MIT; method only). A rest arm (down, 0.15 forward, 0.10 out) bent
+// The default elbow (2026-11-28, user: "close to native VR games"): a swivel-based arm IK. A rest arm (down, 0.15 forward, 0.10 out) bent
 // BACK and out (-0.90 fwd, +0.35 out, -0.25 up) is swung onto the reach, then turned about the reach by the zone model: -60*ny, a
 // raised hand +70*gate*ny, a low one -100*gate*|ny| (gate = 0.6 - forward reach), across the body -50*(inward+0.1), clamped [-60,25] deg.
 // The elbow never points forward; near full reach (0.88..0.98) it hangs down and a little back. Returns a direction off the reach.

@@ -1,7 +1,7 @@
 # AFW v2 (stale-eye warp) hand-over, 2026-11-12
 
 Performance mode renders one eye per tick. The other ("stale") eye is rebuilt from its own **kept** frame (colour, depth, motion, rig
-mask, one or two ticks old) plus the **fresh** eye's frame of this tick. AFW v2 is a forward-splat rebuild, modelled on Metro Exodus
+mask, one or two ticks old) plus the **fresh** eye's frame of this tick. AFW v2 is a forward-splat rebuild, modelled on that VR port
 VR AER+ (docs/AER-REFERENCE-RESEARCH-2026-11-11.md). It lives in `src/afw2.hpp` (class `Afw2Pass`). It runs from
 `StaleEyeWarp::apply` (`src/stale_eye_warp.hpp`) when `layers->afw2 && depth_read && fresh_read && !layers->cut`. Otherwise the old warp
 (same file) runs. The old warp is the default in game; AFW v2 is opt-in.

@@ -2,7 +2,7 @@
 
 Three research tracks, merged here:
 - **A**: an internal audit of this repo: what exists, what is unfinished, and what the user reported from headset sessions (185 quotes in code comments and docs). See [A-internal-audit.md](A-internal-audit.md).
-- **B**: how native VR games and the best flat-to-VR mods make interactions feel native. Sources include Half-Life: Alyx, Thief VR, Assassin's Creed Nexus, Hitman 3 VR, Skyrim VR's HIGGS/PLANCK/VRIK, Meta and Owlchemy guidelines. See [B-external-patterns.md](B-external-patterns.md).
+- **B**: how native VR games and the best flat-to-VR mods make interactions feel native. Sources include Half-Life: Alyx, Thief VR, Assassin's Creed Nexus, Hitman 3 VR, hand-physics and ragdoll designs, full-body IK, Meta and Owlchemy guidelines. See [B-external-patterns.md](B-external-patterns.md).
 - **C**: what players ask for from a Dishonored VR mod, and what they criticise in comparable ports. See [C-player-wishes.md](C-player-wishes.md).
 
 Caveats:

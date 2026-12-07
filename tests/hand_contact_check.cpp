@@ -239,11 +239,13 @@ int main() {
         assert(glance.touching && !glance.push);
         auto diagonal=hand_contact_s(lone({-.08,0,.1},.06),shape,{.3,.3,0},rest,.5); // 45 degrees onto the side: carried along the hand's motion
         assert(diagonal.push && std::abs(diagonal.velocity.x-diagonal.velocity.y)<1e-9 && std::hypot(diagonal.velocity.x,diagonal.velocity.y)>=.3*std::sqrt(2.)-1e-9);
-        // Mass: 4 kg moves at half the speed, 12 kg and up not at all (touching still reported).
-        auto heavy=hand_contact_s(lone({-.08,0,.1},.06),shape,{.3,0,0},rest,4.);
+        // Mass (strength_kg 6): 12 kg moves at half the speed, 36 kg at a sixth (mass-scaled transfer), 150 kg and up not at all (touching still reported).
+        auto heavy=hand_contact_s(lone({-.08,0,.1},.06),shape,{.3,0,0},rest,12.);
         assert(std::abs(heavy.velocity.x-(.3+spring)*.5)<1e-9);
-        auto barrel=hand_contact_s(lone({-.08,0,.1},.06),shape,{.3,0,0},rest,12.);
-        assert(barrel.touching && !barrel.push && length(barrel.velocity)==0);
+        auto barrel=hand_contact_s(lone({-.08,0,.1},.06),shape,{.3,0,0},rest,36.);
+        assert(barrel.push && std::abs(barrel.velocity.x-(.3+spring)/6)<1e-9);
+        auto tonne=hand_contact_s(lone({-.08,0,.1},.06),shape,{.3,0,0},rest,150.);
+        assert(tonne.touching && !tonne.push && length(tonne.velocity)==0);
         assert(!hand_contact_s(lone({-.08,0,.1},.06),shape,{.3,0,0},rest,0.).push);
         // Never lowered; sideways motion is kept.
         auto fast=hand_contact_s(lone({-.08,0,.1},.06),shape,{.3,0,0},{2,0,0},.5);
@@ -253,9 +255,14 @@ int main() {
         // A retreating hand does not pull, resting or not.
         auto back=hand_contact_s(lone({-.093,0,.1},.06),shape,{-.5,0,0},rest,.5);
         assert(back.touching && !back.push);
-        // Table: pressing down on the top pushes nothing; a hand above a shoulder pushes sideways only; below, it lifts.
+        // Table: pressing down on the top presses the resting prop down at the hand's speed (the floor holds it; a falling one is left alone);
+        // a hand above a shoulder pushes sideways only; below, it lifts.
         auto press=hand_contact_s(lone({0,0,.30},.06),shape,{0,0,-1},rest,.5);
-        assert(press.touching && !press.push);
+        assert(press.touching && press.push && std::abs(press.velocity.z+1)<1e-9 && std::abs(press.velocity.x)<1e-9);
+        auto press_fast=hand_contact_s(lone({0,0,.30},.06),shape,{0,0,-3},rest,.5);
+        assert(press_fast.push && std::abs(press_fast.velocity.z+1)<1e-9); // capped at press_speed
+        auto press_falling=hand_contact_s(lone({0,0,.30},.06),shape,{0,0,-1},{0,0,-2},.5);
+        assert(!press_falling.push); // already falling: not pressed further
         auto shoulder=hand_contact_s(lone({.05,0,.31},.06),shape,{-.5,0,-1},rest,.5);
         assert(shoulder.touching && shoulder.push && shoulder.velocity.x<-.5 && std::abs(shoulder.velocity.z)<1e-12 && std::abs(shoulder.velocity.y)<1e-12);
         auto lift=hand_contact_s(lone({0,0,-.03},.06),shape,{0,0,.5},rest,.5);
@@ -460,13 +467,13 @@ int main() {
         const auto capped=hand_contact_s(palm,shape,{3,0,0},{},8,cfg,in);
         const auto today=hand_contact_s(palm,shape,{3,0,0},{},8,cfg);
         in.dt=0;const auto uncapped=hand_contact_s(palm,shape,{3,0,0},{},8,cfg,in);
-        std::cout<<"push_force_cap: 8 kg box, 3 m/s swat: "<<length(capped.velocity)<<" m/s capped (limit "<<200./90/8<<"), "<<length(today.velocity)<<" m/s uncapped\n";
-        assert(cfg.push_force_n==200.);
-        assert(capped.push && capped.capped && length(capped.velocity)<=200./90/8+1e-9 && length(capped.velocity)>=200./90/8-1e-9);
+        std::cout<<"push_force_cap: 8 kg box, 3 m/s swat: "<<length(capped.velocity)<<" m/s capped (limit "<<cfg.push_force_n/90/8<<"), "<<length(today.velocity)<<" m/s uncapped\n";
+        assert(cfg.push_force_n==400.);
+        assert(capped.push && capped.capped && length(capped.velocity)<=cfg.push_force_n/90/8+1e-9 && length(capped.velocity)>=cfg.push_force_n/90/8-1e-9);
         assert(uncapped.push && !uncapped.capped && !today.capped && length(uncapped.velocity-today.velocity)==0 && length(today.velocity)>.5);
         // the cap counts from what the prop already does along the push: a box moving at 0.1 m/s may reach 0.1 + 0.278
         in.dt=1./90;const auto moving=hand_contact_s(palm,shape,{3,0,0},{.1,0,0},8,cfg,in);
-        assert(moving.push && moving.capped && std::abs(moving.velocity.x-(.1+200./90/8))<1e-9);
+        assert(moving.push && moving.capped && std::abs(moving.velocity.x-(.1+cfg.push_force_n/90/8))<1e-9);
         // a prop's first write is capped too (review I2): the service's dt for a prop it never wrote is one nominal frame, never 0
         const PropDrag fresh;assert(NativeHandContact::write_dt(fresh,123.)==1./90);
         PropDrag used;used.wrote({},10.);
@@ -474,12 +481,12 @@ int main() {
         for(const double kg:{5.,11.}) { // a 3 m/s swat's first write onto a resting 5 kg / 11 kg prop: 200/90/5 = 0.444, 200/90/11 = 0.202 m/s
             ContactInput first;first.dt=NativeHandContact::write_dt(fresh,0.);
             const auto r=hand_contact_s(palm,shape,{3,0,0},{},kg,cfg,first);
-            std::cout<<"first write: "<<kg<<" kg prop, 3 m/s swat: "<<length(r.velocity)<<" m/s (cap "<<200./90/kg<<")\n";
-            assert(r.push && r.capped && length(r.velocity)<=200./90/kg+1e-9);
+            std::cout<<"first write: "<<kg<<" kg prop, 3 m/s swat: "<<length(r.velocity)<<" m/s (cap "<<cfg.push_force_n/90/kg<<")\n";
+            assert(r.push && r.capped && length(r.velocity)<=cfg.push_force_n/90/kg+1e-9);
         }
         // the dv cap is in game time too (review M3): at time factor 0.5 one write adds half as much
         ContactInput half_time;half_time.dt=1./90;half_time.time_factor=.5;
-        const auto slow=hand_contact_s(palm,shape,{3,0,0},{},8,cfg,half_time);assert(slow.push && slow.capped && std::abs(length(slow.velocity)-.5*200./90/8)<1e-9);
+        const auto slow=hand_contact_s(palm,shape,{3,0,0},{},8,cfg,half_time);assert(slow.push && slow.capped && std::abs(length(slow.velocity)-.5*cfg.push_force_n/90/8)<1e-9);
     }
     // bottle_unchanged: the carry loop's 0.5 kg slow ride writes exactly the same velocities with dt = 1/90 as with dt = 0
     {
@@ -629,7 +636,7 @@ int main() {
         const auto buried=hand_contact_s(lone({-.03,0,.1},.06),shape,{},{},.5,cfg);               // palm centre 5 mm into the prop: pushes nothing, the way out is still told
         assert(!buried.push && length(buried.outward)>.06);
         assert(length(hand_contact_s(lone({-.2,0,.1},.06),shape,{.3,0,0},{},.5,cfg).outward)==0); // clear of it
-        const auto crate=hand_contact_s(lone({-.08,0,.1},.06),shape,{.3,0,0},{},50.,cfg);          // heavy: nothing pushed, the way out still told (meet() leaves heavy props to the cast)
+        const auto crate=hand_contact_s(lone({-.08,0,.1},.06),shape,{.3,0,0},{},200.,cfg);         // heavy: nothing pushed, the way out still told (meet() leaves heavy props to the cast)
         assert(!crate.push && std::abs(crate.outward.x+.015)<.002);
         std::cout<<"outward: "<<pushing.outward.x*100<<" cm for a palm 1.5 cm in, "<<length(buried.outward)*100<<" cm for a buried one\n";
     }
@@ -724,8 +731,9 @@ int main() {
         sweep(true,0,world);
         assert(writes.count(0x1000001)); // the bottle (a native carryable) was pushed
         std::cout<<"bottle push "<<writes[0x1000001].linear[0]<<" "<<writes[0x1000001].linear[1]<<" "<<writes[0x1000001].linear[2]<<" count "<<writes[0x1000001].count<<std::endl;
-        // a fresh contact is a ride: the first write adds at most write_step; the speed then builds up to the hand's
-        assert(writes[0x1000001].linear[0]<=HandContactConfig{}.write_step+1e-6 && writes[0x1000001].peak>.2 && writes[0x1000001].peak<1. &&
+        // kinematic hands (NativeHandContact::kinematic_hands): the first write is already the hand's speed (the soft model's ride wrote write_step), never past
+        // the hand's 0.4 m/s + launch_margin
+        assert(writes[0x1000001].linear[0]>HandContactConfig{}.write_step && writes[0x1000001].linear[0]<=.4+HandContactConfig{}.launch_margin+1e-6 && writes[0x1000001].peak>.2 && writes[0x1000001].peak<1. &&
                std::abs(writes[0x1000001].linear[1])<1e-4 && std::abs(writes[0x1000001].linear[2])<1e-4);
         assert(!writes.count(0x1000002) && !writes.count(0x1000003)); // 350 kg crate refused (mass), far prop never tested
         put(motions+1*0x80+0x40,std::array<float,3>{0,0,0});
@@ -982,8 +990,19 @@ int main() {
             go({.50,0,1.4},100);                                      // 46 cm from the bottle's edge: outside the 40 cm cylinder, pushed (the big crate is kept out: he is inside it)
             assert(writes.count(0x1000001));
             const auto crate_only=keep.keepouts.load();
-            go({.80,0,1.4},100);                                      // 16 cm from it, body height: against the player, never written
-            assert(!writes.count(0x1000001) && keep.keepouts>=crate_only+150);
+            go({.80,0,1.4},100);                                      // 16 cm from it, at his feet (more than 0.5 m under the eye, 25 cm of it): never written
+            assert(!writes.count(0x1000001) && keep.keepouts>=crate_only+90);   // (the crate, 1 m tall, is beside him now: kept away, not out)
+            // Kinematic hands: one beside a player leaning over it (eye 30-60 cm over it: a table) is pushed away from him, never toward him
+            go({.80,0,.6},100);
+            assert(writes.count(0x1000001));
+            const auto away_before=keep.kept_away.load();
+            go({1.335,0,.6},100);
+            assert(!writes.count(0x1000001) && keep.kept_away>away_before);
+            keep.kinematic_hands=false;const auto soft_before=keep.keepouts.load();
+            go({.80,0,.6},100);                                       // the soft model (build/soft-hand-contact): inside the cylinder, never written
+            assert(!writes.count(0x1000001) && keep.keepouts>=soft_before+150);
+            keep.kinematic_hands=true;
+            std::cout<<"keep-away: beside a leaning player a bottle is pushed away from him ("<<keep.kept_away.load()<<" writes toward him skipped)\n";
             const auto against=keep.keepouts.load();
             go({1.0,0,1.6},100);                                      // the player stands over it: never written
             std::cout<<"keep-out: a bottle 46 cm from the player is pushed; against him or under him it is skipped ("<<keep.keepouts.load()-against<<" ticks the last time, the crate counted too)\n";
@@ -1235,14 +1254,14 @@ int main() {
             reset_guard();put(npc+0x300,std::array<float,3>{2.f,0.f,0.f});heavy(2,25);     // the chest: 0.32 m cube, estimate 11.5 kg
             {auto c=make();sweep(*c,100,1.70);
              assert(writes.size()==1 && writes.count(0x1000002) && writes[0x1000002].count>0);
-             assert(writes[0x1000002].first[0]>0 && writes[0x1000002].first[0]<=200./90/25+1e-3);
-             std::cout<<"heavy torso: 25 kg chest, first write "<<writes[0x1000002].first[0]<<" m/s (cap "<<200./90/25<<")\n";
+             assert(writes[0x1000002].first[0]>0 && writes[0x1000002].first[0]<=HandContactConfig{}.push_force_n/90/25+1e-3);   // F dt / m of a first write (dt 1/90)
+             std::cout<<"heavy torso: 25 kg chest, first write "<<writes[0x1000002].first[0]<<" m/s (cap "<<HandContactConfig{}.push_force_n/90/25<<")\n";
              assert(c->meet(1,npc).prop);}
             reset_guard();put(npc+0x300,std::array<float,3>{0.f,0.f,0.f});heavy(0,50);       // the pelvis: 50 kg is past heavy_kg_ragdoll
             {auto c=make();sweep(*c,100,-.30);assert(writes.empty() && !c->meet(1,npc).prop);}
             reset_guard();put(npc+0x300,std::array<float,3>{0.f,0.f,0.f});heavy(0,39);
             {auto c=make();sweep(*c,100,-.30);assert(writes.count(0x1000000));}
-            assert(NativeHandContact::heavy_kg_ragdoll==40. && HandContactConfig{}.heavy_kg==12.);
+            assert(NativeHandContact::heavy_kg_ragdoll==40. && HandContactConfig{}.heavy_kg==150.);
             reset_guard();
         }
         // (3) ownership like inspect_hit_body: record+0x90 userdata -> component -> entity; a recycled handle of another entity is refused

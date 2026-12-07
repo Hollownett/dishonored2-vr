@@ -29,7 +29,7 @@ namespace d2vr {
 class GlyphSwap {
     friend struct GlyphSwapAsyncCheck;
     template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
-    struct Entry {Ptr<ID3D11ShaderResourceView> source,replacement,wheel,talk,foresight;bool pending{};};
+    struct Entry {Ptr<ID3D11ShaderResourceView> source,replacement,wheel,talk,trigger,foresight;bool pending{};};
     struct Job {Ptr<ID3D11ShaderResourceView> view;Ptr<ID3D11Texture2D> staging;D3D11_TEXTURE2D_DESC desc{};};
     using SetFn=void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,ID3D11ShaderResourceView* const*);
     // v993: the PS state census observes the FINAL views this hook forwards (after a glyph substitution) and may ask to elide
@@ -74,7 +74,8 @@ class GlyphSwap {
                 if(foresight.load(std::memory_order_relaxed) && it->second.foresight)return it->second.foresight;
                 const auto talk_context=talk_prompt_context.load(std::memory_order_acquire);
                 if(talk_context && talk_context() && it->second.talk)return it->second.talk;
-                if(it->second.talk && GetTickCount64()<=npc_prompt_until.load(std::memory_order_relaxed))return it->second.talk;
+                if(it->second.talk && GetTickCount64()<=npc_prompt_until.load(std::memory_order_relaxed))   // the latch's kind: Talk = Y, pickpocket/loot = the trigger
+                    return npc_prompt_trigger.load(std::memory_order_relaxed) && it->second.trigger?it->second.trigger:it->second.talk;
                 return it->second.replacement;
             }
         }
@@ -92,7 +93,7 @@ class GlyphSwap {
         {std::scoped_lock lock(map_mutex_,pending_mutex_);
             if(!enabled.load() || map_.find(view)!=map_.end()) return {};
             if(candidate && pending_count_==pending_.size()) return {}; // Retry the bind after capacity opens.
-            if(candidate) {map_.emplace(view,Entry{{},{},{},{},{},true});pending_[pending_count_++]=std::move(owned);++pending_readbacks;}
+            if(candidate) {map_.emplace(view,Entry{{},{},{},{},{},{},true});pending_[pending_count_++]=std::move(owned);++pending_readbacks;}
             else map_.emplace(view,Entry{});
         }
         return {};
@@ -131,15 +132,15 @@ class GlyphSwap {
 public:
     inline static std::atomic<bool> enabled{false};
     inline static std::atomic<bool> native_labels{false}; // outside gameplay and the wheel: A/B/X/Y act as themselves
-    inline static std::atomic<bool> talk_on_trigger{true}; // v963: the Talk prompt says Trig (feature off: Y, the old prompt)
     inline static std::atomic<bool> foresight{false}; // 2026-11-27: the DOTO Foresight spirit flies (foresight_glyph_label art)
     inline static std::atomic<bool> wheel_open{false}; // Quick Access Wheel held: bind wheel_glyph_label art
     using TalkPromptContext=bool (*)() noexcept;
     inline static std::atomic<TalkPromptContext> talk_prompt_context{};
     // v970: the prompt's button icon is bound by its own child, often not the prompt child the context callback sees, and
-    // the game can redraw the icon after our swap. A short latch keeps the X glyph at "Trig" for the whole prompt while an
+    // the game can redraw the icon after our swap. A short latch keeps the X glyph at "Y" for the whole prompt while an
     // NPC Talk/Pickpocket offer is live; the callback remains for other contexts.
     inline static std::atomic<std::uint64_t> npc_prompt_until{};
+    inline static std::atomic<bool> npc_prompt_trigger{};   // the latched offer is a pickpocket/loot (trigger), not Talk (Y)
     // Optional observer of every PS view bind (FSR upscale bookkeeping); called before the swap.
     inline static std::atomic<void (*)(ID3D11DeviceContext*,UINT,UINT,ID3D11ShaderResourceView* const*)> observer{};
     inline static std::atomic<Filter> filter{}; // v993 PS state census/elision on the final forwarded views
@@ -238,7 +239,7 @@ public:
         {std::unique_lock<std::shared_mutex> lock(map_mutex_);
             if(map_.size()>16384) for(auto it=map_.begin();it!=map_.end();) {
                 const auto& entry=it->second;
-                it=entry.pending || entry.replacement || entry.wheel || entry.talk || entry.foresight || entry.source?std::next(it):map_.erase(it);
+                it=entry.pending || entry.replacement || entry.wheel || entry.talk || entry.trigger || entry.foresight || entry.source?std::next(it):map_.erase(it);
             }
         }
         for(auto& job:jobs_) {
@@ -264,7 +265,7 @@ public:
                 const auto result=c->Map(job.staging.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped);
                 if(result==DXGI_ERROR_WAS_STILL_DRAWING) {++deferred;continue;}
                 if(SUCCEEDED(result)) {
-                    Ptr<ID3D11ShaderResourceView> replacement,wheel,talk,foresight_view;bool completion_failed=false;
+                    Ptr<ID3D11ShaderResourceView> replacement,wheel,talk,trigger,foresight_view;bool completion_failed=false;
                     const UINT row=((job.desc.Width+3)/4)*16,bh=(job.desc.Height+3)/4;
                     try {
                         if(!mapped.pData || mapped.RowPitch<row)throw std::runtime_error("Invalid glyph readback row");
@@ -294,13 +295,17 @@ public:
                                 if(SUCCEEDED(device->CreateTexture2D(&d,&fi,&fp))) device->CreateShaderResourceView(fp.Get(),&sd,&foresight_view);
                             }
                             if(std::strcmp(glyph->name,"X_XBOX")==0 || std::strcmp(glyph->name,"X_XBOX_s")==0) {
-                                // v963: Talk moved from Y/the grip's Use to the hand's trigger: the native Talk prompt's X glyph
-                                // paints "Trig" in it (the grip's own prompt stays "Grip").
-                                paint_quest_glyphs(rgba.data(),job.desc.Width,job.desc.Height,talk_on_trigger.load(std::memory_order_relaxed)?"Trig":"Y");
+                                // Talk is the left Y: the native Talk prompt's X glyph paints "Y" (the grip's own prompts stay "Grip").
+                                paint_quest_glyphs(rgba.data(),job.desc.Width,job.desc.Height,"Y");   // Talk is the left Y (user 2026-12-05, headset v1627); never the grip glyph
                                 const auto talk_blocks=encode_bc7_mode6(rgba.data(),job.desc.Width,job.desc.Height);
                                 D3D11_SUBRESOURCE_DATA talk_init{talk_blocks.data(),row,0};Ptr<ID3D11Texture2D> talk_painted;
                                 if(SUCCEEDED(device->CreateTexture2D(&d,&talk_init,&talk_painted)))
                                     device->CreateShaderResourceView(talk_painted.Get(),&sd,&talk);
+                                paint_quest_glyphs(rgba.data(),job.desc.Width,job.desc.Height,"Trig");   // pickpocket/loot offers: the trigger
+                                const auto trig_blocks=encode_bc7_mode6(rgba.data(),job.desc.Width,job.desc.Height);
+                                D3D11_SUBRESOURCE_DATA trig_init{trig_blocks.data(),row,0};Ptr<ID3D11Texture2D> trig_painted;
+                                if(SUCCEEDED(device->CreateTexture2D(&d,&trig_init,&trig_painted)))
+                                    device->CreateShaderResourceView(trig_painted.Get(),&sd,&trigger);
                             }
                             identified_mask|=1u<<static_cast<unsigned>(glyph-kXboxGlyphs);++identified;
                         }
@@ -308,7 +313,7 @@ public:
                     c->Unmap(job.staging.Get(),0);
                     {std::unique_lock<std::shared_mutex> lock(map_mutex_);
                         if(completion_failed) map_.erase(job.view.Get());
-                        else {auto& entry=map_[job.view.Get()];entry.pending=false;entry.replacement=std::move(replacement);entry.wheel=std::move(wheel);entry.talk=std::move(talk);entry.foresight=std::move(foresight_view);
+                        else {auto& entry=map_[job.view.Get()];entry.pending=false;entry.replacement=std::move(replacement);entry.wheel=std::move(wheel);entry.talk=std::move(talk);entry.trigger=std::move(trigger);entry.foresight=std::move(foresight_view);
                             if(entry.replacement)entry.source=job.view;}
 
                     }

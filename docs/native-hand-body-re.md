@@ -1199,3 +1199,314 @@ bytes: 0xc85dc0 48 89 6c 24 18 48 89 74 24 20 89 54 24 10 57 48
 * Run `tools/D2HandBodyQ.java` with one command file per batch, using the excerpt references above.
 * The `bytes:` lines come straight from the PE file (section table, then RVA to file offset).
   `python3 tests/hand_body_re_doc_check.py` re-reads them from the exe and fails on any difference.
+
+## Compound hand body (Bonelab feel, phase 1)
+
+Scope: one hknp dynamic body per hand with an `hknpCompoundShape` (palm box, four finger capsules, thumb capsule,
+forearm capsule; a held weapon's boxes added as children), driven by linear AND angular velocity. Static RE of the
+pinned build, with capstone and `pefile`. Excerpts: `hre.py dis(<rva>)` (scratch helper, the same method as above).
+Runtime checks still open are listed at the end of this section. Code: `src/hand_compound.hpp` (pure layouts, drive,
+filter), `src/hand_compound_native.hpp` (engine calls), knob `build/hand-body-compound`.
+
+Verdict: [V] for every layout and call below unless an item says [I].
+
+### 1. Feasibility
+
+[V] The engine builds compounds itself: `arkCpntRigidBody::CreatePhysics` 0x808ea0 builds two stack instances
+(ctor 0x806f70, setShape 0xc96b20), fills a cinfo with 0xc96dc0, allocates 0x100 bytes and runs the
+`hknpCompoundShape` ctor 0xc985b0 (0x8091b8 to 0x8092b6). The same pattern runs in mod memory. No blocker found.
+The fallbacks (several bodies joined by constraints, per-part kinematic bodies) are not needed.
+
+### 2. RTTI vtables (`.?AV<name>@@` -> COL -> vtable) [V]
+
+| Class | vtable | slot 0 |
+|---|---|---|
+| hknpCapsuleShape | 0x1ec1c98 | 0xc7e5c0 |
+| hknpBoxShape | 0x1ec1ba8 | 0xc7e580 |
+| hknpConvexPolytopeShape | 0x1ec1ab8 | |
+| hknpCompoundShape | 0x1ec1328 | 0xc7e250 |
+| hknpSphereShape | 0x1ec1e78 | |
+| hknpCompoundShapeBase | 0x1ec1228 | |
+| hknpBodyQualityLibrary | 0x1ec2560 | |
+
+Slot 0 of each is a two-instruction type getter (`lea rax, [rip+x]; ret`), not the destructor. `HandCompoundNative::verify`
+checks the three slot-0 values, so a vtable compare after each ctor means the class named here.
+
+### 3. Child shapes
+
+**Capsule, in place [V].** 0xcb4830 (RCX storage, RDX `const hkVector4* a`, R8 `const hkVector4* b`, XMM3
+`float radius`; x64 fastcall). It writes `+0x10 = 0x0001ffff` (memSize 0xffff, refcount 1) and `+0x20 = 0x00030000`
+(type 3 capsule). It sets the polytope vtable 0x1ec1ab8, then the capsule vtable 0x1ec1c98. It stores the 8 vertices
+at +0x50 and the endpoints at +0x70 and +0x80. No allocation. The size is 0x1b0, which is `calcSize` 0xcb16a0 for
+(8 vertices, 6 faces, 24 indices, header 0x90). The engine factory 0xccc6a0 allocates exactly that. The mod uses
+0x1c0 of mod memory per capsule and then writes memSize 0 at +0x10. Mass comes analytically from vtable slot +0xc8
+0xcb37b0.
+
+**Box, factory [V].** 0xca15b0 (RCX `const hkVector4 aabb[2]` (min, max), XMM1 `float convexRadius`, R8
+`const BuildConfig*`) returns the shape. The shape is allocated on the Havok heap: for a box,
+`calcSize(8, 6, 0x18, 0xb0) = 0x1d0`. It sets the polytope then box vtable 0x1ec1ba8. If `cfg+0x11` is set it builds
+the mass property through 0xc969b0. The engine's own call is at 0x7373c8: radius 0.01, `aabb = +-half`.
+
+BuildConfig ctor 0xca0d50 (RCX only) writes:
+
+| Offset | Value |
+|---|---|
+| +0x00 | float 0.01 |
+| +0x04 | byte 1 |
+| +0x08 | 0 |
+| +0x0c | -1.0 |
+| +0x10 | u16 0x101 (+0x11 = build mass properties) |
+| +0x14 | MassConfig {type 2, 1.5, -1000} |
+| +0x20 | pointer 0 |
+| +0x28 | 0xfc |
+| +0x2c | u16 0x100 |
+| +0x2e | byte 0 |
+
+So the config is at least 0x30 bytes; the mod keeps it in 0x40.
+
+The mod caches boxes by size for the whole process: 32 entries, each holding its one reference forever.
+
+**hkReferencedObject word +0x10 [V]** (the B11 rule): u16 memSize and u16 refcount. With memSize 0, every addRef and
+removeRef is a no-op, so a mod-memory shape is never freed by the engine.
+
+### 4. Instances and the compound
+
+**hknpShapeInstance, 0x80 bytes, 16-aligned [V].**
+
+The ctor 0x806f70 writes:
+
+* identity columns from 0x23ccdd0 (column 3 `(0,0,0,1)` from 0x23cce00);
+* scale `(1,1,1,1)` from 0x23ccc30 at +0x40;
+* shape 0 at +0x50 and u32 `0xffffffff` at +0x58;
+* `+0x0c = 0x3f000040`;
+* zero for the 0x1e bytes from +0x5c.
+
+setShape 0xc96b20 adds a reference to the new shape and removes one from the old. setTransform 0xc96b60 copies the
+four columns and then sets the column-0 w word:
+
+* `(old & 0xc0ffffff & ~6)`;
+* `| 2` when any of the translation x, y, z is not 0 (`cmpeqps`);
+* `| 4` when the rotation differs from the identity (0xae11a0 against 0x23ccdd0, eps 0.001 from 0x1ab3b04);
+* `| 0x3f000000`.
+
+The column-3 w word becomes `(old & 0xc0ffffff) | 0x3f000000`, which is 0x3f800000 for the identity. Instance flag
+0x40 means "counts for mass". +0x60 is 0 for a live instance and 0xff for a free one.
+
+`hand_compound::write_instance` writes exactly these bytes; `tests/hand_compound_check.cpp` checks them. It writes the
+pointer without a reference, because mod shapes have memSize 0. The compound's own copy (0xb9a10) adds a reference to
+each child; a factory box keeps it forever.
+
+**Cinfo 0xc96dc0 (cinfo, instances, count, massConfig) [V].** Size 0x28:
+
+| Offset | Field |
+|---|---|
+| +0x00 | instances |
+| +0x08 | count |
+| +0x0c | capacity 0 |
+| +0x10 | u8 mutable |
+| +0x11 | u8 that sets shape flag 0x8000 |
+| +0x18 | massConfig |
+| +0x20 | instance-id output (0: a temporary is used) |
+
+**Ctor 0xc985b0 (this, const cinfo*) [V].**
+
+1. Base 0xc98040(this, type 0xc, cinfo).
+2. vtable 0x1ec1328; +0xf0 = 0.
+3. 0x1232e80(this), which allocates a 0x40 object on the Havok heap.
+4. If count > 0: 0x1231530(this), the bounding volume.
+5. If cinfo +0x18 is set: 0xc969b0(this, massConfig), which calls vtable +0xc8 and then stores property key 0xf100 in
+   a heap container at shape +0x38.
+
+The base keeps the instance array at +0x80 (pointer), +0x88 (count) and +0x8c (capacity), all on the Havok heap. The
+object is 0x100 bytes: the engine allocates 0x100 at 0x80924d and 0x16f51b. The mod builds it in mod memory, reads
+back the vtable and the count at +0x88, and then writes memSize 0.
+
+[I] Leak: the destructor was not located (slot 0 0xc7e250 is the type getter). Overwriting a compound without it
+leaks its heap arrays, about 0x40 + n*0x80 bytes, once per held-item change.
+
+**Mass [V].**
+
+* hknpMassConfig is {u32 type, float inertiaFactor, float massOrNegativeDensity}.
+* Compound slot +0xc8 is 0xc97760.
+  * Type 0 uses the base 0xc96ab0, an AABB box approximation.
+  * Type 1 or 2 sums every live instance with flag 0x40. Each child uses its 0xf100 property or its own slot +0xc8.
+    The volumes are weighted (factor = mass / total volume when the value is positive, otherwise -density), scaled
+    by 0xc29270 and combined by 0xc2bd80.
+* The mod passes {2, 1.5, 1.8 kg}, the type the box BuildConfig uses.
+* createBody's mass lookup 0xcaf5c0 takes the body's mass distribution, else the shape's 0xf100 property, else
+  {0, 1.5, -1000} through slot +0xc8. It then rescales to the cinfo mass at +0x70.
+
+[I] After setBodyShape, the body keeps its createBody mass. 0xcaedc0 stores a per-body mass at create
+(world +0x38, 8 bytes per body), and 0xcaefc0 reads it back. So a held weapon changes the inertia distribution, not the
+total mass. The servo's `held_kg` still models the load.
+
+### 5. The body
+
+**createBody cinfo.** The B11 recipe, plus these fields [V], read by body init 0xca6810 and by 0xcaf730:
+
+* +0x40: orientation quaternion (x, y, z, w). 0xaa0390 converts it into the record's rotation.
+* +0x16: u8 quality. 0xca6810 stores it at record +0x69; 0xcaf730 maps 0xff to 3 for a dynamic body.
+* +0x10: filter word.
+* +0x70: mass.
+
+**setBodyShape [V].** 0xc874e0(world, handle, shape), also queued command record 0x16. In order:
+
+1. If `flags & 9 == 0`, activation 0xc91230(world, id, 0).
+2. Add a reference to the old shape and unsubscribe its mutation signal.
+3. 0xca6910 sets the shape, then subscribes the new shape's signal.
+4. 0xc87dc0 rebuilds the collision caches.
+5. With a motion, 0xca6c20 and 0xc88dd0 update it; otherwise 0xc88590.
+6. Signals, then remove the reference to the old shape.
+
+It does not rebuild mass. The mod calls rebuildMotionMassProperties 0xc90a90(world, motionId) next. motionId is the
+u32 at record +0x40; 0xc90a90 indexes `world+0x120` with stride 0x80 (record 0x39 is the queued form). For a motion
+with a single body, 0xc90a90 calls the mass getter 0xcaefc0, then a body QsTransform from the record (0xaea690),
+then 0xca6f60.
+
+**hknpMotion frame [V]** (0xca6f60 motion setFromMassProperties):
+
+* +0x00 world centre of mass: 0xaa0990, the transform applied to the local centre of mass.
+* +0x10 orientation: the body rotation times the principal axes (mass properties +0x30). This is NOT the body
+  rotation.
+* +0x20: four hkHalf (inverse inertia x, y, z, inverse mass).
+
+The body's own frame is the record's columns (+0x00, +0x10, +0x20) and its translation (+0x30).
+
+**Angular velocity [V].** setBodyVelocity 0xc85dc0(world, id, `const hkVector4* linear`, `const hkVector4* angular`,
+0) applies only to dynamic bodies (flags & 2).
+
+* It compares the new values with motion +0x40 and with `rotate(q, motion+0x50)`.
+* It wakes the body through 0xc91230 when needed.
+* It stores motion +0x40 = linear, the centre-of-mass velocity in world space.
+* It stores motion +0x50 = `rotate(conj(q @ motion+0x10), angular)`.
+
+So the angular input is in WORLD space, and +0x50 holds it in the motion's LOCAL frame. Records 0x9 (velocity) and
+0xb (0xc85c00, angular only) are the queued forms.
+
+Consequence [V]: `native_motion_raw` returns +0x50 as if it were world spin. That is correct only for an identity
+motion orientation. The compound read-back rotates it by +0x10. The sphere path is unchanged and still reads it raw.
+
+**Body quality [V for the table, I for the flag names].**
+
+* Library ctor 0xcc8330: 32 entries of 0x28 at +0x20 (+0x18 priority, +0x1c supported flags, +0x20 requested flags,
+  +0x24 threshold). The world allocates 0x520 bytes for it at world +0x998.
+* The presets 0xcc8390, in the reflected enum order at 0x1eb05f0, request these flags:
+  * DYNAMIC (3): 0x00020800 | (0x80 or 0x00020008);
+  * CRITICAL (7): 0x00010040 (| 0x82 by an option), threshold 0.01;
+  * GRENADE (10): 0x00010180;
+  * PROJECTILE (11): 0x00010102;
+  * DEBRIS (1): 0x00025808.
+* [I] The flag names, from the reflected list at 0x1eb3830 and consistent with every preset:
+  * 1<<17 USE_DISCRETE_AABB_EXPANSION, which DYNAMIC has and CRITICAL, GRENADE and PROJECTILE lack;
+  * 1<<16 CLIP_ANGULAR_VELOCITY;
+  * 1<<6 USE_HIGHER_QUALITY_CONTACT_SOLVING.
+
+  So the R1 sphere (quality 3) has no continuous collision. The compound defaults to CRITICAL (7). The knob file's
+  content may name another quality from 0 to 11.
+
+### 6. Hand against hand
+
+[V] Mutual layer test 0x992c0, then 0x93a40:
+
+* The pair is disabled only when the pair hash 0x93b00 lists it.
+* For equal owners (ud+8) it asks the userdata vtable +0x20 for a matrix. The base vtable returns 0, which means
+  "not disabled".
+
+So both hands, which share owner (a), collide when their words pass the layer test. Both are on DEBRIS (4), so
+DEBRIS must be in both masks: word `0x000887e4` (`hand_filter_word(true)`, `hand_compound::pair_filter`). The layer
+table row at 0x1c764d0 for layer 4 lists DEBRIS, and no player layer (6, 7, 8, 18) lists DEBRIS.
+
+During a coupled hold, the B16 keeper's stripped word drops bit 4. The held DEBRIS object stays out of the hand, and
+for that time the two hands do not meet either (`compound_word_for`). Hand-to-hand contacts are not countable without
+a contact-event hook, which the mod does not install. The status says `hand_hand_contacts: null`.
+
+### 7. What only the game can confirm (coordinator, with the user's go-ahead)
+
+1. A compound body is created and settles. With `build/hand-body` and `build/hand-body-compound` present, the
+   `hand_body.compound.native` status shows creates 2, compound_builds 2, capsules 10 and boxes 1, with no
+   build_failures. Record +0x60 is the compound (vtable 0x1ec1328) and record +0x69 is 7.
+2. Live read of motion +0x00 against record +0x30 plus the rotated local centre of mass, and of +0x10 against the
+   record columns times the principal axes. This confirms that the compound read-back's spin is right.
+3. `angle_rad` goes to below 0.02 within 0.5 s after a wrist turn, and `angular_writes` grows. No wild_motion.
+4. The hands touch. Watch both bodies' velocities when the palms are pushed together; they must not pass through.
+5. `HandBodyRuntime::set_held` with a weapon's boxes: set_shapes grows, the body stays, no fault, and
+   mass_rebuild_skipped stays 0.
+6. Fast swing into a thin wall at quality 7 against quality 3 (knob content `3`): the hand must not tunnel at 7.
+7. G2 with DEBRIS in the mask: no owner-(a) wake and no broadphase exit (the existing g2_events counter stays 0).
+8. Live quality-flag mapping: read the 32 entries at world +0x998 +0x20 and compare entry 7 and entry 3 with section 5.
+9. Havok heap growth per held-item change (a leak of 0x40 + n*0x80 bytes is expected).
+
+<!-- PINS -->
+**Pins.** The first 16 file bytes at every RVA cited in this section (`.text` unless marked).
+
+```
+bytes: 0x93a40 48 89 5c 24 10 57 48 83 ec 20 49 8b f8 45 8b 40
+bytes: 0x93b00 44 8b ca 8b c2 41 8b d0 81 e2 ff ff ff 00 41 81
+bytes: 0x992c0 48 89 5c 24 10 48 89 6c 24 18 57 41 56 41 57 48
+bytes: 0xb9a10 48 89 5c 24 08 57 48 83 ec 20 0f 28 02 0f 28 4a
+bytes: 0x16f51b ba 00 01 00 00 ff 50 08 48 89 45 77 48 85 c0 74
+bytes: 0x7373c8 e8 e3 a1 56 00 4c 8b f0 48 8b 3d b9 de 26 03 48
+bytes: 0x806f70 48 89 4c 24 08 53 48 83 ec 30 48 c7 44 24 20 fe
+bytes: 0x808ea0 48 8b c4 55 53 56 57 41 54 41 55 41 56 41 57 48
+bytes: 0x8091b8 48 8d 35 21 2b 88 ff 48 89 74 24 20 4c 8d 0d a5
+bytes: 0x80924d 48 8b 01 ba 00 01 00 00 ff 50 08 48 89 85 58 02
+bytes: 0x8092b6 e8 a1 42 9a 00 48 8b 7c 24 30 44 0f b6 b5 50 02
+bytes: 0xaa0390 48 83 ec 18 0f 28 15 85 42 3e 01 0f 29 34 24 0f
+bytes: 0xaa0990 48 83 ec 18 0f 28 12 41 0f 28 20 0f 29 34 24 0f
+bytes: 0xae11a0 0f 28 15 39 2e 3a 01 0f 28 42 10 f3 41 0f 10 20
+bytes: 0xaea690 40 53 48 83 ec 10 f3 0f 10 1a f3 0f 10 52 14 f3
+bytes: 0xc29270 48 83 ec 38 f3 0f 10 01 0f c6 c0 00 0f 59 02 48
+bytes: 0xc2bd80 40 56 57 41 56 48 81 ec 90 00 00 00 44 8b 4a 08
+bytes: 0xc7e250 48 8d 05 09 66 76 01 c3 cc cc cc cc cc cc cc cc
+bytes: 0xc7e580 48 8d 05 f9 7b 76 01 c3 cc cc cc cc cc cc cc cc
+bytes: 0xc7e5c0 48 8d 05 49 81 76 01 c3 cc cc cc cc cc cc cc cc
+bytes: 0xc85c00 48 89 5c 24 18 89 54 24 10 57 48 83 ec 40 44 8b
+bytes: 0xc85dc0 48 89 6c 24 18 48 89 74 24 20 89 54 24 10 57 48
+bytes: 0xc874e0 48 89 5c 24 18 48 89 74 24 20 89 54 24 10 57 48
+bytes: 0xc87dc0 89 54 24 10 4c 8b dc 55 57 48 81 ec 68 08 00 00
+bytes: 0xc88590 89 54 24 10 4c 8b dc 55 56 41 55 49 8d 6b 88 48
+bytes: 0xc88dd0 48 89 5c 24 18 89 54 24 10 55 56 57 41 54 41 55
+bytes: 0xc90a90 4c 8b dc 55 57 41 56 41 57 49 8d ab 78 fd ff ff
+bytes: 0xc91230 48 89 5c 24 18 48 89 74 24 20 89 54 24 10 55 48
+bytes: 0xc969b0 40 53 48 83 ec 60 48 8b 01 4c 8d 44 24 20 48 8b
+bytes: 0xc96ab0 48 89 5c 24 10 57 48 83 ec 40 48 8b 01 49 8b d8
+bytes: 0xc96b20 48 89 5c 24 08 57 48 83 ec 20 48 8b da 48 8b f9
+bytes: 0xc96b60 48 89 5c 24 10 48 89 74 24 18 57 48 83 ec 20 0f
+bytes: 0xc96dc0 33 c0 48 89 11 44 89 41 08 89 41 0c 66 89 41 10
+bytes: 0xc97760 4c 8b dc 55 41 54 41 55 41 57 49 8d 6b b8 48 81
+bytes: 0xc98040 48 89 5c 24 20 56 57 41 54 41 56 41 57 48 83 ec
+bytes: 0xc985b0 48 89 5c 24 08 57 48 83 ec 20 48 8b fa 4c 8b c2
+bytes: 0xca0d50 c7 41 1c 00 00 7a c4 c7 41 18 00 00 c0 3f c7 41
+bytes: 0xca15b0 48 8b c4 55 53 48 8d 68 88 48 81 ec 68 01 00 00
+bytes: 0xca6810 48 89 5c 24 08 57 48 83 ec 60 48 c7 41 58 00 00
+bytes: 0xca6910 48 89 5c 24 08 57 48 83 ec 20 80 3d 90 76 74 01
+bytes: 0xca6c20 48 89 5c 24 10 57 48 83 ec 50 44 0f b6 81 83 00
+bytes: 0xca6f60 48 89 5c 24 08 48 89 74 24 10 57 48 83 ec 30 49
+bytes: 0xcaedc0 89 54 24 10 57 48 83 ec 40 8b c2 0f 29 74 24 30
+bytes: 0xcaefc0 48 89 5c 24 10 48 89 74 24 18 57 48 83 ec 40 44
+bytes: 0xcaf5c0 48 89 5c 24 08 57 48 83 ec 50 0f 29 74 24 40 0f
+bytes: 0xcaf730 44 89 44 24 18 53 56 57 48 83 ec 30 41 8b c0 48
+bytes: 0xcb16a0 c1 e1 04 8b c2 c1 e0 04 83 c1 0f 83 c0 0f 83 e1
+bytes: 0xcb37b0 48 89 5c 24 10 48 89 74 24 18 57 48 83 ec 30 f3
+bytes: 0xcb4830 48 8b c4 48 89 58 08 48 89 68 10 f3 0f 11 58 20
+bytes: 0xcc8330 48 89 5c 24 08 48 89 74 24 10 57 48 83 ec 20 48
+bytes: 0xcc8390 48 89 5c 24 08 48 89 6c 24 10 48 89 74 24 18 48
+bytes: 0xccc6a0 48 8b c4 48 89 58 10 48 89 68 18 56 57 41 56 48
+bytes: 0x1231530 40 55 53 41 56 48 8d ac 24 00 fa ff ff 48 81 ec
+bytes: 0x1232e80 40 55 53 41 55 41 56 41 57 48 8d 6c 24 c9 48 81
+bytes: 0x1ab3b04 6f 12 83 3a 00 00 00 3b cd cc cc 3d 00 00 00 3e  (.rdata)
+bytes: 0x1c764d0 78 47 2e 00 78 4f 3e 00 38 48 1e 00 7f 4d 5f 00  (.rdata)
+bytes: 0x1eb05f0 28 00 20 00 00 00 00 00 e0 43 3e 42 01 00 00 00  (.rdata)
+bytes: 0x1eb3830 d0 db eb 41 01 00 00 00 e8 db eb 41 01 00 00 00  (.rdata)
+bytes: 0x1ec1228 c0 e1 c7 40 01 00 00 00 50 0b c8 40 01 00 00 00  (.rdata)
+bytes: 0x1ec1328 50 e2 c7 40 01 00 00 00 e0 0a c8 40 01 00 00 00  (.rdata)
+bytes: 0x1ec1ab8 40 e5 c7 40 01 00 00 00 a0 1b c8 40 01 00 00 00  (.rdata)
+bytes: 0x1ec1ba8 80 e5 c7 40 01 00 00 00 70 07 c8 40 01 00 00 00  (.rdata)
+bytes: 0x1ec1c98 c0 e5 c7 40 01 00 00 00 f0 08 c8 40 01 00 00 00  (.rdata)
+bytes: 0x1ec1e78 40 e6 c7 40 01 00 00 00 e0 0c c8 40 01 00 00 00  (.rdata)
+bytes: 0x1ec2560 90 e8 c7 40 01 00 00 00 c0 06 c8 40 01 00 00 00  (.rdata)
+bytes: 0x23ccc30 00 00 80 3f 00 00 80 3f 00 00 80 3f 00 00 80 3f  (.data)
+bytes: 0x23ccdd0 00 00 80 3f 00 00 00 00 00 00 00 00 00 00 00 00  (.data)
+bytes: 0x23cce00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 80 3f  (.data)
+```
+<!-- /PINS -->

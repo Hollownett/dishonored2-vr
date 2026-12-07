@@ -26,7 +26,7 @@ using Microsoft::WRL::ComPtr;
 struct Space {int hand=-1,kind=-1;};
 struct Chain {
     std::array<ComPtr<ID3D11Texture2D>,3> textures;
-    unsigned next{},current{};
+    unsigned next{},current{},shown{};
     bool acquired{},ready{},released{};
     XrSwapchainCreateInfo info{};
 };
@@ -57,6 +57,9 @@ struct Summary {
     std::array<ComPtr<ID3D11Texture2D>,2> images;
 };
 inline Control control;
+// 2026-12-05 (step 2): OpenXR's xrEndFrame shows the most recently RELEASED image of a swapchain even with a later one acquired (the queued real
+// frame ends after the generated frame's images were acquired). Off: the older rule (an acquired image is not shown), for every other test.
+inline bool keep_last_released=false;
 inline Summary summary;
 inline ComPtr<ID3D11Device> device;
 inline LUID luid{};
@@ -260,7 +263,7 @@ inline XrResult XRAPI_CALL chain_images(XrSwapchain chain,uint32_t capacity,uint
 }
 inline XrResult XRAPI_CALL acquire(XrSwapchain chain,const XrSwapchainImageAcquireInfo*,uint32_t* index) {
     const auto at=chains.find(chain);if(at==chains.end()) return XR_ERROR_HANDLE_INVALID;
-    auto& c=*at->second;if(c.acquired) return invalid();c.acquired=true;c.ready=false;c.released=false;c.current=c.next++%3;*index=c.current;return XR_SUCCESS;
+    auto& c=*at->second;if(c.acquired) return invalid();c.acquired=true;c.ready=false;if(!keep_last_released) c.released=false;c.current=c.next++%3;*index=c.current;return XR_SUCCESS;
 }
 inline XrResult XRAPI_CALL wait_image(XrSwapchain chain,const XrSwapchainImageWaitInfo*) {
     const auto at=chains.find(chain);if(at==chains.end()) return XR_ERROR_HANDLE_INVALID;
@@ -268,14 +271,14 @@ inline XrResult XRAPI_CALL wait_image(XrSwapchain chain,const XrSwapchainImageWa
 }
 inline XrResult XRAPI_CALL release(XrSwapchain chain,const XrSwapchainImageReleaseInfo*) {
     const auto at=chains.find(chain);if(at==chains.end()) return XR_ERROR_HANDLE_INVALID;
-    auto& c=*at->second;if(!c.acquired || !c.ready) return invalid();c.acquired=false;c.ready=false;c.released=true;return XR_SUCCESS;
+    auto& c=*at->second;if(!c.acquired || !c.ready) return invalid();c.acquired=false;c.ready=false;c.released=true;c.shown=c.current;return XR_SUCCESS;
 }
 inline bool image(const XrSwapchainSubImage& sub,unsigned side) {
     const auto at=chains.find(sub.swapchain);if(at==chains.end() || !at->second->released) return false;
     const auto& c=*at->second;const auto& r=sub.imageRect;
     if(r.offset.x<0 || r.offset.y<0 || r.extent.width<=0 || r.extent.height<=0 ||
        r.offset.x+r.extent.width>static_cast<int>(c.info.width) || r.offset.y+r.extent.height>static_cast<int>(c.info.height)) return false;
-    if(side<2) summary.images[side]=c.textures[c.current];return true;
+    if(side<2) summary.images[side]=c.textures[keep_last_released?c.shown:c.current];return true;
 }
 // SteamVR rejects frames whose quad/cylinder shows less than its whole swapchain.
 inline bool full_extent(const XrSwapchainSubImage& sub) {

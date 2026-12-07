@@ -52,6 +52,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -84,8 +85,26 @@ public:
     // the velocity writes the weapon made. A weapon has no cast hold-off of its own beyond its world sweep, so it has no lag, no heat, no meet.
     // Per kind too (0 the ranged weapon, 1 the blade): a run where the sword shoves and the gun does not has to say so, not average it away.
     std::atomic<std::uint64_t> weapon_publishes{},weapon_touches{},weapon_pushes{};
+    std::atomic<std::uint64_t> weapon_surface_solves{};   // weapon contacts solved on the game mesh's surface (weapon_body.hpp), not the beads
+    inline static std::atomic<bool> real_weapon_surface{true};   // build/no-weapon-surface: the beads again
+    std::array<std::vector<ContactSphere>,2> surface_points{};   // physics thread only (service)
+    // 2026-12-05 (user, v1639: "the sword tip and blade go through the objects"): the swept contact (weapon_body.hpp weapon_swept_contact). Per side, the
+    // surface at the pose the service last saw (surface_prev) and when it was published; a new pose is swept from it once, in the service that first sees it.
+    // build/no-weapon-sweep: the current pose alone (v1639). Physics thread only.
+    inline static std::atomic<bool> swept_weapon{true};
+    std::array<std::vector<ContactSphere>,2> surface_prev{};std::array<double,2> surface_stamp{-1.,-1.},surface_dt{};
+    std::array<const float (*)[3],2> surface_src{};std::array<std::uint64_t,2> surface_new_service{};
+    std::vector<ContactSphere> sweep_near_;std::vector<unsigned> sweep_index_;
+    // swept solves (a previous pose to sweep from), touches found before the current pose (the sweep caught what the end pose had passed), and the
+    // weapon solve's cost (us total, worst)
+    std::atomic<std::uint64_t> weapon_swept{},weapon_swept_early{},weapon_solve_us{},weapon_solve_max_us{};
     std::array<std::atomic<std::uint64_t>,2> weapon_publishes_kind{},weapon_touches_kind{},weapon_pushes_kind{};
     std::atomic<std::uint64_t> ragdoll_chooses{}; // 17-body searches for a guard's nearest limb
+    // 2026-12-05 (user, v1627: "hand and weapons don't push the bodies"): where a body's limb drops out, per service and hand:
+    // [0] limb in the solve, [1] palm within hand_span, [2] lag reject, [3] hand slower than still_speed, [4] touching, [5] write,
+    // [6] weapon in reach, [7] weapon touching, [8] no limb (awake/carried/no body), [9] blocked (lockout), [10] keep-out, [11] too heavy
+    std::array<std::atomic<std::uint64_t>,12> guard_why{};
+    std::atomic<std::uint64_t> guard_min_mm{~0ull};   // nearest palm-to-limb box distance seen (mm)
     std::atomic<std::uint64_t> keepouts{}; // loose props skipped because they touch the player's body or lie under it (set_player)
     std::array<std::atomic<std::uint64_t>,2> capped_writes{}; // per side: velocity writes the mass-aware cap bound for that hand (push_force_n * dt / mass, C5)
     // The engine's time factor for pushes (C13): not read from the engine in phase 1 (its source is unverified, research open item 8), always 1.
@@ -103,6 +122,12 @@ public:
     bool inline_discovery=true; // true: the registry scan runs inside service() (the unit tests); false: discover() runs it (native_grab.hpp)
     static constexpr std::uint64_t latch_services=150; // ~2 s of services with no discover() call at all: nobody calls it, the service scans after all
     HandContactConfig config{};
+    // The empty hands and the forearms push as kinematic bodies (HandContactConfig::kinematic; user v1639: "it pushes very lightly"); weapons keep
+    // `config` as it is. build/soft-hand-contact: false, the soft model and no forearms (dxgi_probe.cpp).
+    bool kinematic_hands=true;
+    // forearm contacts and writes; kept_away: writes not made because they would have pushed a prop beside the player toward him (keep-away)
+    std::atomic<std::uint64_t> forearm_touches{},forearm_pushes{},kept_away{};
+    bool hull_contact=true; // a prop with a real hull is touched at that hull, not at the cylinder/box fitted to its render bounds (hull_contact.hpp; build/no-hull-contact)
     std::int64_t scan_limit_us=40,service_limit_us=90; // a service stops scanning after 40 us and handling bodies after 90 us (the next service resumes)
     bool wanted() const {return wanted_.load(std::memory_order_relaxed);} // an open empty hand is published: the callback has work
     struct NoCpu {double operator()() const {return 0;}}; // the thread's CPU time in microseconds (monotonic; 0: not measured)
@@ -111,6 +136,7 @@ public:
     // its feet, and the player sees a launch (sim v509 s2a: the camera hopped 1.5 m before any push; no write of the contact explains it, but none may shove what the player stands on).
     // Props the game carries or has attached to the player are refused by native_rigid_body already. Without a position (a unit test) nothing is kept out.
     static constexpr double player_radius=.40,player_below=2.2,player_above=.3;
+    static constexpr double limb_lag_m=.05;   // a palm this near a corpse limb's box is held there by that limb (lag trusted)
     // Render thread, every frame: the player carries a body natively (shoulder carry, CarryCorpse). While it is fresh no guard is pushed: the carry
     // owns the corpse, velocity writes would fight it.
     void set_carrying_body(bool carrying) {carry_until_.store(carrying?seconds()+.25:0.,std::memory_order_relaxed);} // one atomic: the gate holds until this time
@@ -261,20 +287,28 @@ public:
     // active: an empty open hand in gameplay. drawn: the pose the hand is drawn at (collision may have moved it); raw: the tracked
     // pose (its velocity drives the push). The motion is tracked even while inactive, so a hand opening on a prop already has it.
     // held_by: the entity the world cast last held this hand at (0: none); the drawn hand is back from the tracked one by its shift.
-    void publish(unsigned side,bool active,const WorldTrackedPose& drawn,const WorldTrackedPose& raw,const std::array<float,5>& curl,std::uintptr_t held_by=0,Vec3 palm_offset={},const HandJointTurns* turns=nullptr) {
+    void publish(unsigned side,bool active,const WorldTrackedPose& drawn,const WorldTrackedPose& raw,const std::array<float,5>& curl,std::uintptr_t held_by=0,Vec3 palm_offset={},const HandJointTurns* turns=nullptr,bool fist=false,
+            const std::array<Vec3,2>* forearm=nullptr) {   // forearm: the drawn wrist and elbow (nullptr: no solid forearm this frame)
         if(side>1) return;
         const double now=seconds();++publishes;drain_log(now);
         std::lock_guard<std::mutex> l(mutex_);auto& lane=lanes_[side];
         bool turns_valid=true;
         if(turns)for(const auto& finger:turns->joints)for(const auto turn:finger)turns_valid=turns_valid && std::isfinite(turn);
-        if(!turns_valid || !grab_pose_valid(drawn) || !finite(raw.position) || !finite(palm_offset) || length(palm_offset)>.5) {lane.active=false;lane.motion.reset();++lane.serial;refresh();return;}
+        if(!turns_valid || !grab_pose_valid(drawn) || !finite(raw.position) || !finite(palm_offset) || length(palm_offset)>.5) {lane.active=false;lane.motion.reset();arms_[side]={};++lane.serial;refresh();return;}
         lane.motion.sample(raw.position,now);
+        {   auto& arm=arms_[side];   // the forearm's spheres and its middle's velocity (a 10-50 cm wrist-elbow segment, else none)
+            const double span=forearm && finite((*forearm)[0]) && finite((*forearm)[1])?length((*forearm)[1]-(*forearm)[0]):0.;
+            arm.active=span>.1 && span<.5;
+            // ponytail: one velocity for the whole forearm (its middle's); a forearm swung about the elbow pushes at its middle's speed. Per-sphere velocities if that reads weak.
+            if(arm.active) {arm.motion.sample(((*forearm)[0]+(*forearm)[1])*.5,now);arm.proxies=forearm_proxies((*forearm)[0],(*forearm)[1]);arm.velocity=arm.motion.velocity();arm.stamp=now;}
+            else arm.motion.reset();
+        }
         lane.active=active && lane.geometry;
-        if(lane.active) {auto palm=drawn;palm.position=palm.position+palm_offset;lane.proxies=turns?hand_proxies(*lane.geometry,palm,*turns):hand_proxies(*lane.geometry,palm,curl);lane.velocity=lane.motion.velocity();lane.lag=raw.position-drawn.position;lane.held_by=held_by;lane.stamp=now;}
+        if(lane.active) {auto palm=drawn;palm.position=palm.position+palm_offset;lane.proxies=turns?hand_proxies(*lane.geometry,palm,*turns):hand_proxies(*lane.geometry,palm,curl);lane.velocity=lane.motion.velocity();lane.lag=raw.position-drawn.position;lane.held_by=held_by;lane.fist=fist;lane.stamp=now;}
         ++lane.serial;refresh();
     }
     void release(unsigned side) {if(side>1) return;drain_log(seconds());std::lock_guard<std::mutex> l(mutex_);lanes_[side].active=false;lanes_[side].motion.reset();
-        lanes_[side].weapon=false;lanes_[side].weapon_motion.reset();++lanes_[side].serial;refresh();}
+        lanes_[side].weapon=false;lanes_[side].weapon_motion.reset();arms_[side]={};++lanes_[side].serial;refresh();}
     void clear() {release(0);release(1);}
     // Render thread, per frame: the drawn weapon's body (weapon_body.hpp). `body` is posed at the pose the weapon is drawn at (the hand
     // clamp's and the weapon sweep's grip), and its motion is sampled at WeaponBody::sample. blade: the sword (for the per-kind counters).
@@ -290,8 +324,37 @@ public:
         if(!usable) {const bool was=lane.weapon;lane.weapon=false;lane.weapon_motion.reset();if(was) {++lane.serial;refresh();}return;}
         lane.weapon_motion.sample(body.sample,now);
         lane.weapon_proxies=body.proxies;lane.weapon_count=body.count;lane.weapon_velocity=lane.weapon_motion.velocity();
+        lane.surface=real_weapon_surface.load(std::memory_order_relaxed)?body.surface:nullptr;lane.surface_n=body.surface_n;lane.surface_frame=body.frame;lane.surface_scale=body.scale;lane.surface_reversed=body.reversed;lane.surface_owner=body.surface_owner;
         lane.weapon=true;lane.weapon_blade=blade;lane.weapon_rigid=rigid;lane.weapon_stamp=now;
         ++lane.serial;refresh();
+    }
+
+    // Render thread: the contact pushes this entity now (light, loose, not pinned: the service's last list, fresh). 2026-12-05 (user, v1639: "the
+    // barrel doesn't move anything"): the weapon sweep (WeaponCollision, dxgi_probe.cpp) held the drawn weapon off such a prop by its segment radius
+    // plus a 1 cm skin, so the weapon's real surface never met it; the sweep passes through what this says the contact pushes, as the hand clamp
+    // does for the hands (meet). A pinned prop is not on the list: it still stops the weapon.
+    // H4 2026-12-05 (weapon_heft.hpp): the prop the drawn weapon's body touched deepest in the service's last pass, per side (the weapon branch below):
+    // its mass, the way out (HandContact::normal, prop -> weapon) and whether it is blocked. Empty (entity 0): touching nothing, or the list is stale.
+    struct WeaponTouch {std::uintptr_t entity{};Vec3 normal{};double mass{},depth{};bool blocked{};};
+    // ... and whether an entity is a light loose prop in reach (the service's `loose` list, fresh), pinned or not: the weapon sweep passes into it.
+    bool loose_entity(std::uintptr_t entity) {
+        if(!entity) return false;
+        std::lock_guard<std::mutex> l(meet_mutex_);
+        if(seconds()-meet_.stamp>meet_stale) return false;
+        for(unsigned i=0;i<std::min<unsigned>(meet_.loose_count,static_cast<unsigned>(meet_.loose.size()));++i) if(meet_.loose[i]==entity) return true;
+        return false;
+    }
+    WeaponTouch weapon_touch(unsigned side) {
+        std::lock_guard<std::mutex> l(meet_mutex_);
+        if(side>1 || seconds()-meet_.stamp>meet_stale) return {};
+        return meet_.weapon_touch[side];
+    }
+    bool pushes_entity(std::uintptr_t entity) {
+        if(!entity) return false;
+        std::lock_guard<std::mutex> l(meet_mutex_);
+        if(seconds()-meet_.stamp>meet_stale) return false;
+        for(unsigned i=0;i<std::min<unsigned>(meet_.count,static_cast<unsigned>(meet_.pushable.size()));++i) if(meet_.pushable[i]==entity) return true;
+        return false;
     }
 
     // Physics thread, from the dispatcher callback. `world` is the dispatcher's own; `held` are the entities a hand holds
@@ -301,6 +364,7 @@ public:
             const std::array<std::uintptr_t,2>& held,Write&& write,Cpu cpu=Cpu{}) {
         std::array<Hand,2> hands{};const double now=seconds();std::optional<Vec3> player;
         snapshot(hands,now,true,&player);
+        std::array<Arm,2> arms{};if(kinematic_hands) snapshot_arms(arms,now);
         if(!inline_discovery && !latched_.load(std::memory_order_relaxed) && services.load()>=latch_services && discoveries.load()==0) latched_=true;
         bool starved=false; // latched, but discover() held the slot tables
         bool scan_here=inline_discovery || latched_.load(std::memory_order_relaxed);
@@ -308,7 +372,7 @@ public:
         // the end of the service; a service that finds discover() mid-scan skips its own scan this time and handles what it was handed.
         ScanTurn scan_turn(scanning_,scan_here);
         if(scan_here && !scan_turn.owned()) {scan_here=false;starved=true;}   // discover() is mid-scan: try again at the very next service (discover() returns for good once latched)
-        if(!hands[0].pushing() && !hands[1].pushing()) {
+        if(!hands[0].pushing() && !hands[1].pushing() && !arms[0].active && !arms[1].active) {
             near_.clear();seen_={};
             std::unique_lock<std::mutex> lock(meet_mutex_,std::try_to_lock);if(lock.owns_lock()) meet_.stamp=0; // nothing is met any more (meet() also checks the lane)
             return;
@@ -341,7 +405,7 @@ public:
         std::chrono::steady_clock::duration body_time{},math_time{};
         unsigned writes=0,fulls=0;std::uint64_t write_peak=0;
         std::array<MetBody,8> met_bodies{};unsigned met_count=0;
-        std::array<std::uintptr_t,8> pushable{};unsigned pushables=0;std::array<std::uintptr_t,ClampInput::loose_capacity> loose{};unsigned looses=0;std::array<Vec3,2> outward{};std::array<std::uintptr_t,2> outward_entity{}; // what meet() is told
+        std::array<std::uintptr_t,8> pushable{};unsigned pushables=0;std::array<std::uintptr_t,ClampInput::loose_capacity> loose{};unsigned looses=0;std::array<WeaponTouch,2> weapon_touch{};std::array<Vec3,2> outward{};std::array<std::uintptr_t,2> outward_entity{}; // what meet() is told
         std::array<bool,2> lag_owned{}; // the entity the cast holds a hand at (or the hand meets) is a prop of ours: that hand's lag is trusted for every prop
         for(unsigned side=0;side<2;++side) lag_owned[side]=hands[side].active && hands[side].held_by && std::any_of(near_.begin(),near_.end(),[&](const Near& n){return n.entity==hands[side].held_by;});
         for(auto it=near_.begin();it!=near_.end();) {
@@ -405,7 +469,7 @@ public:
                 }
                 if(choose) n.rechoose_after=now_ms+rechoose_ms;
                 const auto motion=body?native_motion(scan,*body):std::nullopt;
-                if(!body || !body->bounds || body->world!=world) {n.ignore_until=now_ms+guard_ignore_ms;n.body.reset();n.in_reach=false;body_time+=std::chrono::steady_clock::now()-t0;continue;} // awake, carried, gone or not a body
+                if(!body || !body->bounds || body->world!=world) {++guard_why[8];n.ignore_until=now_ms+guard_ignore_ms;n.body.reset();n.in_reach=false;body_time+=std::chrono::steady_clock::now()-t0;continue;} // awake, carried, gone or not a body
                 if(!motion) {n.body.reset();n.in_reach=false;body_time+=std::chrono::steady_clock::now()-t0;continue;}
                 if(choose) n.next_full=now_ms+full_period_ms+(n.entity>>4)%256;
                 if(n.body && n.body->bone!=body->bone) {n.drag=PropDrag{};n.engaged_until=0;} // a new limb: the old one's friction and contact say nothing about it
@@ -428,27 +492,46 @@ public:
             n.in_reach=true;n.drag.observe(n.velocity,now); // the velocity found now, against what the last write left it with
             const auto t1=std::chrono::steady_clock::now();body_time+=t1-t0;
             if(n.body->entity==held[0] || n.body->entity==held[1]) continue;
-            if(player && near_player(*n.body->bounds,*player)) {++keepouts;continue;} // against the player's body or under his feet: never shoved
+            // Kinematic hands: a prop beside the player (a table he leans over: the cylinder is round his eye, not his feet) is pushed, only away from him;
+            // what lies under him (within guard_feet_radius of his eye, half a metre or more below it) never is.
+            bool keep_away=false;
+            if(player && near_player(*n.body->bounds,*player,guard)) {
+                const auto& b=*n.body->bounds;const double fx=std::max({b.minimum.x-player->x,0.,player->x-b.maximum.x}),fy=std::max({b.minimum.y-player->y,0.,player->y-b.maximum.y});
+                const bool under=std::hypot(fx,fy)<guard_feet_radius && b.maximum.z<player->z-.5;
+                if(guard || !kinematic_hands || under) {++keepouts;if(guard) ++guard_why[10];continue;}
+                keep_away=true;
+            } // against the player's body or under his feet: never shoved
             const double heavy=guard?heavy_kg_ragdoll:config.heavy_kg; // per candidate: a guard's bodies are jointed, a prop stands alone
             const bool met=n.mass>0 && n.mass<heavy && !n.drag.blocked(now); // a loose prop in reach the contact pushes and that gives way
             if(guard && met_count<met_bodies.size()) met_bodies[met_count++]={n.entity,n.body->bone,n.body->handle};
             if(met && pushables<pushable.size()) pushable[pushables++]=n.entity;
             if(n.mass>0 && n.mass<heavy && looses<loose.size()) loose[looses++]=n.entity; // light and loose, pinned or not: the clamp never snaps on it
             HandContactConfig contact_config=config;contact_config.heavy_kg=heavy;
+            HandContactConfig hand_config=contact_config;hand_config.kinematic=kinematic_hands;   // the hands' and forearms' (the weapons keep contact_config)
             rig::HeldShape shape;
             try {shape=prop_shape(*n.body);} catch(const std::invalid_argument&) {continue;}
-            if(write_blocked && write_blocked(n.entity,guard)) continue; // lockout or latch: this body is left alone (it still counted as met above)
+            const HullQuery hull_query{n.body->hull,n.body->pose};const HullQuery* const real_hull=hull_contact && n.body->hull && n.body->hull->whole.solid?&hull_query:nullptr; // solid: a capsule hull (a point or a segment) keeps the fitted shape
+            if(guard) {++guard_why[0];if(!(n.mass>0 && n.mass<heavy)) ++guard_why[11];}
+            if(write_blocked && write_blocked(n.entity,guard)) {if(guard) ++guard_why[9];continue;} // lockout or latch: this body is left alone (it still counted as met above)
             Vec3 velocity=n.velocity,spin{};bool pushed=false;std::array<bool,2> capped{};
             const double dt=write_dt(n.drag,now);
             for(unsigned side=0;side<2;++side) {
                 const auto& hand=hands[side];
-                if(!hand.pushing()) continue;
-                ContactInput input;input.engaged=n.engaged_until>now_ms;input.lag=hand.active?hand.lag:Vec3{};input.held=hand.active && hand.held_by && hand.held_by==n.entity;if(input.held) ++cast_held;input.lag_known=lag_owned[side];input.friction=n.drag.compensation();
+                if(!hand.pushing() && !arms[side].active) continue;
+                ContactInput input;input.hull=real_hull;input.engaged=n.engaged_until>now_ms;input.lag=hand.active?hand.lag:Vec3{};input.held=hand.active && hand.held_by && hand.held_by==n.entity;if(input.held) ++cast_held;input.lag_known=lag_owned[side];input.friction=n.drag.compensation();input.fist=hand.fist&&!guard; // a punch is for props; guards are hit by the fist-hit damage path
                 input.trim=n.drag.trim();input.age=input.engaged?now-n.engaged_at:0.;
                 input.blocked=n.drag.blocked(now);input.stalled=n.drag.stalled(now);input.basis=n.body->pose.basis;input.dt=dt;input.time_factor=time_factor;
                 const auto reach=[&](Vec3 c) {return length(n.body->bounds->closest(c)-c)<=hand_span;};
+                if(guard && hand.active) {const auto c=hand.proxies[0].centre;const auto mm=static_cast<std::uint64_t>(length(n.body->bounds->closest(c)-c)*1000);
+                    auto low=guard_min_mm.load();while(mm<low && !guard_min_mm.compare_exchange_weak(low,mm)) {}}
                 if(hand.active && reach(hand.proxies[0].centre)) {
-                    const auto result=hand_contact(hand.proxies,shape,hand.velocity,velocity,n.mass,contact_config,input);
+                    // 2026-12-05 (sim v1632 SLOT37: 908 of 908 in-reach limb frames refused for lag): the clamp holds the palm off a corpse limb but
+                    // its cast names another entity than the corpse, so the lag looked foreign. A palm held at this limb's box is held by this limb.
+                    if(guard && !input.held && !input.lag_known) {const auto c=hand.proxies[0].centre;if(length(n.body->bounds->closest(c)-c)<=limb_lag_m) input.lag_known=true;}
+                    if(guard) {++guard_why[1];if(!input.held && !input.lag_known && length(Vec3{input.lag.x,input.lag.y,0})>contact_config.lag_trust) ++guard_why[2];
+                        if(length(hand.velocity)<contact_config.still_speed) ++guard_why[3];}
+                    const auto result=hand_contact(hand.proxies,shape,hand.velocity,velocity,n.mass,hand_config,input);
+                    if(guard && result.touching) ++guard_why[4];
                     if(met && length(result.outward)>length(outward[side])) {outward[side]=result.outward;outward_entity[side]=n.entity;}
                     if(result.touching) ++touches;
                     if(result.driving) {if(n.engaged_until<=now_ms) n.engaged_at=now;n.engaged_until=now_ms+config.engage_ms;}
@@ -458,6 +541,22 @@ public:
                         velocity=result.velocity;spin=result.spin;pushed=true;capped[side]=result.capped;
                     }
                 }
+                // The forearm (kinematic hands; user v1639: "arms should be physical objects"): its spheres where the arm is drawn (the arm collision holds
+                // it out of walls), at the forearm's own velocity. No cast bookkeeping and no meet: nothing moves the drawn arm for a prop.
+                if(arms[side].active) {
+                    bool arm_reach=false;for(const auto& s:arms[side].proxies) arm_reach=arm_reach || reach(s.centre);
+                    if(arm_reach) {
+                        ContactInput arm=input;arm.lag={};arm.held=false;arm.lag_known=true;arm.fist=false;
+                        const auto result=hand_contact(arms[side].proxies,shape,arms[side].velocity,velocity,n.mass,hand_config,arm);
+                        if(result.touching) {++touches;++forearm_touches;}
+                        if(result.driving) {if(n.engaged_until<=now_ms) n.engaged_at=now;n.engaged_until=now_ms+config.engage_ms;}
+                        n.drag.steer(result,now);
+                        if(result.push || result.turn) {
+                            log_row(now_ms,side,*n.body,n.inverse_mass,n.mass,result,length(arms[side].velocity),length(velocity),arm,!result.push);
+                            velocity=result.velocity;spin=result.spin;pushed=true;capped[side]=capped[side] || result.capped;++forearm_pushes;
+                        }
+                    }
+                }
                 // The drawn gun (weapon_body.hpp): the same solve on its own proxies and its barrel's velocity. It carries none of the hand's
                 // cast bookkeeping — no lag (the gun is drawn where it is drawn) and no held entity — and it never moves the hand (no meet).
                 if(hand.weapon && hand.weapon_count) {
@@ -465,27 +564,50 @@ public:
                     for(unsigned i=0;i<hand.weapon_count && !gun_reach;i+=3) gun_reach=reach(hand.weapon_proxies[i].centre); // every third proxy: the ends cover the barrel's middle
                     if(!gun_reach) gun_reach=reach(hand.weapon_proxies[hand.weapon_count-1].centre);
                     if(gun_reach) {
+                        if(guard) ++guard_why[6];
                         ContactInput gun=input;gun.lag={};gun.held=false;gun.lag_known=true;
                         // The gun and the crossbow are rigid bodies in the hand: their contact strikes at the barrel's own speed from the first
                         // frame (ContactInput::rigid), which is what "collides like the sword" needs — the sword only ever felt solid because a
                         // swing clears the swat threshold, while a barrel moved at aiming or walking speed wrote write_step (8 cm/s) a frame.
                         // The blade keeps the ride the user accepted.
                         gun.rigid=hand.weapon_rigid;
-                        const auto result=hand_contact(hand.weapon_proxies,shape,hand.weapon_velocity,velocity,n.mass,contact_config,gun);
-                        if(result.touching) {++weapon_touches;++weapon_touches_kind[hand.weapon_blade?1:0];}
+                        // 2026-12-05: the weapon's REAL body - the game mesh's surface, posed where the weapon is drawn - against the prop's real hull,
+                        // as the hands are (the beads above only cull). Built once per hand per service.
+                        // Built once per published pose; the pose before it is kept to sweep from (a new pose is swept in the service that first sees it).
+                        if(hand.surface && surface_stamp[side]!=hand.surface_stamp) {
+                            std::swap(surface_prev[side],surface_points[side]);
+                            weapon_surface_spheres(hand.surface,hand.surface_n,hand.surface_frame,hand.surface_scale,hand.surface_reversed,surface_points[side]);
+                            const double gap=hand.surface_stamp-surface_stamp[side];
+                            surface_dt[side]=swept_weapon.load(std::memory_order_relaxed) && surface_src[side]==hand.surface && surface_prev[side].size()==surface_points[side].size() &&
+                                gap>0 && gap<=weapon_sweep_dt_max?gap:0.;
+                            surface_src[side]=hand.surface;surface_stamp[side]=hand.surface_stamp;surface_new_service[side]=services.load(std::memory_order_relaxed);}
+                        const bool real=hand.surface && !surface_points[side].empty();if(real) ++weapon_surface_solves;
+                        const bool sweep=real && surface_dt[side]>0 && surface_new_service[side]==services.load(std::memory_order_relaxed);
+                        static const std::vector<ContactSphere> unswept;
+                        const auto w0=std::chrono::steady_clock::now();
+                        const auto swept=real?weapon_swept_contact(sweep?surface_prev[side]:unswept,surface_points[side],sweep?surface_dt[side]:0.,shape,hand.weapon_velocity,velocity,n.mass,
+                            contact_config,gun,sweep_near_,sweep_index_):WeaponSweepResult{};
+                        const auto result=real?swept.contact:hand_contact(hand.weapon_proxies,shape,hand.weapon_velocity,velocity,n.mass,contact_config,gun);
+                        const Vec3 weapon_v=real?swept.velocity:hand.weapon_velocity;   // the speed of the weapon's points that met the prop
+                        {const auto spent=micros(std::chrono::steady_clock::now()-w0);weapon_solve_us+=spent;auto top=weapon_solve_max_us.load();while(spent>top && !weapon_solve_max_us.compare_exchange_weak(top,spent)) {}}
+                        if(sweep) {++weapon_swept;if(result.touching && swept.step<swept.steps) ++weapon_swept_early;}
+                        if(result.touching) {if(guard) ++guard_why[7];++weapon_touches;++weapon_touches_kind[hand.weapon_blade?1:0];
+                            if(!guard && result.depth>=weapon_touch[side].depth) weapon_touch[side]={n.entity,result.normal,n.mass,result.depth,input.blocked};}   // H4: the heft's prop
                         if(result.driving) {if(n.engaged_until<=now_ms) n.engaged_at=now;n.engaged_until=now_ms+config.engage_ms;}
                         n.drag.steer(result,now);
                         if(result.push || result.turn) {
-                            log_row(now_ms,side,*n.body,n.inverse_mass,n.mass,result,length(hand.weapon_velocity),length(velocity),gun,!result.push,true);
+                            log_row(now_ms,side,*n.body,n.inverse_mass,n.mass,result,length(weapon_v),length(velocity),gun,!result.push,true);
                             velocity=result.velocity;spin=result.spin;pushed=true;capped[side]=result.capped;++weapon_pushes;++weapon_pushes_kind[hand.weapon_blade?1:0];
                         }
                     }
                 }
             }
+            if(pushed && keep_away) {const Vec3 out=n.body->pose.position-*player;if(velocity.x*out.x+velocity.y*out.y<0) {pushed=false;++kept_away;}}   // toward the player: not written
             if(pushed && writes<max_writes) {
                 const std::array<float,3> linear{static_cast<float>(velocity.x),static_cast<float>(velocity.y),static_cast<float>(velocity.z)};
                 const std::array<float,3> turn{static_cast<float>(spin.x),static_cast<float>(spin.y),static_cast<float>(spin.z)};
                 const auto w0=std::chrono::steady_clock::now();
+                if(guard) ++guard_why[5];
                 last_write_ragdoll=guard;write(world,n.body->handle,linear,turn);++writes;++pushes;for(unsigned side=0;side<2;++side) if(capped[side]) ++capped_writes[side];n.velocity=velocity;n.drag.wrote(velocity,now);
                 const auto spent=micros(std::chrono::steady_clock::now()-w0);write_us+=spent;write_peak=std::max(write_peak,spent);
                 if(spent>50) ++slow_writes;
@@ -496,7 +618,7 @@ public:
         {   // for the render thread: the props the contact pushes and the way out of the one each hand overlaps most (a busy lock waits for the next service)
             std::unique_lock<std::mutex> lock(meet_mutex_,std::try_to_lock);
             if(lock.owns_lock()) {
-                meet_.bodies=met_bodies;meet_.body_count=met_count;meet_.pushable=pushable;meet_.count=pushables;meet_.loose=loose;meet_.loose_count=looses;meet_.stamp=now;
+                meet_.bodies=met_bodies;meet_.body_count=met_count;meet_.pushable=pushable;meet_.count=pushables;meet_.loose=loose;meet_.loose_count=looses;meet_.stamp=now;meet_.weapon_touch=weapon_touch;
                 for(unsigned side=0;side<2;++side) if(hands[side].active) {meet_.outward[side]=outward[side];meet_.entity[side]=outward_entity[side];meet_.side_stamp[side]=now;}
             }
         }
@@ -564,8 +686,9 @@ public:
 private:
     template<class T> static auto query_peak(T& reader,int)->decltype(static_cast<std::uint64_t>(reader.take_slowest())) {return static_cast<std::uint64_t>(reader.take_slowest());}
     template<class T> static std::uint64_t query_peak(T&,long) {return 0;}
-    struct Hand {bool active{};HandProxies proxies{};Vec3 velocity{},lag{};std::uintptr_t held_by{};std::uint64_t serial{};
+    struct Hand {bool active{},fist{};HandProxies proxies{};Vec3 velocity{},lag{};std::uintptr_t held_by{};std::uint64_t serial{};
         bool weapon{};bool weapon_blade{};bool weapon_rigid{};HandProxies weapon_proxies{};unsigned weapon_count{};Vec3 weapon_velocity{};
+        const float (*surface)[3]{};unsigned surface_n{};WorldTrackedPose surface_frame{};double surface_scale{1};bool surface_reversed{};double surface_stamp{};std::shared_ptr<const void> surface_owner{};   // v1648: a composed surface (weapon_parts.hpp) stays alive in this snapshot
         // The nearest representative point of this side's solid bodies to p: the palm, and a gun's breech and muzzle (a prop is a candidate
         // by the nearest part of what the hand holds, not by the palm alone: a pistol's barrel reaches .35 m past it).
         double distance(Vec3 p) const {
@@ -576,8 +699,13 @@ private:
         }
         bool pushing() const {return active || weapon;}
     };
-    static bool near_player(const NativeGrabBounds& b,Vec3 eye) { // the prop's box against the player's keep-out cylinder
+    // 2026-12-05 (user, headset v1627: "hand and weapons don't push the bodies"; sim v1631 SLOT37 kneeling beside a corpse: 1291 of 1291 limb
+    // services refused here): a body lying beside or under a kneeling/leaning player is inside the prop cylinder, so it was never pushed. A guard's
+    // limb is kept out only while the player stands ON it (at foot level, under the head).
+    static constexpr double guard_feet_drop=1.2,guard_feet_radius=.25;
+    static bool near_player(const NativeGrabBounds& b,Vec3 eye,bool guard=false) { // the prop's box against the player's keep-out cylinder
         const double dx=std::max({b.minimum.x-eye.x,0.,eye.x-b.maximum.x}),dy=std::max({b.minimum.y-eye.y,0.,eye.y-b.maximum.y});
+        if(guard) return std::hypot(dx,dy)<guard_feet_radius && b.maximum.z<eye.z-guard_feet_drop && b.maximum.z>eye.z-player_below;
         return std::hypot(dx,dy)<player_radius && b.maximum.z>eye.z-player_below && b.minimum.z<eye.z+player_above;
     }
     // The published hands as of now (an inactive or stale lane is inactive); count: the service tallies the cast entities it was given.
@@ -587,9 +715,10 @@ private:
         for(unsigned side=0;side<2;++side) {
             const auto& lane=lanes_[side];
             hands[side].serial=lane.serial;hands[side].active=lane.active && now-lane.stamp<=fresh_seconds;
-            if(hands[side].active) {hands[side].proxies=lane.proxies;hands[side].velocity=lane.velocity;hands[side].lag=lane.lag;hands[side].held_by=lane.held_by;if(count && lane.held_by) ++cast_seen;}
+            if(hands[side].active) {hands[side].proxies=lane.proxies;hands[side].velocity=lane.velocity;hands[side].lag=lane.lag;hands[side].held_by=lane.held_by;hands[side].fist=lane.fist;if(count && lane.held_by) ++cast_seen;}
             hands[side].weapon=lane.weapon && now-lane.weapon_stamp<=fresh_seconds;
-            if(hands[side].weapon) {hands[side].weapon_proxies=lane.weapon_proxies;hands[side].weapon_count=lane.weapon_count;hands[side].weapon_velocity=lane.weapon_velocity;hands[side].weapon_blade=lane.weapon_blade;hands[side].weapon_rigid=lane.weapon_rigid;}
+            if(hands[side].weapon) {hands[side].weapon_proxies=lane.weapon_proxies;hands[side].weapon_count=lane.weapon_count;hands[side].weapon_velocity=lane.weapon_velocity;hands[side].weapon_blade=lane.weapon_blade;hands[side].weapon_rigid=lane.weapon_rigid;
+                hands[side].surface=lane.surface;hands[side].surface_n=lane.surface_n;hands[side].surface_frame=lane.surface_frame;hands[side].surface_scale=lane.surface_scale;hands[side].surface_reversed=lane.surface_reversed;hands[side].surface_owner=lane.surface_owner;hands[side].surface_stamp=lane.weapon_stamp;}
         }
     }
     // Slices of the registry: entities near a palm are add()ed (the caller dedups and caps), slots whose entity changed are retire()d. One slice a call
@@ -715,10 +844,18 @@ private:
         if(*vtable==base+0x1c886a8 || *vtable==base+0x1c87d58 || *vtable==base+0x1c5de18) return 1;
         return *vtable==base+0x1c5e108?2:0;
     }
-    struct Lane {std::optional<rig::HandGeometry> geometry;HandMotion motion;HandProxies proxies{};Vec3 velocity{},lag{};std::uintptr_t held_by{};bool active{};std::uint64_t serial{};double stamp{};
-        bool weapon{};bool weapon_blade{};bool weapon_rigid{};HandProxies weapon_proxies{};unsigned weapon_count{};HandMotion weapon_motion;Vec3 weapon_velocity{};double weapon_stamp{};};
+    struct Lane {std::optional<rig::HandGeometry> geometry;HandMotion motion;HandProxies proxies{};Vec3 velocity{},lag{};std::uintptr_t held_by{};bool active{},fist{};std::uint64_t serial{};double stamp{};
+        bool weapon{};bool weapon_blade{};bool weapon_rigid{};HandProxies weapon_proxies{};unsigned weapon_count{};HandMotion weapon_motion;Vec3 weapon_velocity{};double weapon_stamp{};
+        const float (*surface)[3]{};unsigned surface_n{};WorldTrackedPose surface_frame{};double surface_scale{1};bool surface_reversed{};std::shared_ptr<const void> surface_owner{};};
     static double seconds() {return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
-    void refresh() {wanted_.store(lanes_[0].active || lanes_[1].active || lanes_[0].weapon || lanes_[1].weapon,std::memory_order_relaxed);} // under mutex_
+    struct ArmLane {bool active{};ForearmProxies proxies{};HandMotion motion;Vec3 velocity{};double stamp{};};   // a side's forearm (publish), under mutex_
+    struct Arm {bool active{};ForearmProxies proxies{};Vec3 velocity{};};
+    std::array<ArmLane,2> arms_{};
+    void snapshot_arms(std::array<Arm,2>& arms,double now) {
+        std::lock_guard<std::mutex> l(mutex_);
+        for(unsigned side=0;side<2;++side) {const auto& a=arms_[side];arms[side].active=a.active && now-a.stamp<=fresh_seconds;if(arms[side].active) {arms[side].proxies=a.proxies;arms[side].velocity=a.velocity;}}
+    }
+    void refresh() {wanted_.store(lanes_[0].active || lanes_[1].active || lanes_[0].weapon || lanes_[1].weapon || arms_[0].active || arms_[1].active,std::memory_order_relaxed);} // under mutex_
     std::mutex mutex_;std::array<Lane,2> lanes_{};std::atomic<bool> wanted_{};
     std::vector<Near> near_;std::array<std::uint64_t,2> seen_{};unsigned cursor_{1},cycle_{},scan_tick_{};
     // discover()'s motion gate (under mutex_ implicitly: render thread only): the last scan's anchors, and how many still calls have passed.
@@ -726,7 +863,7 @@ private:
     static constexpr double still_scan_move=.02;   // m between scans that counts as a moving body
     static constexpr unsigned still_scan_every=8;  // a still body scans every 8th call instead of every one
     std::vector<std::uintptr_t> slot_entity_;std::vector<std::uint8_t> slot_prop_;std::uintptr_t game_{},world_{}; // slot -> entity pointer and class (the scanner's)
-    struct Meet {std::array<MetBody,8> bodies{};unsigned body_count{};std::array<std::uintptr_t,8> pushable{};unsigned count{};std::array<std::uintptr_t,ClampInput::loose_capacity> loose{};unsigned loose_count{};double stamp{};std::array<std::uintptr_t,2> entity{};std::array<Vec3,2> outward{};std::array<double,2> side_stamp{};};
+    struct Meet {std::array<MetBody,8> bodies{};unsigned body_count{};std::array<std::uintptr_t,8> pushable{};unsigned count{};std::array<std::uintptr_t,ClampInput::loose_capacity> loose{};unsigned loose_count{};std::array<WeaponTouch,2> weapon_touch{};double stamp{};std::array<std::uintptr_t,2> entity{};std::array<Vec3,2> outward{};std::array<double,2> side_stamp{};};
     std::atomic<double> carry_until_{0.};
     Vec3 player_eye_{};double player_stamp_{-1e9}; // under mutex_
     static ClampMeet compose_meet_none(const HandClamp& clamp,unsigned side,const ClampOutput& out,const WorldTrackedPose& target) {

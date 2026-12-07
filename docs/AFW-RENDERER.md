@@ -1,11 +1,11 @@
-> **Back since PR #7 (merged 2026-11-25), as an open rebuild.** v1443 removed PureDark's closed-plugin AFW. Indurhra's PR #7 brings AFW
-> back as VR Stereo Hub's open-source held-eye rebuild, compiled into the mod (no plugin). Spacewarp still comes first: with Spacewarp on
+> **Back since PR #7 (merged 2026-11-25), as an open rebuild.** v1443 removed the closed-plugin AFW. the upstream port's PR #7 brings AFW
+> back as the open-source held-eye rebuild, compiled into the mod (no plugin). Spacewarp still comes first: with Spacewarp on
 > (the launcher default) every session renders native stereo. Performance mode (launcher Settings, or the VR menu's Renderer row) offers
-> **Off / On (built-in warp) / On (AFW)**. The PureDark-era sections below are kept for history.
+> **Off / On (built-in warp) / On (AFW)**. The closed-plugin-era sections below are kept for history.
 
 # AFW renderer, PSVR2 triggers and the ImGui VR menu
 
-Ported from the Indurhra DLSS/AFW fork (`dishonored-2-dlss-afw`, docs `DLSS-AFW-IMPLEMENTATION.md`, `PSVR2-TRIGGERS.md`) onto this
+Ported from the upstream port DLSS/AFW fork (`dishonored-2-dlss-afw`, docs `DLSS-AFW-IMPLEMENTATION.md`, `PSVR2-TRIGGERS.md`) onto this
 codebase. Tuning follows `AFW_RENDERING_GUIDE.md` (the user's AFW guide; concepts only, nothing copied from engines it describes).
 
 ## Renderer row (VR menu)
@@ -17,7 +17,7 @@ Row 13 of page 1, **Renderer**, has three choices (saved in `build\vr-settings.c
 |---|---|
 | Native stereo | both eyes every frame |
 | Alternate eye (built-in warp) | one eye per frame; the other eye's last image is re-projected (`stale_eye_warp.hpp`) |
-| AFW (alternate frame warping) | one eye per frame; the other eye is **rebuilt** from the fresh eye and its own last image (VR Stereo Hub's open AFW, compiled in) |
+| AFW (alternate frame warping) | one eye per frame; the other eye is **rebuilt** from the fresh eye and its own last image (the open AFW, compiled in) |
 
 Choose with the stick, then press **A** (or point at the green **A: APPLY** chip): every switch is live, no restart. Sessions start
 alternate-capable, and Native simply renders both eyes every frame (as menus already did). If alternate eye could not start (its
@@ -31,8 +31,8 @@ Requirements:
 - An **FSR or DLSS anti-aliasing mode**. AFW reads the fresh eye's depth copy that these modes keep. Without one, every rebuild is
   refused and the built-in warp draws the held eye.
 
-AFW is VR Stereo Hub's open-source held-eye rebuild from their Dishonored 1 VR mod
-(`third_party/vsh_afw`, zlib license, modified; credited in `THIRD_PARTY_NOTICES.md`), compiled into the mod DLL. The closed PureDark
+AFW is the open-source held-eye rebuild from their Dishonored 1 VR mod
+(`third_party/vsh_afw`, zlib license, modified; credited in `THIRD_PARTY_NOTICES.md`), compiled into the mod DLL. The closed plugin
 plugin is no longer used.
 
 ## Integration fixes (2026-11-25, on top of PR #7)
@@ -166,9 +166,9 @@ How it got there (swing, whole image): depth threshold only 1.30 -> rig mask 1.1
 floor: the reference is one tick later than the fresh eye, and the rebuild shows the fresh eye's pose (no extrapolation). A simulator is
 not a headset: comfort, latency and the real compositor are untested.
 
-## History in Hollow's line (PureDark bridge era, kept for reference)
+## History in Hollow's line (the closed plugin bridge era, kept for reference)
 
-## Merged into this codebase (2026-11-19, branch `feat/indurhra-afw-psvr2-imgui`, build v1411; not installed)
+## Merged into this codebase (2026-11-19, branch `feat/afw-psvr2-imgui`, build v1411; not installed)
 
 Cherry-picked on top of v1410 (the v1407 line plus the opt-in experiments) with the author kept: `c57a06f`, `ae5932f`, `cb6265e`,
 plus merge fixes in `8230061`. Conflicts were small: teardown lines, the lab build list (ours kept, their ImGui link line taken) and a
@@ -193,17 +193,17 @@ Not testable here: `PDAFWPlugin.dll` is not on this PC (the AFW row reports it m
 triggers need SteamVR with a PlayStation VR2 plus `Dishonored2\DVR_psvr2\dvr_psvr2_bridge.exe` and PSVR2Toolkit's
 `psvr2_toolkit_capi_loader.dll` next to it (the launcher does not install them).
 
-## Built-in warp vs PureDark AFW (2026-11-19, simulator)
+## Built-in warp vs a closed cross-eye warp plugin (2026-11-19, simulator)
 
 Setup: v1414 (the built-in warp now feeds the same `afw capture` triples), the user's current save, performance mode, DLSS Quality,
 scenario `head_turn_walk` (walking with the head yawing +-40 degrees), 10 triples per warp captured 32-56 s into gameplay; the
-plugin is PDAFWPlugin.dll SHA256 48D5849F...E5D5 from Indurhra's v0.7.0 release (the user's own test copy, `build/afw-plugin/`, not
+plugin is PDAFWPlugin.dll SHA256 48D5849F...E5D5 from the upstream port's v0.7.0 release (the user's own test copy, `build/afw-plugin/`, not
 committed). Scored with `tools/afw_compare.py` (rebuilt eye vs the eye's next native frame; "held" = no warp):
 
 | | rebuilt / held, whole eye (median) | hand box | hand ghosting | frame time p50 / p90 |
 |---|---|---|---|---|
 | built-in warp | 0.81 (0.13-1.00) | 0.82 | 0.74 | 9.50 / 11.41 ms |
-| PureDark AFW | 0.83 (0.24-1.00) | 0.82 | 0.71 | 9.60 / 11.78 ms |
+| a closed cross-eye warp plugin | 0.83 (0.24-1.00) | 0.82 | 0.71 | 9.60 / 11.78 ms |
 
 A tie within the noise: both remove about a fifth of the no-warp error; ours is a little cheaper. Sheets: `docs/afw-compare/`. The
 scenario moves only the head and the walk; fast hand and weapon motion, NPC motion and disocclusions (where the designs differ) are

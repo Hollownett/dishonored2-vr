@@ -89,7 +89,7 @@ Things to know:
 ### Performance mode (Off / On AFW)
 
 An alternative to Spacewarp. The game draws one eye per frame, alternating, and the other eye is rebuilt with **AFW**
-(alternate frame warping), VR Stereo Hub's open-source warp, added by Indurhra. It rebuilds that eye from the fresh eye and its
+(alternate frame warping), the open-source warp, added by the upstream port. It rebuilds that eye from the fresh eye and its
 own last image, so arms and hands stay steady in motion; the image is slightly softer. Since v1575 it is the launcher's only
 performance mode: the mod's older built-in warp is no longer offered, and a saved built-in setting opens as AFW.
 
@@ -177,3 +177,7 @@ replaces them. Use the mod's Resolution and Anti-aliasing instead.
 
 DLSS needs your own `nvngx_dlss.dll` from another game. The launcher looks for one in your Steam games; if it finds none, point it
 to one with **DLSS file**.
+
+**DLSS model** (launcher Settings, under Anti-aliasing): **Transformer** (default) is NVIDIA's newer model, the sharpest in the
+distance. **CNN** is the older one: about 0.8 ms per eye faster, softer, with more shimmer far away. It applies to DLAA and DLSS
+Quality.

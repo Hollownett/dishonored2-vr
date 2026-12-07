@@ -59,6 +59,26 @@ struct CollisionConfig {
     double snap_turn=.2;          // rad: a heading step past this in one frame is a snap turn (hand_clamp.hpp's snap_turn_radians)
     double gap_seconds=.25;       // s: a side not updated for this long (a cutscene, collision off) starts over (hand_clamp.hpp's gap_seconds; a
                                   // skipped frame - tracking lost - is begin()'s frame counter; a hitch the update ran through keeps the side)
+    // 2026-12-05 (user v1641: "they kind of jump a lot when I push something"; status: gun side 440 NPC hits, 6.9 reversals/s, 112 mm jumps, the
+    // sword side none): a transient plane (an NPC, a loose body) was dropped by EVERY answer with news, the slid cast's too. A gun's slid cast runs
+    // along the held-off barrel, its radius + skin off the surface and 1 cm clear of it (the cast's sphere is the barrel's radius): clear, so the
+    // plane went every other answer, the barrel returned at return_speed and the next controller answer pushed it out again (lab
+    // tests/weapon_heft_lab.cpp). Now only a controller answer replaces transient planes, as only it refutes world planes. true: v1641
+    // (build/legacy-transient-planes).
+    bool slid_drops_transient=false;
+    // 2026-12-05 (H4, the same report): the return to the controller when nothing holds the weapon off any more was a straight glide at
+    // return_speed (3 m/s: 33 mm in a 90 Hz frame, 67 at 45 Hz, up to 100 over max_dt - the status's 105-112 mm max_jump): now a critically
+    // damped ease (return_tau) whose tip moves at most return_step_speed (0.72 m/s: 8 mm a 90 Hz frame, 16 at 45 Hz) - or, for a far
+    // correction (a sword tip turned 35 deg: 39 cm), what brings it back within return_time (weapon_contact_lab's free play: the weapon exact
+    // again within 350 ms of leaving the world; 8 mm a frame alone took 456). true: v1301's glide (build/legacy-weapon-return).
+    bool linear_return=false;
+    double return_tau=.02,return_step_speed=.72,return_time=.22;
+    // ... and a blade pressed (nearly) straight into a surface: the least rotation out of a plane turns it toward its tangent in the plane, which
+    // for a blade along the normal is the tracking jitter's (a pistol pressed 6 cm into an NPC, past max_push: the tilt turned 1-6 deg a frame
+    // toward random sides, 21-23 mm jumps, 9 reversals/s at 45 Hz, lab tests/weapon_heft_lab.cpp "npc deep"). Below tilt_hold (the sine of the
+    // controller's tilt from the normal) the side the blade is drawn tilted toward is kept, fading to the controller's own at tilt_hold.
+    // 0: v1301's (build/legacy-blade-tilt).
+    double tilt_hold=.17;
 };
 struct CollisionResult {
     Vec3 grip{};                  // clamped grip to render
@@ -158,7 +178,8 @@ class WeaponCollision {
         Vec3 target_rot{},target_push{};bool last_cast_slid{};    // last frame's target; whether the segment posted last frame was the slid blade
         bool post_slid{};std::uint64_t folded{};                  // v1301: the kind to post (flips per answer); the newest request id folded
         Vec3 last_dir{},last_tip{},last_grip{};bool has_last{};    // last frame's drawn blade (its start, tip and axis)
-        Vec3 last_tip_off{},last_push{};};   // v1301: last frame's drawn correction: its tip minus the controller's tip, its grip push
+        Vec3 last_tip_off{},last_push{};
+        bool returning{};double return_v{};};   // H4: the return's tip speed cap, set when it starts   // v1301: last frame's drawn correction: its tip minus the controller's tip, its grip push
     struct Trace {Vec3 offset{},corr{},tip{},step{},normal{};bool contact{},has_normal{},has{};};   // stats bookkeeping
     struct Seen {ContactFrame f{};bool has{};};
     CollisionConfig cfg_;Side sides_[2];bool legacy_{};
@@ -188,6 +209,7 @@ public:
     }
     bool in_contact(unsigned side) const {return side<2&&sides_[side].contact;}
     void set_legacy(bool on) {legacy_=on;}   // build/legacy-weapon-contact: legacy_step for the hand-clamp path too
+    void set_slid_drops_transient(bool on) {cfg_.slid_drops_transient=on;}   // build/legacy-transient-planes: v1641's rule
     bool legacy() const {return legacy_;}
     const WeaponContactStats& stats(unsigned side) const {return stats_[side&1u];}
     // The blade cast's sphere radius (the caller's slot-1 query): contact_step judges its planes with the sphere the engine swept.
@@ -269,11 +291,15 @@ private:
     // The unit directions where the least rotation from d0 keeps the tip out of the planes, the grip fixed (dot(d, n[k]) >= c[k]): the nearest
     // point of each plane's circle, and the two crossings of each pair of circles (a corner: tipped up or down along it). Unfiltered: the
     // caller keeps the ones that satisfy every plane.
-    template<class Each> static void boundary_directions(Vec3 d0,const Vec3* n,const double* c,std::size_t m,Vec3 last_dir,Each&& each) {
+    template<class Each> static void boundary_directions(Vec3 d0,const Vec3* n,const double* c,std::size_t m,Vec3 last_dir,double tilt_hold,Each&& each) {
         for(std::size_t i=0;i<m;++i) {
             if(c[i]>1) continue;
             const double ci=std::max(c[i],-1.);
             Vec3 tangent=d0-n[i]*dot(d0,n[i]);
+            if(const double tl=length(tangent);tilt_hold>0 && tl<tilt_hold) {   // nearly along the normal: the side the blade is drawn tilted to holds
+                const Vec3 held=last_dir-n[i]*dot(last_dir,n[i]);const double hl=length(held);
+                if(hl>1e-6) tangent=tangent+held*((tilt_hold-tl)/hl);
+            }
             if(length(tangent)<1e-6) tangent=last_dir-n[i]*dot(last_dir,n[i]);   // the blade along the normal: the side it was drawn on
             if(length(tangent)>=1e-6) each(n[i]*ci+tangent*(std::sqrt(std::max(0.,1-ci*ci))/length(tangent)));
             for(std::size_t j=i+1;j<m;++j) {
@@ -354,7 +380,7 @@ private:
         std::array<Vec3,plane_capacity> n{};std::array<double,plane_capacity> c{};
         for(std::size_t k=0;k<m;++k) {n[k]=r[k].n;c[k]=(r[k].off-dot(g0+push-r[k].p,r[k].n))/r[k].at;}
         const Vec3 last_dir=s.has_last?s.last_dir:d0;
-        boundary_directions(d0,n.data(),c.data(),m,last_dir,[&](Vec3 d) {consider(push,d,1e-9);});
+        boundary_directions(d0,n.data(),c.data(),m,last_dir,cfg_.tilt_hold,[&](Vec3 d) {consider(push,d,1e-9);});
         // The controller's blade pushed out of every plane (projected pass after pass; a corner converges in a few).
         Vec3 x{};
         for(int pass=0;pass<32;++pass) for(std::size_t k=0;k<m;++k) {const double g=gap(r[k],g0,x,d0);if(g<0) x=x-r[k].n*g;}
@@ -470,7 +496,7 @@ private:
             for(std::size_t i=0;i<s.plane_count;++i) {auto& q=s.planes[i];q.refuted=q.contested=false;q.age+=step_dt;}   // a hitch does not age them all out at once
             if(news) {
                 // An NPC's or a loose body's plane lives from one answer to the next (v1288's memoryless response): it moves.
-                keep_planes(s,[](const Plane& q) {return !q.transient;});
+                if(!answer_slid || cfg_.slid_drops_transient) keep_planes(s,[](const Plane& q) {return !q.transient;});
                 const Vec3 hn=surface?hit->normal*(1/length(hit->normal)):Vec3{};
                 // Only the controller's blade judges: a slid cast passes the planes it slides on by design, and where a thin face ends (a shelf's
                 // 2 cm front) its clear answer said nothing about the face and refuted it every other frame (lab: 40 reversals/s). It only adds.
@@ -527,9 +553,24 @@ private:
             // v1301: nothing holds the weapon off any more: straight back into the hand at return_speed, a residue under `settle` dropped (v1289's
             // damped approach waited for 1e-6: its tail kept the weapon off the hand 0.3-0.6 s after the controller had left the surface).
             const double offset=length(s.push)+length(s.rot)*reach,step=cfg_.return_speed*step_dt;
-            if(offset<=step || offset<cfg_.settle) {s.rot={};s.rot_rate={};s.push={};s.push_rate={};s.engaged=false;}
-            else {const double k=(offset-step)/offset;s.rot=s.rot*k;s.push=s.push*k;s.rot_rate={};s.push_rate={};}
+            if(cfg_.linear_return) {
+                if(offset<=step || offset<cfg_.settle) {s.rot={};s.rot_rate={};s.push={};s.push_rate={};s.engaged=false;}
+                else {const double k=(offset-step)/offset;s.rot=s.rot*k;s.push=s.push*k;s.rot_rate={};s.push_rate={};}
+            } else {
+                // H4: a critically damped ease to the hand, its tip at most return_step_speed (or the return's start offset / return_time); the
+                // residue under `settle` dropped
+                if(!s.returning) {s.returning=true;s.return_v=std::max(cfg_.return_step_speed,offset/cfg_.return_time);}
+                const double w=1/cfg_.return_tau,e=std::exp(-w*step_dt);
+                const auto ease=[&](Vec3& x,Vec3& v) {const Vec3 c2=v+x*w;x=(x+c2*step_dt)*e;v=(v-c2*(w*step_dt))*e;};
+                const Vec3 rot_before=s.rot,push_before=s.push;
+                ease(s.rot,s.rot_rate);ease(s.push,s.push_rate);
+                const double travel=length((s.push-push_before)+(rotated(d0,s.rot)-rotated(d0,rot_before))*reach),
+                             limit=s.return_v*step_dt;
+                if(travel>limit) {const double k=limit/travel;s.rot=rot_before+(s.rot-rot_before)*k;s.push=push_before+(s.push-push_before)*k;s.rot_rate=s.rot_rate*k;s.push_rate=s.push_rate*k;}
+                if(length(s.push)+length(s.rot)*reach<cfg_.settle) {s.rot={};s.rot_rate={};s.push={};s.push_rate={};s.engaged=false;}
+            }
         } else if(!settled_target) {
+            s.returning=false;
             const double w=1/cfg_.tau_seconds,e=std::exp(-w*step_dt);
             const auto follow=[&](Vec3& x,Vec3& v,Vec3 goal) {const Vec3 c1=x-goal,c2=v+c1*w;x=goal+(c1+c2*step_dt)*e;v=(v-c2*(w*step_dt))*e;};
             const Vec3 rot_before=s.rot,push_before=s.push;

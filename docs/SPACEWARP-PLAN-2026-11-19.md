@@ -26,7 +26,7 @@ Generation, XeFG) needs the next real frame first and adds a full engine frame o
 | The session is bound to the **game's** D3D11 device (`game_xr.hpp:2479`). Every XR swapchain (both eyes and about a dozen overlays) is drawn on the game's immediate context inside `present()` (`:3139`, `:3598`). Runtimes call into the session's device during `xrEndFrame`. | `src/game_xr.hpp`, `docs/PERF-NIGHT-2026-11-19.md` (2B.4) | A second thread cannot use that device. The async-Present experiment (v1408-v1410) crashed because background tasks touch the immediate context, and deadlocked on a wait inside a D3D11 call. |
 | Per-eye depth copies, motion textures (`EyeMotionPass`: xyz = the surface's world displacement in metres since this eye's previous render; w = object motion in render pixels; arms zeroed) and rig masks exist, but reach `game_xr` **only in performance mode**. | `src/dxgi_probe.cpp:14102-14125`, `src/eye_motion_pass.hpp:2-16`, `src/fsr_taa.hpp:97` | Paired stereo must produce them too (step 0b). The xyz motion is what extrapolation needs: advance each mover by a share of it. |
 | AFW v2 already forward-splats a frame into another camera: depth test by `InterlockedMax` on 1/z, jump-flood fill from the background side, Catmull-Rom resolve, sky as direction only, a camera-cut rule. Measured ~1.8-1.9 ms per eye (RTX 5070, 2246x2419). Per stage: decide 0.38, resolve 0.29-0.34, splat 0.27, crack and copies 0.27, motion 0.19, scatter 0.16, repair 0.09-0.16, fill 0.07-0.11 ms. | `src/afw2.hpp`, `docs/PERF-NIGHT-2026-11-19.md` section 8 | Extrapolation keeps the splat, crack, fill and resolve stages. The fresh-eye confirmation (chain, repair, votes) has nothing to confirm against and drops out. |
-| A shared texture and shared fence bridge between two devices exists. | `src/afw_puredark.hpp:227-325` | Packets and overlays can use the same pattern. |
+| A shared texture and shared fence bridge between two devices exists. | the earlier AFW plugin bridge (removed in v1443) | Packets and overlays can use the same pattern. |
 | The documented setup turns VD SSW off because walking with it looks steppy. | `docs/PLAYING.md` | The runtime's guess at locomotion is the quality bar to beat. The mod knows the locomotion and turn exactly. |
 
 ## 3. Architecture
@@ -774,7 +774,7 @@ Knob `build/no-spacewarp-body`; capture A/B `spacewarp altbody`. Lab test 18 (6 
 
 User, headset v1437: "works quite well"; left: "fix legs warping ... minor ghosting around player legs"; "a warp area around the hands,
 like a bubble, when hands hover over some object ... same around the weapons"; after a resolution change "double image and ghosting";
-and the small improvements of `docs/research/FRAMEGEN-OTHER-MODS.md`.
+and the small improvements of `docs/research/FRAMEGEN-SURVEY.md`.
 
 - **Legs.** The body rule moved the player's legs rigidly with the play space (the engine draws the body without motion vectors), so the
   walk cycle's swing doubled. `FullBodyDriver::body()` now records each drawn leg's hip, knee and ankle (world) at every body upload: the
@@ -958,7 +958,7 @@ Present, 633 late slots. Full analysis: `docs/research/STEAMVR-SAFE-SUBMIT.md`.
   fence, so the waiting thread sends the generated frame in its slot as on VDXR. That removes the deadlock class by construction.
   Estimated at about 2-4 days for stage 1; recommended next, after v1450's headset test.
 - **Secondary.** SteamVR's "Use Legacy Reprojection Mode" (`disableAsync`) fixed a 45 fps lock on PSVR2 without frame generation
-  (Indurhra). The user's Steam Link session shows no sign of that stall (desktop Present 0.16 ms), so the launcher does not set it (doc
+  (the upstream port). The user's Steam Link session shows no sign of that stall (desktop Present 0.16 ms), so the launcher does not set it (doc
   section 10).
 - **v1450 headset** (SteamVR, Quest 2 over Steam Link): 31 % late instead of 56 %, no freeze, no violation.
   - Game-side sends were 98 % on time. `graph_end` sends had 53 % late slots: after one late slot, the next due time came from the late

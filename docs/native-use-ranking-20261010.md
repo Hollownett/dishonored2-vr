@@ -14,7 +14,7 @@ Root install signature is unchanged. Log `ranked_results()`, `ranking_rejected()
 
 Checks: native_use_order_check tests near loot versus distant shell despite tied/negative fractions, opposite hand position,2cm retention versus meaningful change, stable ties, complete-record integrity and invalid data rejection. native_lean_query_trace_check exercises new hook installation/restoration/reinstall and unowned original-once return-preserving passthrough. native_interaction_two_hand_check passes. Full native owned ranking and safe/loot/closed-door behavior need live verification.
 
-Primary Dishonored1 reference: https://github.com/VR-Stereo-Hub/Dishonored-VR/blob/VR-Main/src/game/dishonored/interact_aim.cpp . Its adapter preserves engine selection/eligibility and emphasizes stable gameplay ownership, but does not establish D2 result layout or a native loot priority. All D2 ABIs above come from the pinned executable.
+Primary Dishonored1 reference:  . Its adapter preserves engine selection/eligibility and emphasizes stable gameplay ownership, but does not establish D2 result layout or a native loot priority. All D2 ABIs above come from the pinned executable.
 
 ## Scoped blocked-candidate continuation
 

@@ -7,9 +7,9 @@ does not isolate the UI.
 ## Primary reference
 
 Dishonored 1 VR is pinned to `b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec`.
-Its [menu immersion implementation](https://github.com/VR-Stereo-Hub/Dishonored-VR/blob/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec/src/game/dishonored/menu_immersion.cpp#L24-L80)
+Its menu immersion implementation
 uses render-only head tracking with validated camera, controller and pawn owners.
-The same file's [UI effect handling](https://github.com/VR-Stereo-Hub/Dishonored-VR/blob/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec/src/game/dishonored/menu_immersion.cpp#L258-L328)
+The same file's UI effect handling
 targets the UI blend while preserving the game's effect timelines. Its README
 describes the wheel as a world dial, but describes books and ordinary menus as
 flat screens and its F10 settings as a separate panel. Native pause submenu

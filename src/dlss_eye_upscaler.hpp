@@ -39,8 +39,10 @@ namespace d2vr {
 inline std::atomic<unsigned> dlss_preset_hint{0};
 // v1394 defaults (2026-11-19 sim, RTX 5070, 2246x2419 output, Quality 1497x1612, NGX 310.9.1): preset K 1.44 ms per eye with or
 // without the fovea box, preset E 0.66 ms whole-eye and 1.13 ms foveated (the FSR 3 whole-eye underlay of the box path costs more than
-// the box saves on NVIDIA). So DLSS Quality defaults to preset E and DLAA keeps NGX's default (K); build/dlss-preset overrides both.
-inline constexpr unsigned dlss_quality_default_preset=5; // E
+// the box saves on NVIDIA). So DLSS Quality defaulted to preset E and DLAA kept NGX's default (K); build/dlss-preset overrides both.
+// v1599: K for Quality too. A tester (Pimax) saw E's far-distance artifacts at DLSS Quality, and DLAA below 100% on the scale slider
+// is created as a Quality feature, so it silently dropped to E. build/dlss-preset containing E brings back the faster model.
+inline constexpr unsigned dlss_quality_default_preset=11; // K
 // v1394: the foveated DLSS box (v1108) only with build/dlss-fovea; whole-eye DLSS by default.
 inline std::atomic<bool> dlss_fovea_enabled{false};
 inline unsigned dlss_preset_from_text(const std::string& t) noexcept {
@@ -511,7 +513,7 @@ public:
             create.Feature.InTargetWidth = desc.width; create.Feature.InTargetHeight = desc.height;
             create.Feature.InPerfQualityValue = desc.quality == Quality::dlaa ? NVSDK_NGX_PerfQuality_Value_DLAA : NVSDK_NGX_PerfQuality_Value_MaxQuality;
             create.InFeatureCreateFlags = flags(desc);
-            // Indurhra's fork: always created with output subrects. The eye's output can be a region of a larger target (non-zero
+            // the upstream AFW port: always created with output subrects. The eye's output can be a region of a larger target (non-zero
             // Eval.InOutputSubrectBase) on more paths than the foveated box; NGX rejects such an evaluate (FAIL_InvalidParameter,
             // 0xBAD00005: "output buffer subrects were not enabled at feature creation time") and the session parks on FSR 3.
             // Enabling it costs nothing when the base is 0. desc.output_subrects stays part of the feature's identity.

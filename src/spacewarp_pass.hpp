@@ -158,7 +158,7 @@ struct SpacewarpParams {
     // which cannot tell a wall from the torso while the player stands and leans (the cylinder now stands under the drawn pelvis, which follows
     // the head). Off: v1432's test.
     bool torso_past_on{};std::array<double,3> torso_past_pelvis{},torso_past_neck{};
-    // v1438 (docs/research/FRAMEGEN-OTHER-MODS.md item 2: thin cracks on very close magnified surfaces): Crack bridges a hole between two
+    // v1438 (docs/research/FRAMEGEN-SURVEY.md item 2: thin cracks on very close magnified surfaces): Crack bridges a hole between two
     // cells of one surface up to crack_reach cells away on each side, past 2 only between source neighbours (v1437: 2)
     int crack_reach{4};
     // v1438: scenery inside a hand's volume (the palm's outer shell, a weapon body) confirmed still by the previous real frame stays (shader
@@ -649,7 +649,7 @@ bool Surface(uint idx) {return idx!=EMPTY && (idx&(SKY|FILLED))==0u;}
     const int2 p=int2(id.xy); if(any(p>=int2(grid.xy))) return;
     uint bd=depthIn[p],bi=indexIn[p]; const float zi=bi==EMPTY?1e30:Z(bd); float best=1e30;
     const int2 dirs[4]={int2(1,0),int2(0,1),int2(1,1),int2(1,-1)};
-    // v1438 (docs/research/FRAMEGEN-OTHER-MODS.md item 2, thin cracks on very close magnified surfaces): past 2 cells a side, only between
+    // v1438 (docs/research/FRAMEGEN-SURVEY.md item 2, thin cracks on very close magnified surfaces): past 2 cells a side, only between
     // two cells whose source texels are neighbours (within 2 texels) of one class: one surface splatted apart by magnification. A gap a
     // mover left beside a surface at its own depth (lab: the mover on a wall, whose edge texels neighbour the wall's) stays a hole
     const int reach=misc.z>0?int(misc.z):2;

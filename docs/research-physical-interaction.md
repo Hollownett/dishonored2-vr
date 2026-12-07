@@ -40,15 +40,15 @@
   - `velocityDamageCurve` maps impact force to damage, with minimum velocities and a per-collider hit cooldown.
   - `addForce` pushes the hit part and its neighbours.
 
-### HIGGS and PLANCK for Skyrim VR: the closest analogue
+### Reference hand-physics and ragdoll designs: the closest analogue
 
-These mods retrofit physical hands into a flat Havok engine ([HIGGS](https://github.com/adamhynek/higgs), [PLANCK](https://github.com/adamhynek/activeragdoll); GPL-3, hooks tied to one exe build).
+These mods retrofit physical hands into a flat Havok engine (, ; GPL-3, hooks tied to one exe build).
 
-**HIGGS: hands and the equipped weapon**
+**the reference grab design: hands and the equipped weapon**
 - Hands are the mod's own keyframed Havok boxes, driven to the tracked pose with velocity clamps. They push objects, and nothing pushes them back.
 - The equipped weapon's collision is cloned into a keyframed body. Weapon collision is switched off for about 0.5 s after a hit.
 
-**HIGGS: two grab modes**
+**the reference grab design: two grab modes**
 - Light props are made keyframed and moved with the hand.
 - Ragdolls, actors and jointed objects get a **force-capped 6-DOF motor constraint**:
   - position motors with tau 0.03 and damping 0.8;
@@ -57,34 +57,34 @@ These mods retrofit physical hands into a flat Havok engine ([HIGGS](https://git
   - the held body's inertia clamped to at most 10:1.
 - The visible hand snaps onto the held object. If it drifts more than 0.7 m from the real hand, the object drops.
 
-**HIGGS: fingers**
+**the reference grab design: fingers**
 - Each finger's curl stops where its fingertip curve first meets the object's collision.
 
-**HIGGS: throwing**
+**the reference grab design: throwing**
 - Release velocity is the peak of the controller-velocity history (averaged with its neighbours), plus ω×r, plus the player's own movement. The threshold is 1 m/s.
 - Hand contacts are ignored for 0.1 s after release.
 
-**HIGGS: two-handed grip**
+**the reference grab design: two-handed grip**
 - Align the palm-to-palm axis, split the position error between the hands, and roll halfway between them.
 
-**HIGGS: dropping the equipped weapon**
+**the reference grab design: dropping the equipped weapon**
 - The native `Actor::DropObject` turns the equipped weapon into a world object, which is then grabbed.
 - Picking it up again goes through the native `Activate` / `PickUpObject`.
 
-**HIGGS: the collision filter is the central hook**
+**the reference grab design: the collision filter is the central hook**
 - Hands and held objects get their own collision layers.
 - The player controller ignores held objects, and hands don't block the use/activation ray.
 
-**PLANCK: live active ragdolls**
+**the reference ragdoll design: live active ragdolls**
 - NPC ragdolls stay simulated while the NPC is alive, but only near the player (with hysteresis).
 - It hooks Havok's ragdoll drive-to-pose step: a keyframe-hierarchy controller plus powered motors (max force 500).
 - Animation stays the target, physics decides the displayed pose, and the AI still moves the actor.
 - "Stress" is the gap between animation and ragdoll. It triggers knockdowns.
 
-**PLANCK: grabbing a live NPC**
+**the reference ragdoll design: grabbing a live NPC**
 - Either ragdolls them, or turns the grabbed bone's displacement into AI movement through movement hooks. Holding them costs stamina.
 
-**PLANCK: hits go through the game's own functions**
+**the reference ragdoll design: hits go through the game's own functions**
 - Melee hits call `Actor::HitTarget`. Thrown objects use `HitData_PopulateFromPhysicalHit` and `Actor::GetHit` with the game's mass/speed damage tables.
 - The player counts as the attacker for 5 s after holding the object.
 - There is a cooldown per (actor, body part).
@@ -92,9 +92,9 @@ These mods retrofit physical hands into a flat Havok engine ([HIGGS](https://git
 
 ### Other retrofits
 
-- **Fallout 4 VR:** [ROCK](https://github.com/brunocatani/ROCK) is a HIGGS-style mod. Its equipped-weapon drop places the native world object at the hand, then reseats it in the hand.
-- **Half-Life 2 VR:** physical melee and holstering; no gun dropping.
-- **Dishonored 1 VR** ([repo](https://github.com/VR-Stereo-Hub/Dishonored-VR)): gestures trigger native attacks and the native throw. No physical grab or drop.
+- **Fallout 4 VR:** ROCK is a retrofit of the same kind. Its equipped-weapon drop places the native world object at the hand, then reseats it in the hand.
+- **Source-engine VR ports:** physical melee and holstering; no gun dropping.
+- **Dishonored 1 VR** (repo: gestures trigger native attacks and the native throw. No physical grab or drop.
 
 ### Research on how to show the hand
 
@@ -107,8 +107,8 @@ These mods retrofit physical hands into a flat Havok engine ([HIGGS](https://git
 
 | Area | Names in the exe | What it suggests |
 |---|---|---|
-| Ragdolls | `hkaRagdollInstance`, `hkpRagdollConstraintData`, `hkpRagdollMotorConstraintAtom`, `arkRagdollResource`, `arkDeclActiveRagdoll`, `arkActiveRagdollRuleFilter`, `m_consciousActiveRagdoll`, `m_burningActiveRagdollDecl`, `m_electricActiveRagdollDecl`, `m_activeRagdollDefaultTau`, `m_activeRagdollHingeTau`, `m_recoverFromRagdoll*`, `m_enableEarlyRagdoll`, `m_blockRagdoll`, `m_forbidRagdollRequests` | NPCs have **powered active ragdolls**, including while conscious (e.g. Windblast), with per-joint stiffness ("tau") and **get-up recovery**. This is a PLANCK-like layer that already exists. |
-| Constraints | `arkCpntConstraint` with `BallAndSocket`, `LimitedHinge`, `Prismatic`, `StiffSpring` and `Attachment` decls; `arkConstraintMotorAngular`/`Linear`; `arkCallbackConstraintMotor`; `arkConstraintMassModifier`; `hkpPositionConstraintMotor`; `hkpSpringDamperConstraintMotor`; `hkp6DofConstraintData`; scripting nodes `ConstraintBreak`, `ConstraintMoveTo` and `PhysicsConstraintControl` | A data-driven constraint component with motors: the building blocks of HIGGS-style grab constraints. |
+| Ragdolls | `hkaRagdollInstance`, `hkpRagdollConstraintData`, `hkpRagdollMotorConstraintAtom`, `arkRagdollResource`, `arkDeclActiveRagdoll`, `arkActiveRagdollRuleFilter`, `m_consciousActiveRagdoll`, `m_burningActiveRagdollDecl`, `m_electricActiveRagdollDecl`, `m_activeRagdollDefaultTau`, `m_activeRagdollHingeTau`, `m_recoverFromRagdoll*`, `m_enableEarlyRagdoll`, `m_blockRagdoll`, `m_forbidRagdollRequests` | NPCs have **powered active ragdolls**, including while conscious (e.g. Windblast), with per-joint stiffness ("tau") and **get-up recovery**. This is a the reference ragdoll design-like layer that already exists. |
+| Constraints | `arkCpntConstraint` with `BallAndSocket`, `LimitedHinge`, `Prismatic`, `StiffSpring` and `Attachment` decls; `arkConstraintMotorAngular`/`Linear`; `arkCallbackConstraintMotor`; `arkConstraintMassModifier`; `hkpPositionConstraintMotor`; `hkpSpringDamperConstraintMotor`; `hkp6DofConstraintData`; scripting nodes `ConstraintBreak`, `ConstraintMoveTo` and `PhysicsConstraintControl` | A data-driven constraint component with motors: the building blocks of the reference grab design-style grab constraints. |
 | Throwing and hits | `arkCpntRigidBodyThrowable`, `arkCpntPlayerSensorThrowHit`, `arkThrowHitInfo`, `m_doThrowHits`, `m_throwHitActiveRagdoll`, `m_throwHitLinearImpulse`/`AngularImpulse`, `m_minShoveThrowHitSpeed`, `m_genuineThrowableWeapon`, `m_isHoldAndThrowObject`; cvars `ark_throw_enable_aim` and `ark_throw_shifting_*` (aim assist) | A native **throw-hit pipeline**: a thrown object that hits an NPC can knock them into an active ragdoll with impulses. |
 | Impact damage | `arkCpntContactDamage`, `m_minContactImpulseForDamage`, `m_maxContactImpulseForDamage`, `m_contactImpulseMaxDamage`, `m_swordImpulseScale`, `m_meleeImpulse`, `arkCpntAIPhysicsReaction` | Physics impacts deal damage by impulse natively, and sword hits push bodies. |
 | Carrying bodies | `arkPlayerStateCarryCorpse` and `DropCorpse`, `m_playerRefJointNameForCarry`, `m_midnightCarryIdle`/`Walk`, `m_chokeToCarryKeyLocation`, `arkCpntCorpsePossession`, `arkCpntEnvironmentalCorpse` | A carried body is bound to a **named player joint** and animated by carry scenes. |
@@ -195,7 +195,7 @@ The labels are INFERRED from geometry: the chains are monotonic, and the left an
 2. At the same moment, holster the player's weapon (native `Undraw`) and hide it.
 3. Grabbing the world copy with the existing physical grab, or a proximity grip, deletes it and draws the real weapon again.
 
-This mirrors HIGGS `DropObject` + `PickUpObject` and ROCK's place-and-reseat.
+This mirrors the reference grab design `DropObject` + `PickUpObject` and the same place-and-reseat.
 
 **Reverse engineering needed:**
 - spawning an entity from a decl at runtime;
@@ -215,7 +215,7 @@ This mirrors HIGGS `DropObject` + `PickUpObject` and ROCK's place-and-reseat.
 
 **Feasible.** Throw the world copy from 4.1, then score a hit one of two ways:
 - **(a) Native:** make the copy an `arkCpntRigidBodyThrowable` with throw-hit enabled (`m_doThrowHits`). The engine then applies `arkThrowHitInfo` impulses and `m_throwHitActiveRagdoll` itself.
-- **(b) Mod-side, as PLANCK does:** a per-frame sphere cast along the flying copy (0xc89bc0, already used for the blade), then `TakeDamage` with inflictor = the thrown copy and instigator = the player. Damage scales with speed × mass, times a thrown multiplier, with a per-victim cooldown.
+- **(b) Mod-side, as the reference ragdoll design does:** a per-frame sphere cast along the flying copy (0xc89bc0, already used for the blade), then `TakeDamage` with inflictor = the thrown copy and instigator = the player. Damage scales with speed × mass, times a thrown multiplier, with a per-victim cooldown.
 
 Start with (b): it reuses the verified sword-damage path. Point-first flight needs a fixed fly-direction rotation, as B&S `flyDirRef` does.
 
@@ -223,7 +223,7 @@ Start with (b): it reuses the verified sword-damage path. Point-first flight nee
 
 **Dead or unconscious bodies: feasible, and the strongest native foundation.** Two routes:
 
-- **(a) Constraint route (HIGGS physics grab):**
+- **(a) Constraint route (physics grab):**
   - Find the ragdoll bone body nearest the hand.
   - Attach a force-capped constraint between a keyframed hand body and that bone: ball-and-socket or stiff spring, using the engine's own `arkCpntConstraint`/motor classes or direct hknp constraint creation.
   - Cap the force at about mass × 500, fade it in over 0.1 s, and clamp inertia.
@@ -241,7 +241,7 @@ Reverse engineering needed for (a):
 Start by reading the ragdoll from a corpse and watching its body pool, read-only.
 
 **Living guards: possible, but the hardest part.** The engine already has conscious active ragdolls with recovery (Windblast, throw hits). Two routes:
-- **(a) Ragdoll on grab** (PLANCK `ragdollOnGrab`): grabbing a limb requests the native conscious active ragdoll, which is then driven as above. Release lets the native recovery stand them up. Reasonable for stuns and shoves, and for dragging a stunned guard.
+- **(a) Ragdoll on grab** (the reference ragdoll design `ragdollOnGrab`): grabbing a limb requests the native conscious active ragdoll, which is then driven as above. Release lets the native recovery stand them up. Reasonable for stuns and shoves, and for dragging a stunned guard.
 - **(b) Pull to AI movement:** turn the grabbed bone's displacement into the NPC's own movement, without any ragdoll. This needs reverse engineering of AI locomotion. Defer it.
 
 **Design guard:** a living guard being grabbed must fight back or break free. A grab on an unaware guard should trigger the native choke instead, which the mod already gestures. Otherwise the stealth balance breaks.
@@ -250,11 +250,11 @@ Start by reading the ragdoll from a corpse and watching its body pool, read-only
 
 Today the fingers follow the controller curl, and the mod mirrors the native sword grip.
 
-**Next step:** curl each finger until its fingertip curve meets the object's collision box, as HIGGS does. The mod already has object bounds and per-finger curls, so this is cheap with box collision. Per-item authored poses are the Bonelab `HandPose` equivalent: author a few (sword, pistol, bottle, body limb).
+**Next step:** curl each finger until its fingertip curve meets the object's collision box, as the reference grab design does. The mod already has object bounds and per-finger curls, so this is cheap with box collision. Per-item authored poses are the Bonelab `HandPose` equivalent: author a few (sword, pistol, bottle, body limb).
 
 ### 4.5 Physical hands and body
 
-**Hands:** add keyframed hand bodies (hknp box bodies driven by the velocity setter), so hands push props and doors, as HIGGS does. Needed for the HIGGS collision-filter rules: hands ignore the player capsule, and hands don't block the use ray.
+**Hands:** add keyframed hand bodies (hknp box bodies driven by the velocity setter), so hands push props and doors, as the reference grab design does. Needed for the reference collision-filter rules: hands ignore the player capsule, and hands don't block the use ray.
 
 **Body:** full Bonelab-style physics bodies conflict with the game's character controller and locomotion. That is out of scope; keep the IK body.
 
@@ -262,13 +262,13 @@ Today the fingers follow the controller curl, and the mod mirrors the native swo
 
 ### 4.6 Two-handed grips and holsters
 
-- **Two hands on the sword or a heavy object:** use the HIGGS axis-alignment math. The game has no two-handed weapons, so this is a mod-side pose solve over the weapon attachment.
+- **Two hands on the sword or a heavy object:** use the reference axis-alignment math. The game has no two-handed weapons, so this is a mod-side pose solve over the weapon attachment.
 - **Holster slots** at the hip and shoulder: the mod already has the shoulder-sheathe gesture. A physical hip slot for the pistol would be the same gesture pattern triggering a native equip change.
 
 ## 5. Ranked lessons for this mod
 
 1. **Damage goes through the engine's own hit and damage functions** (`TakeDamage`, native throw-hit), and the matching native hit is suppressed so nothing lands twice. The sword path already does this.
-2. **Weapons on the floor are real world objects,** and picking one up re-equips the real weapon (HIGGS / ROCK).
+2. **Weapons on the floor are real world objects,** and picking one up re-equips the real weapon (the reference grab design).
 3. **Two grab modes:** velocity-driven props (exists today), and force-capped motor constraints for ragdolls. Never unbounded force.
 4. **Bodies:** constrain the hand to the nearest ragdoll bone. For living guards, request the native active ragdoll on grab rather than fighting the animation.
 5. **Throws:** peak velocity from history, plus ω×r, plus movement. Ignore hand contacts for 0.1 s. The player is the attacker for a few seconds after a throw. Per-victim cooldown.

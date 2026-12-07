@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <memory>
+#include <vector>
 
 namespace d2vr {
 
@@ -40,8 +42,100 @@ struct WeaponBody {
     Vec3 sample{};           // the point the body's motion is sampled at: 60% of the way out (a poke is the tip's speed, a shove along the
                              // middle's; one velocity cannot be right for both. A blade's tip in a swing moves far faster than this point,
                              // which is what the sword's own impact poke is for)
+    // 2026-12-05 (user: "real weapons collision body, same as physical props contact"): the game mesh's surface points (weapon_surface_data.hpp,
+    // model frame) and the frame/scale they are posed by; the contact solve uses them instead of the beads when set. The beads stay the cull.
+    const float (*surface)[3]{};unsigned surface_n{};WorldTrackedPose frame{};double scale{1};bool reversed{};
+    std::shared_ptr<const void> surface_owner;   // v1648: keeps a COMPOSED surface (weapon_parts.hpp: base + upgrade parts) alive while the physics thread solves it; empty for the static tables
     bool valid() const {return count>0 && finite(breech) && finite(tip) && finite(sample);}
 };
+inline constexpr double weapon_surface_radius=.004;   // each surface point's ball: 1 cm cells, so a prop's corner meets the surface within ~3 mm
+// The surface in the world, as contact spheres (out is reused: no allocation once it has grown).
+inline void weapon_surface_spheres(const float (*surface)[3],unsigned n,const WorldTrackedPose& f,double scale,bool reversed,std::vector<ContactSphere>& out) {
+    out.clear();if(!surface) return;out.reserve(n);
+    const Vec3 fwd=f.basis[0]*(reversed?-scale:scale),side=f.basis[1]*scale,up=f.basis[2]*scale;
+    for(unsigned i=0;i<n;++i) out.push_back({f.position+fwd*surface[i][0]+side*surface[i][1]+up*surface[i][2],weapon_surface_radius});
+}
+
+// 2026-12-05 (user, headset v1639: "the sword tip and blade go through the objects; it should push the object instead"): the swept contact.
+// The service solves at the physics rate and sees the weapon only where it was last published (render rate); a blade tip at 5 m/s moves
+// 5-8 cm between two poses, so a 2 cm prop could lie wholly between them and never be touched. The current pose is solved first (a weapon
+// pressed into a prop: one solve, its real depth); when it pushes nothing, each surface point is moved from its previous published place to
+// its current one in steps of at most weapon_sweep_step and the first step that pushes is the contact, at the velocity those points moved
+// with (a tip strike is the tip's own speed, not the smoothed velocity of the blade's middle).
+// Cost (user: "mod CPU high"; lab weapon_sweep_lab): a point whose path never comes within weapon_cull_margin of the prop's box (the fitted
+// shape grown by its radius: the hull lies inside it), or whose hull plane distance (a lower bound of the hull distance) is past its reach,
+// never reaches the contact solve's hull query (whose edge/corner search walks every face of the hull).
+inline constexpr double weapon_sweep_step=.01,weapon_sweep_max=.5,weapon_cull_margin=.02,weapon_point_speed_max=12.,weapon_sweep_dt_max=.1;
+inline constexpr unsigned weapon_sweep_steps_max=48;
+// The deepest this many points (by the cheap bound) are solved: a pressed pistol muzzle has ~90 points within reach of a bottle, and a point
+// beyond a hull edge costs a walk over every face (~0.8 us each: 75 us a service in the lab). The deepest dozen carry the contact's normal and depth.
+inline constexpr unsigned weapon_contact_points=16;
+struct WeaponSweepResult {HandContact contact;Vec3 velocity{};unsigned steps{},step{},candidates{},solved{};};
+// The hull's largest plane distance at a world point, its radius taken off: never more than the true distance (-1e9: not a solid hull).
+inline double hull_plane_bound(const HullQuery& q,Vec3 world) {
+    const auto& w=q.shape->whole;if(!w.solid || w.planes.empty()) return -1e9;
+    const Vec3 d=world-q.pose.position;const Vec3 own=w.to_own({dot(d,q.pose.basis[0]),dot(d,q.pose.basis[1]),dot(d,q.pose.basis[2])});
+    double m=-1e300;for(const auto& p:w.planes) m=std::max(m,p[0]*own.x+p[1]*own.y+p[2]*own.z-p[3]);
+    return m-w.radius;
+}
+// prev: the same points at the previous published pose, dt the seconds between the two (prev empty or dt outside (0, weapon_sweep_dt_max]: the
+// current pose alone, at `velocity`). points/index: scratch, reused (no allocation once grown).
+inline WeaponSweepResult weapon_swept_contact(const std::vector<ContactSphere>& prev,const std::vector<ContactSphere>& cur,double dt,
+        const rig::HeldShape& shape,Vec3 velocity,Vec3 body_velocity,double mass,const HandContactConfig& cfg,const ContactInput& in,
+        std::vector<ContactSphere>& points,std::vector<unsigned>& index) {
+    WeaponSweepResult r{};r.contact.velocity=body_velocity;r.velocity=velocity;
+    const Vec3 ext=shape.half+Vec3{shape.radius,shape.radius,shape.radius};
+    const auto box=[&](Vec3 p) {const Vec3 d=p-shape.frame.position;   // outside the shape's box (0 inside): never more than the true distance
+        const double x=std::max(std::abs(dot(d,shape.frame.basis[0]))-ext.x,0.),y=std::max(std::abs(dot(d,shape.frame.basis[1]))-ext.y,0.),
+                     z=std::max(std::abs(dot(d,shape.frame.basis[2]))-ext.z,0.);
+        return std::sqrt(x*x+y*y+z*z);};
+    const double slack=in.engaged?cfg.engage_slack:0.,margin=weapon_cull_margin+slack;   // a sticky contact reaches engage_slack past the surface
+    const bool swept=prev.size()==cur.size() && dt>0 && dt<=weapon_sweep_dt_max;
+    // candidates: points whose path's box (in the prop's axes) meets the prop's box grown by the point's reach; per axis, no square root
+    index.clear();double travel=0;
+    const Vec3 o=shape.frame.position;const double e[3]{ext.x,ext.y,ext.z};
+    for(unsigned i=0;i<cur.size();++i) {
+        const Vec3 c=cur[i].centre-o;const double lim=cur[i].radius+margin;bool inside=true;
+        for(unsigned k=0;k<3 && inside;++k) {
+            const double u=dot(c,shape.frame.basis[k]),w=swept?dot(prev[i].centre-o,shape.frame.basis[k]):u;
+            inside=std::max(u,w)>=-e[k]-lim && std::min(u,w)<=e[k]+lim;
+        }
+        if(!inside) continue;
+        index.push_back(i);if(swept) travel=std::max(travel,length(cur[i].centre-prev[i].centre));
+    }
+    r.candidates=static_cast<unsigned>(index.size());
+    if(index.empty()) return r;
+    const bool sweep=swept && travel<=weapon_sweep_max;   // farther: a teleport or a snap turn carried it, not a swing
+    r.steps=sweep?std::clamp(static_cast<unsigned>(std::ceil(travel/weapon_sweep_step)),1u,weapon_sweep_steps_max):1u;
+    // One step: the candidates at t (1 = the current pose) that can reach the prop, solved at their own velocity. false: none can.
+    thread_local std::vector<std::pair<double,unsigned>> ranked;   // (bound, candidate) of one step
+    const auto solve=[&](double t,HandContact& out,Vec3& v) {
+        points.clear();ranked.clear();Vec3 moved{};
+        const auto at=[&](unsigned i) {return sweep?prev[i].centre+(cur[i].centre-prev[i].centre)*t:cur[i].centre;};
+        for(const unsigned i:index) {
+            const Vec3 p=at(i);
+            double bound=box(p);if(bound>cur[i].radius+margin) continue;
+            if(in.hull) {bound=hull_plane_bound(*in.hull,p);if(bound>cur[i].radius+slack) continue;}
+            ranked.push_back({bound-cur[i].radius,i});
+        }
+        if(ranked.empty()) return false;
+        if(ranked.size()>weapon_contact_points) {std::nth_element(ranked.begin(),ranked.begin()+weapon_contact_points,ranked.end());ranked.resize(weapon_contact_points);}
+        for(const auto& [bound,i]:ranked) {points.push_back({at(i),cur[i].radius});if(sweep) moved=moved+(cur[i].centre-prev[i].centre);}
+        v=velocity;
+        if(sweep) {v=moved*(1/(static_cast<double>(points.size())*dt));const double s=length(v);if(s>weapon_point_speed_max) v=v*(weapon_point_speed_max/s);}
+        ++r.solved;out=hand_contact(points,shape,v,body_velocity,mass,cfg,in);return true;
+    };
+    HandContact now{};Vec3 now_v=velocity;
+    const bool reached=solve(1.,now,now_v);
+    if(reached) {r.contact=now;r.velocity=now_v;r.step=r.steps;}
+    if((reached && now.push) || r.steps<2) return r;
+    for(unsigned k=1;k<r.steps;++k) {   // the current pose pushes nothing: did the weapon pass through the prop's surface on the way here?
+        HandContact c{};Vec3 v{};
+        if(!solve(static_cast<double>(k)/r.steps,c,v) || !c.push) continue;
+        r.contact=c;r.velocity=v;r.step=k;return r;
+    }
+    return r;
+}
 
 // The overlap is chosen so the union stays close to the box: spheres of radius r spaced s dip r - sqrt(r^2-(s/2)^2) below the surface
 // between them (2.2 mm at s = 0.7 r for a 3.5 cm barrel; ~6 mm for a 2 cm blade at the array's limit).

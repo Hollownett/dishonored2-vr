@@ -36,7 +36,7 @@ struct ClampHit {Vec3 point{},normal{};std::uintptr_t entity{};std::uint16_t mat
 // exclude: the body (its entity) the cast must not report (the native cast's source-body exclusion, request +0x68/+0x14).
 struct ClampSweep {Vec3 from{},to{};double radius{};bool valid{};std::optional<std::uintptr_t> exclude;};
 struct HandClampConfig {
-    double palm_radius=.05,skin=.005,plane_seconds=.1,release_speed=1.5,snap_gap=.35,snap_seconds=.25,
+    double palm_radius=.05,skin=.005,plane_seconds=.1,release_speed=1.5,catchup_speed=2.,snap_gap=.35,snap_seconds=.25,
            rearm_seconds=.1,gap_seconds=.25,haptic_cooldown=.08,speed_for_full=3.,
            look_ahead=.10,   // how far past the target the wall and exclusion probes sweep along the horizontal motion
            hold_seconds=.25; // strict mode: the longest the drawn hand waits for a sweep to validate its target; then it follows (0: wait forever, the old rule)
@@ -246,6 +246,7 @@ private:
     static constexpr std::size_t plane_capacity=8;
     struct Side {
         bool has{};std::uint64_t epoch{};double last_now{};ClampState state{ClampState::free};
+        bool lagging{};Vec3 lag_local{};   // v1626: where the hand is drawn relative to the target (root frame) while a hold's lag closes
         Vec3 prev_local{},shift_local{};std::array<Vec3,3> prev_basis_local{};  // root (level player) frame, C11
         std::array<ClampProbe,ClampInput::hand_capacity> hand{};std::size_t hand_count{};   // ClampInput::hand, this frame's
         Vec3 own_shift_local{};   // the clamp's own eased push: shift_local without what callers drew on top (note_drawn); the snap-back gap
@@ -305,7 +306,7 @@ private:
         store(s,in,in.target.position);
     }
     static void release(Side& s) {
-        s.state=ClampState::released;s.plane_count=0;s.shift_local={};s.own_shift_local={};
+        s.state=ClampState::released;s.plane_count=0;s.shift_local={};s.own_shift_local={};s.lagging=false;
         s.over_time=0;s.clear_time=0;s.overlap_count=0;s.hold_frames=0;s.hold_time=0;s.has_segment=false;s.slid_frames=1000;s.drawn_validated=false;
         s.has_clear_from=false;s.last_overlap=false;
         s.pending_casts={}; // an answer from before this release cannot rearm this generation
@@ -928,7 +929,7 @@ public:
             if(chest_inside || !finite(in.chest)) ++blocked_frames_[side];
             if(s.clear_time<cfg_.rearm_seconds-1e-9) {released_frame(s,in,out);return finish(s,out);}
             // Re-arm: the chest-to-controller path stayed clear, so the controller is in free space. prev = target.
-            s.state=ClampState::free;s.clear_time=0;s.plane_count=0;s.shift_local={};s.own_shift_local={};s.overlap_count=0;s.over_time=0;
+            s.state=ClampState::free;s.clear_time=0;s.plane_count=0;s.shift_local={};s.own_shift_local={};s.lagging=false;s.overlap_count=0;s.over_time=0;
             s.hold_frames=0;s.has_segment=false;s.slid_frames=1000;s.has_clear_from=false;s.last_overlap=false;
             s.pending_casts={}; // late chest answers cannot affect a newly rearmed palm generation
             s.prev_local=clamp_detail::local_point(in.root,in.target.position);
@@ -1015,12 +1016,25 @@ public:
         out.validated=validated;
         if(hold) {
             ++s.hold_frames;s.hold_time+=dt;out.held=true;out.drawn.position=held;out.shift=held-target;
+            // v1626: the hand continues from where the hold left it (not from the pre-hold push): the target that ran on during the hold otherwise pulls the hand across the whole lag in the first frame after it (a 10 cm jump)
+            s.lag_local=clamp_detail::local_vector(in.root,held-target);s.lagging=length(held-target)<=.25;   // a larger gap is a teleport or a turn: followed at once
             ++holds_[side];if(s.hold_frames==1) ++hold_runs_[side];hold_longest_s_[side]=std::max(hold_longest_s_[side],s.hold_time);   // v1423 status
         } else {
             if(validated) s.hold_frames=0;
             s.over_time=length(own)>cfg_.snap_gap?s.over_time+dt:0;
             if(s.over_time>cfg_.snap_seconds) {snap(side,s,out);released_frame(s,in,out);return finish(s,out);}
-            out.drawn.position=p;out.shift=shift;
+            // v1626 (user, headset: the hands jump in a corner): after a hold the target has run on, and the hand used to cross the whole lag in
+            // one frame (4 m/s hands: 10 cm). It now closes the lag at catchup_speed from where the hold left it, never into a known plane.
+            Vec3 q=p;
+            if(s.lagging && !legacy_relative_lead_) {
+                if(feasible) {
+                    const Vec3 c=target+clamp_detail::rotate(in.root.basis,s.lag_local);
+                    q=c+clamp_detail::clamp_length(p-c,cfg_.catchup_speed*dt);
+                    if(!solve(s,in.target.basis,q) || !finite(q)) q=p;
+                    if(length(q-p)<1e-6) s.lagging=false;else s.lag_local=clamp_detail::local_vector(in.root,q-target);
+                } else s.lagging=false;
+            }
+            out.drawn.position=q;out.shift=shift;
             s.shift_local=clamp_detail::local_vector(in.root,shift);s.own_shift_local=clamp_detail::local_vector(in.root,own);
         }
 
@@ -1201,5 +1215,35 @@ inline Vec3 meet_drawn(const HandClamp& clamp,unsigned side,const ClampOutput& o
     if(!held_elsewhere && out.contact) {const double into=dot(shift,out.contact->normal);if(std::isfinite(into) && into<0) shift=shift-out.contact->normal*into;}
     return clamp.keep_out(side,target.basis,(held_elsewhere?out.drawn.position:target.position)+shift,prop);
 }
+
+// 2026-12-05 (user, headset v1639: "the hand jumps from point to point when I stroke a corner"; tests/hand_smooth_lab.cpp (C)): at a convex edge
+// each answered cast brings a plane whose normal is tilted a little further round the edge (the sweep's first touch), and the clamp projects the
+// pressed-in target onto it: the drawn hand steps sideways by depth * (the normal's turn), 4-10 mm per answer at 3 cm of press, a staircase at
+// the game's cast rate. A free hand's drawn offset from the target (drawn - target) now follows the clamp's with a 35 ms ease and is kept out of
+// every plane the clamp holds (keep_out): tangent steps glide, nothing enters a surface (any tangent plane of a convex edge holds the hand out of
+// it). Visual only: the clamp is told its own hand (note_drawn). Reset on a yield, a release, a re-acquire or a gap. build/legacy-clamp-draw-ease: off.
+class ClampDrawEase {
+public:
+    static constexpr double tau=.035,max_lag=.05;   // s; m: the eased offset is never farther than this from the clamp's
+    inline static bool legacy=false;
+    Vec3 step(unsigned side,bool active,const HandClamp& clamp,const WorldTrackedPose& target,Vec3 drawn,double dt,std::optional<std::uintptr_t> met={}) {
+        if(side>1) return drawn;
+        auto& s=side_[side];
+        if(legacy || !active || !finite(drawn) || !finite(target.position) || !std::isfinite(dt) || dt<=0 || dt>.1) {s={};return drawn;}
+        const Vec3 want=drawn-target.position;
+        if(!s.have) {s.offset=want;s.have=true;return drawn;}
+        s.offset=s.offset+(want-s.offset)*(1-std::exp(-dt/tau));
+        const Vec3 lag=s.offset-want;const double l=length(lag);
+        if(l>max_lag) s.offset=want+lag*(max_lag/l);
+        const Vec3 p=clamp.keep_out(side,target.basis,target.position+s.offset,met);
+        if(!finite(p)) {s={};return drawn;}
+        s.offset=p-target.position;
+        return p;
+    }
+    void reset(unsigned side) {if(side<2) side_[side]={};}
+private:
+    struct Side {Vec3 offset{};bool have{};};
+    std::array<Side,2> side_{};
+};
 
 } // namespace d2vr

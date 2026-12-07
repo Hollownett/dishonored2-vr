@@ -40,7 +40,7 @@ inline std::optional<TrackedPose> wrist_hud_pose(const TrackedPose& hand,const T
     return TrackedPose{centre+normal*.07,basis_quaternion(cross(up,normal),up,normal)};
 }
 // ---------------------------------------------------------------------------------------------------------------
-// The left-wrist watch (v1013 placement and visibility, v1015 content). The rival mod anchors a square crop of the
+// The left-wrist watch (v1013 placement and visibility, v1015 content). The watch anchors a square crop of the
 // game's own health/mana/equipped-item cluster to the left controller: face out of the back of the hand, 5 cm out of
 // it and 8 cm back along the forearm, 8.5 cm wide, shown only while the face and the head's gaze point at it. These
 // are physical offsets, derived here from the same OpenXR grip pose the hands are built from; no headset-specific
@@ -68,7 +68,7 @@ struct WristWatchPose {
     WristWatchAngles angles;
 };
 // Face on the back of the left hand, upright to the head. Pure geometry: returns the pose and the two visibility
-// angles even when the watch would be hidden, so tests and the state machine see the same numbers the rival uses.
+// angles even when the watch would be hidden, so tests and the state machine see the same numbers the watch uses.
 inline std::optional<WristWatchPose> wrist_watch_pose(const TrackedPose& left_grip,const TrackedPose& head) {
     if(!finite(left_grip.position) || !finite(head.position)) return {};
     try {
@@ -87,7 +87,7 @@ inline std::optional<WristWatchPose> wrist_watch_pose(const TrackedPose& left_gr
         const double facing=std::acos(std::clamp(dot(normal,toward_eye),-1.,1.))*180./pi;
         const double gaze_deg=std::acos(std::clamp(dot(gaze,toward_eye*-1.),-1.,1.))*180./pi;
         // "Upright": the head's up projected on the face. When the head looks along the face plane, fall back to the
-        // hand's own up and then to the forearm, so the quaternion is always finite; the rival keeps its last roll here.
+        // hand's own up and then to the forearm, so the quaternion is always finite; the last roll is kept here.
         auto up=rotated(head_q,{0,1,0});
         up=up-normal*dot(up,normal);
         if(length(up)<.2) {up=rotated(grip,{0,1,0});up=up-normal*dot(up,normal);}
@@ -133,11 +133,11 @@ private:
     bool shown_{};double alpha_{};
 };
 // ---------------------------------------------------------------------------------------------------------------
-// The game's MasterHUD cluster inside the captured HUD surface (v1015). These are the rival mod's measured constants
+// The game's MasterHUD cluster inside the captured HUD surface (v1015). These are measured constants
 // (WristHud.cpp ClusterCentre, measured at 1902x973, 1280x720, 2560x1080, 1896x1968 and 1440x1440): the interface is
 // laid out in a centred 16:9 frame of height hs = min(H, W*9/16). The ring centre is 0.1465*hs right of that frame's
 // left edge and 0.133*hs + 0.0327*(H - hs) down from the top of the surface. The crop side is 0.33*hs. The constants
-// are numbers/ideas only; no rival code is copied.
+// are numbers/ideas only; no third-party code is copied.
 inline constexpr double wrist_watch_cluster_centre_x=.1465;
 inline constexpr double wrist_watch_cluster_centre_y=.133;
 inline constexpr double wrist_watch_cluster_letterbox=.0327;
@@ -148,7 +148,7 @@ struct WristWatchClusterRect {
     bool valid() const noexcept {return side>0 && right>left && bottom>top;}
 };
 // The captured HUD surface is the game's per-eye interface target (for example 2316x2476 in the v1014 session). The
-// formula is applied in that surface's top-left pixel space, exactly as the rival applies it to its mirrored texture.
+// formula is applied in that surface's top-left pixel space, exactly as the watch applies it to its mirrored texture.
 inline WristWatchClusterRect wrist_watch_cluster_rect(unsigned surface_width,unsigned surface_height) noexcept {
     if(!surface_width || !surface_height) return {};
     const double w=static_cast<double>(surface_width),h=static_cast<double>(surface_height);

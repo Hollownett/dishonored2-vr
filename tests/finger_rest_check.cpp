@@ -1,4 +1,4 @@
-// The empty hand's rest pose (finger_ik.hpp finger_rest_degrees, 2026-11-28: CyberpunkVRPort's recorded rest grip): an open hand in the air is
+// The empty hand's rest pose (finger_ik.hpp finger_rest_degrees, 2026-11-28: a recorded rest grip): an open hand in the air is
 // drawn in it, each joint closes from it to the fist without a step back, a palm on a surface fades it to v1523's relaxed floor, a contact still
 // caps it, no_rest_pose is v1523 exactly, and the real rigs' contact result carries the hand's side.
 #include "../src/finger_ik.hpp"

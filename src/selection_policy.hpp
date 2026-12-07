@@ -99,7 +99,12 @@ template<class Targets> PalmPick pick_by_palm(const PalmProbe& probe,const Targe
 }
 // What a hand's physical lane picked (NativeGrab::focus_score, plan Task 5): its raw palm cost, the runner-up's cost and the distance from the
 // palm point. Read by the grip-alone decision (Task 6) and the grab_focus status block.
-struct FocusScore {std::uint64_t id{};PalmKind kind{};double cost{},runner_up{},distance{};std::uintptr_t entity{};};   // entity: the picked body's entity
+struct FocusScore {std::uint64_t id{};PalmKind kind{};double cost{},runner_up{},distance{};std::uintptr_t entity{};int bone{-1};};   // bone: a living pick's ragdoll bone (native_rigid_body.hpp order), else -1
+// 2026-12-05 (user, headset v1634: "grabbing an NPC's hand or body always falls back to the choke"): an upper arm or forearm is a grab even while
+// the game offers his choke or takedown; the chest, neck and head stay the choke's (headset 2026-11-01: a fist at the collar must choke).
+inline constexpr bool living_arm_bone(int bone) {return bone==5 || bone==6 || bone==7 || bone==8 || bone==9 || bone==10;}   // + his hands (headset v1639)   // entity: the picked body's entity
+inline constexpr bool living_leg_bone(int bone) {return bone>=11 && bone<=16;}   // v1655: thighs, calves, feet
+inline constexpr bool living_limb_bone(int bone) {return living_arm_bone(bone) || living_leg_bone(bone);}
 // Per-hand hover identity and diagnostics.
 class PalmSelection {
 public:

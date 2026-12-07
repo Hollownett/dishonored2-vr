@@ -4,7 +4,7 @@ Goal (user): Bonelab / Half-Life: Alyx hands. Grab anything physical, hit walls,
 full finger IK. All cheap on CPU.
 
 Sources: the read-only audit of the mod (this doc's matrix), [research-bonelab-alyx-hands.md](research-bonelab-alyx-hands.md)
-(HIGGS/PLANCK verified at code level; Bonelab and Alyx only secondary), and [research-itr2-hands.md](research-itr2-hands.md)
+(the reference hand-physics and ragdoll designs verified at code level; Bonelab and Alyx only secondary), and [research-itr2-hands.md](research-itr2-hands.md)
 (static RE of Into the Radius 2, the reference game on the user's PC; BONELAB is not installed).
 
 ## What already exists (default on)
@@ -26,16 +26,16 @@ Sources: the read-only audit of the mod (this doc's matrix), [research-bonelab-a
 ## Gaps vs Bonelab/Alyx, ranked by what the player feels
 
 1. **No contact haptics.** About 30 fixed `pulse()` calls; nothing for touching, hitting, grabbing or holding weight.
-   HIGGS: 10 ms pulse scaled by speed and mass^0.6, a grab pulse fading over 0.1 s. Cost ~0.
-2. **Weight is not felt.** The force cap exists, but the player does not slow down with a heavy object (HIGGS: 0.675 x mass, max 75%)
+   the reference grab design: 10 ms pulse scaled by speed and mass^0.6, a grab pulse fading over 0.1 s. Cost ~0.
+2. **Weight is not felt.** The force cap exists, but the player does not slow down with a heavy object (the reference grab design: 0.675 x mass, max 75%)
    and the hand does not visibly lag under heavy objects.
 3. **Hits don't scale with hand speed.** A punch or slap does nothing special: props get a capped push, guards get the yank.
    Want a speed-gated impulse (>2.5 m/s, one event per 0.3 s) on props and a fist hit on NPCs.
 4. **No two-handed holds.** Two hands on one body only split its mass. No two-hand sword, no two-hand crate or corpse,
-   no off-hand pose solve (HIGGS: main hand drives position, off hand blends orientation 0.5-1.0).
+   no off-hand pose solve (the reference grab design: main hand drives position, off hand blends orientation 0.5-1.0).
 5. **Living guards can't be grabbed by a limb.** They have no ragdoll until knocked out; the pull-and-stagger probe was never run live.
 6. **Old corpses can't be dragged.** Ragdolls go static a few minutes after a load.
-7. **Finger wrap is re-solved continuously.** HIGGS and Alyx solve once at grab and then hold the result, which is steadier and cheaper.
+7. **Finger wrap is re-solved continuously.** the reference grab design and Alyx solve once at grab and then hold the result, which is steadier and cheaper.
    Ours is memoised, but held poses still re-solve when the shape key moves; the thumb has needed six fixes.
 8. **No physical drawers or levers; no hand climbing.**
 
@@ -43,7 +43,7 @@ Sources: the read-only audit of the mod (this doc's matrix), [research-bonelab-a
 - **ITR2** (static RE): one physics hand body per side, driven by a PD force/torque controller
   (position gain 500, velocity 20, rotation 3500, angular velocity 500), VRExpansionPlugin grips with a secondary (two-hand) grip,
   and **authored per-object hand poses** (hand sockets + data table) blended from open to grab. No procedural finger fitting.
-- **HIGGS** (Skyrim VR, Havok): keyframed hand box, held objects on a position-motor constraint, finger curl solved once at grab.
+- **the reference grab design** (Havok): keyframed hand box, held objects on a position-motor constraint, finger curl solved once at grab.
 - So both shipped games author poses per object class. Phase 2 adds a small per-class pose table (sword hilt, pistol grip,
   bottle, book, limb, corpse wrist/ankle) on top of the procedural wrap, used where the wrap looks wrong.
 
@@ -112,7 +112,7 @@ Hook points (read-only map, line numbers as of 2026-11-06 20:15; recheck before 
 refusal in `native_grab.hpp`). Now (off switch `build/no-two-hand`):
 - The second hand may grab a held prop (props only; corpses keep one hand per bone, two bones as before).
 - The earlier hand drives the body. `PhysicalGrab::target()` turns its goal about the main hand by the shortest arc that puts the second
-  hand's grasp point (`hand_in_object()`) on the line toward the second hand (HIGGS: main = position, off hand = orientation).
+  hand's grasp point (`hand_in_object()`) on the line toward the second hand (the reference grab design: main = position, off hand = orientation).
 - The later (secondary) hand writes nothing; it stays bound, so it is drawn on the prop and releases normally.
 - Releasing one hand while the other holds throws nothing; a secondary left alone `reseat()`s on the current pose (no jump).
 - Each hand takes half the mass (existing `share`); the walk slowdown counts the prop once.

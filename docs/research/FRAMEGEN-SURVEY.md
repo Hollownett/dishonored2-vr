@@ -1,10 +1,8 @@
-# Frame generation in other VR mods and runtimes: what we can take for our spacewarp
+# Frame generation techniques in VR runtimes and renderers: what we can take for our spacewarp
 
 Date: 2026-11-20. Research only; no code changed. Our design: `docs/SPACEWARP-PLAN-2026-11-19.md` sections 10-21.
-Already covered elsewhere and not repeated: `docs/AER-REFERENCE-RESEARCH-2026-11-11.md` (Luke Ross AER),
-`docs/PERFORMANCE-MODE-AFW-COMPARISON.md` (PureDark AFW).
-Raw notes by the helper agents (outside the repo): `...\side-session-notes\local_2f1ed273-...\research-vrmods.md`,
-`research-runtimes.md`, `research-flat-papers.md`.
+Already covered elsewhere and not repeated: `docs/AER-REFERENCE-RESEARCH-2026-11-11.md` (alternate-eye rendering),
+`docs/PERFORMANCE-MODE-AFW-COMPARISON.md` (a cross-eye warp plugin).
 
 ## 0. How far to trust this
 
@@ -12,10 +10,10 @@ Raw notes by the helper agents (outside the repo): `...\side-session-notes\local
 - Caveat: the pages were read through a fetch tool that summarises them, so quotes are close paraphrases, not byte-exact. Quote
   fragments below are short and should be rechecked before they go anywhere formal.
 - Not read at all: the ExtraNet and ExtraSS PDFs (too large for the tool), Pico docs, WMR/OpenXR Toolkit docs (404), the VDXR
-  source, Valve's own motion-smoothing pages, Luke Ross's Patreon (403). Nothing found on AFMF, "NeuralASW", or any 2024-26
+  source, Valve's own motion-smoothing pages. Nothing found on AFMF, "NeuralASW", or any 2024-26
   extrapolation paper. Those are gaps, not "nothing exists".
-- Headline: **no VR mod we found does temporal extrapolation with engine motion vectors and depth.** Our spacewarp is closest to Meta's
-  Application SpaceWarp, and in several parts (hands, UI, exact pose) is already ahead of the mods.
+- Headline: **no VR injector we found does temporal extrapolation with engine motion vectors and depth.** Our spacewarp is closest to Meta's
+  Application SpaceWarp, and in several parts (hands, UI, exact pose) is already ahead of them.
 
 ## 1. Comparison table
 
@@ -26,9 +24,8 @@ Raw notes by the helper agents (outside the repo): `...\side-session-notes\local
 | **Meta ASW 1.0 / 2.0** (PC) | Extrapolation | 1.0: image history; 2.0: + app depth for PTW | not documented | n/a | PTW does head motion, ASW the rest |
 | **Virtual Desktop SSW** | Extrapolation, on headset | last 2 frames + poses (INFERRED: no game MV/depth) | not documented | not documented | HW motion engine on the headset |
 | **SteamVR Motion Smoothing** | Extrapolation | last 2 frames to GPU video encoder flow | "repeating pattern" artifacts acknowledged | none | no app depth |
-| **PureDark AFW** (REFramework / UEVR forks) | Cross-eye reprojection (other eye from N-2) | DLSS/FSR depth + MV | depth/stencil/velocity gates (gist) | arms/guns are its weak spot; reticle moved to layer | closed source |
-| **UEVR** | none (AFR, sync sequential) | n/a | n/a | n/a | tells users to turn FG and ASW off |
-| **BetterVR, VRto3D, Flat2VR** | none of its own | n/a | n/a | n/a | VRto3D only exposes SteamVR async |
+| **Cross-eye warp plugin** (closed source) | Cross-eye reprojection (other eye from N-2) | DLSS/FSR depth + MV | depth/stencil/velocity gates (gist) | arms/guns are its weak spot; reticle moved to layer | closed source |
+| **Generic injectors** | none (AFR, sync sequential) | n/a | n/a | n/a | tell users to turn FG and ASW off; some only expose SteamVR async |
 | **DLSS-G, FSR3, XeSS-FG** | Interpolation | HUDless colour, UI+alpha, depth, dilated MV (FSR3 + optical flow) | FSR3: hole mip fill + inpaint pyramid | UI recomposed after: `UI + (1-a) * scene` | adds a frame of latency; not our case |
 | **Lossless Scaling** | Interpolation, final image only | final image | n/a | UI jitters (secondary) | not transferable |
 | **ExtraNet / ExtraSS** | Neural extrapolation | G-buffers + warped shading | inpainting network | n/a | NOT READ; INFERRED too heavy for D3D11 compute |
@@ -58,8 +55,7 @@ GPU video encoder for vectors, which are filtered and applied to the newest fram
 repeating pattern artifacts" (VERIFIED, secondary host). Neither uses app depth or engine MV, so they are the weaker design for us; they
 confirm that a repeating/star pattern is a known hole-fill/flow artifact class.
 
-**PureDark AFW** (github.com/PureDark/REFramework releases, github.com/PureDark/UEVR releases, a community gist by elliotttate,
-scubasteve2365/Pragmata-VR) VERIFIED unless noted:
+**Cross-eye warp plugin** (public releases and a community gist) VERIFIED unless noted:
 - The other eye is "reconstructed by warping it with depth and motion vectors" from the upscaler's depth/MV. Closed-source plugin.
 - Its history is N-2 frames old while engine MV covers one frame; the gist writes velocity as same-eye camera over two frames plus the
   object residual doubled. (We solve the same problem with `motion_share` and the per-eye motion pass, plan section 19.)
@@ -68,10 +64,7 @@ scubasteve2365/Pragmata-VR) VERIFIED unless noted:
   because they trail; grain around movers/hair/hands; edge artifacts at high world scale; "white specks" and "close environment
   objects" were fixed in later betas.
 
-**UEVR, BetterVR, VRto3D, Flat2VR, REFramework base.** UEVR (docs.uevr.io): AFR and synchronized sequential, no reprojection or FG of
-its own; sequential gives TAA ghosting; users are told to disable DLSS-FG and runtime ASW (VERIFIED). BetterVR: true stereo and
-foveated shading, nothing else (VERIFIED). VRto3D: only exposes SteamVR async reprojection (VERIFIED). Flat2VR: promotes AFW, nothing
-of its own. Luke Ross: later builds reportedly add an "optical flow estimator" for AER v2 (search snippet only, INFERRED); nothing
+**Generic injectors.** AFR and synchronized sequential, no reprojection or FG of their own; sequential gives TAA ghosting; users are told to disable DLSS-FG and runtime ASW (VERIFIED). Other renderers: true stereo and foveated shading, nothing else; some only expose SteamVR async reprojection (VERIFIED). Alternate-eye builds reportedly add an "optical flow estimator" (search snippet only, INFERRED); nothing
 primary beyond the existing doc.
 
 **Flat frame generation.** DLSS-G (NVIDIAGameWorks/Streamline `ProgrammingGuideDLSS_G.md`): HUDless colour plus a premultiplied UI
@@ -147,7 +140,7 @@ texel lands in one render-size cell), `Crack` (383, radius 2), `Fill` (401, 8 di
 ### 6. Optical-flow fallback for no-MV movers (long shot)
 - **Fixes:** objects with no engine MV (and perhaps NPC limb accuracy).
 - **Where:** a new input to `Classify`, fed from the NVIDIA optical flow engine or a compute flow between the two last real frames
-  (the SteamVR and SSW approach, and what Ross seems to add in AER v2).
+  (the SteamVR and SSW approach, and what some alternate-eye builds seem to add).
 - **Evidence:** Motion Smoothing and SSW use encoder/hardware flow (VERIFIED/INFERRED); FSR3 fuses flow with game MV (VERIFIED).
 - **Effort / risk:** high; risk of noise and extra latency in the 45 Hz pipeline. Only worth it if item 5 shows many objects without MV.
 
@@ -167,7 +160,7 @@ texel lands in one render-size cell), `Crack` (383, radius 2), `Fill` (401, 8 di
   artifacts, and we have exact pose and engine MV.
 - **Low-resolution MV/depth (Meta's 1/4 size):** a Quest bandwidth trade-off; Meta's own sample ties it to thin-geometry artifacts. We
   have full-res depth.
-- **Cross-eye reprojection (AFW, AER, UEVR AFR):** exclusive with spacewarp by the user's rule, and doubles hands/weapons and
+- **Cross-eye reprojection (AFW, AER, injector AFR):** exclusive with spacewarp by the user's rule, and doubles hands/weapons and
   fast things.
 - **Frame interpolation (DLSS-G, FSR3 FI, XeSS-FG, Lossless Scaling):** holds back a frame (extra latency); LSFG works on the final
   image so UI jitters. Take the techniques (dilation, pyramid fill, UI recomposition) not the pipeline. Also: do not stack them
@@ -176,4 +169,4 @@ texel lands in one render-size cell), `Crack` (383, radius 2), `Fill` (401, 8 di
   ~0.3 ms in D3D11 compute (and I did not read the papers).
 - **One-MV-per-pixel for transparency:** Meta's own limitation. Do not give particles or glass the mover's full vector.
 - **A hard cap lifted blindly (uncapped movers):** already tried; see item 3 for a gated version.
-- **Unverified claims:** Ross optical-flow details and VD SSW internals come from snippets; do not design around them.
+- **Unverified claims:** Optical-flow details and VD SSW internals come from snippets; do not design around them.

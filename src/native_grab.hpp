@@ -22,6 +22,7 @@
 #include "corpse_diagnostics.hpp"
 #include "right_grip_owner.hpp"
 #include "selection_policy.hpp"
+#include "grip_decision.hpp"
 #include "grab_intent_buffer.hpp"
 #include <atomic>
 #include <mutex>
@@ -34,6 +35,7 @@
 #include <type_traits>
 #include "hold_sync.hpp"
 #include "held_render_pose.hpp"
+#include "native_live_pose.hpp"
 #include <limits>
 #include <cmath>
 namespace d2vr {
@@ -285,7 +287,7 @@ private:
         // candidate, the hold (no `held` body: nothing is ever written to him), the choke/takedown reservation and the events for the game thread.
         struct LivingSeen {std::uintptr_t entity{};std::uint32_t id{};UINT64 seen{};};std::vector<LivingSeen> living_npcs;
         std::optional<LivingBone> living_focus,living_candidate,living_started,hard_pull;std::optional<LivingHold> living;UINT64 living_tick{};
-        std::optional<std::pair<std::uintptr_t,std::array<float,3>>> pull_request;std::uint32_t reserved_npc{};UINT64 reserved_tick{};   // G3 thin props (Task 7): the last prop near this hand whose body or bounds were refused, and why
+        bool living_followed{};std::optional<std::pair<std::uintptr_t,std::array<float,3>>> pull_request;std::uint32_t reserved_npc{};UINT64 reserved_tick{};   // G3 thin props (Task 7): the last prop near this hand whose body or bounds were refused, and why
         bool pending_release{},release_throw{},attempted{},acquired{},decision_deferred{};
         double tow{},tow_recovery{}; // a dragged body's pelvis follows its grabbed limb at this distance (set on the first motor write); tow_recovery: plan_tow's stale-frame recovery time
         void reset_tow() {tow=0;tow_recovery=0;last_tow=0;}
@@ -516,7 +518,11 @@ private:
             const Vec3 point{(*pos)[0],(*pos)[1],(*pos)[2]};
             if(!finite(point) || length(point-p.hand.position)>grab_retain_distance+3)return {};
             if(guard) {
-                if(living_enabled_ && palm_bones && !ragdoll_pushable_state(read_,*entity) && length(point-p.hand.position)<=living_seen_m) note_living(lane,*entity,*id,now);
+                ++living_seen_guard_;if(!palm_bones) ++living_no_palm_;
+                if(living_enabled_ && palm_bones && !ragdoll_pushable_state(read_,*entity) && length(point-p.hand.position)<=living_seen_m) {
+                    note_living(lane,*entity,*id,now);++living_noted_;
+                    NativeLivePose::offer_head_test(read_,base_,*entity,length(point-p.hand.position),p.hand.position);   // dev knob build/live-pose-head-test (M1): a flag test when off
+                }
                 // A guard the game offers a choke or takedown for is no body to grab (headset 2026-11-01: a fist at his collar in
                 // combat held him physically for up to 7 s and the choke never started); the press stays the game's.
                 if(npc_reserved(*id,now)) return {};
@@ -549,9 +555,9 @@ private:
             lane.focus=grab_focus_candidate(list,p.palm,lane.selection,tuning_,excluded,excluded_handle,std::max(grab_acquire_distance,tuning_.body_gate_m),false,now,&pick,   // v1141 (user feedback 2026-11-11: "body grabbing doesn't work much"): bones acquire at body_gate_m, props keep .25 (their own list)
                 living_targets.empty()?nullptr:&living_targets,&living_pick);
             if(living_pick) {
-                const auto& target=living_targets[*living_pick];lane.living_focus=living_bones[*living_pick];
+                const auto& target=living_targets[*living_pick];lane.living_focus=living_bones[*living_pick];++living_picks_;
                 if(const auto s=palm_cost(p.palm,target,tuning_.hover_radius_m,grab_retain_distance)) {
-                    lane.score=FocusScore{target.id,target.kind,s->cost,std::isfinite(pick.runner_up)?pick.runner_up:0.,s->distance,lane.living_focus->entity};
+                    lane.score=FocusScore{target.id,target.kind,s->cost,std::isfinite(pick.runner_up)?pick.runner_up:0.,s->distance,lane.living_focus->entity,lane.living_focus->bone};
                     const auto to=s->point-palm_point(p.palm);lane.palm_dot=length(to)>1e-9?dot(p.palm.direction,to*(1/length(to))):1.;
                 }
             }
@@ -606,7 +612,8 @@ private:
     // ---- G6 (plan Task 14): living NPCs ----------------------------------------------------------------------------------------------------
     static constexpr double living_seen_m=3.;static constexpr UINT64 living_seen_ms=500,reserve_ms=250;
     bool living_enabled_=true,living_pull_enabled_{};   // build/no-living-hold clears living_enabled_ (install); the pull follows NativeWeaponHands::living_pull_enabled
-    std::atomic<UINT64> living_holds_{},living_hard_pulls_{},living_releases_{};
+    std::atomic<UINT64> living_holds_{},living_hard_pulls_{},living_releases_{},living_topple_yank_{},living_topple_balance_{},living_anchored_frames_{},living_at_limb_frames_{},living_max_stretch_mm_{};
+    std::atomic<UINT64> living_seen_guard_{},living_no_palm_{},living_noted_{},living_picks_{},living_offered_{},living_fist_{},living_grip_{},living_no_pose_{},living_refused_far_{},living_refused_reserved_{},living_refused_body_{};   // diagnosis: where a living hold stops
     void note_living(Lane& lane,std::uintptr_t entity,std::uint32_t id,UINT64 now) {
         for(auto& n:lane.living_npcs) if(n.entity==entity) {n.id=id;n.seen=now;return;}
         if(lane.living_npcs.size()<8) {lane.living_npcs.push_back({entity,id,now});return;}
@@ -624,10 +631,11 @@ private:
         auto& lane=lanes_[side];const auto& p=lane.published;const auto& other=lanes_[1-side];
         lane.living_npcs.erase(std::remove_if(lane.living_npcs.begin(),lane.living_npcs.end(),[&](const auto& n){return now<n.seen || now-n.seen>living_seen_ms;}),lane.living_npcs.end());
         for(const auto& n:lane.living_npcs) {
-            if(npc_reserved(n.id,now) || (other.living && other.living->grasp().entity==n.entity)) continue;
+            if(other.living && other.living->grasp().entity==n.entity) continue;
+            const bool reserved=npc_reserved(n.id,now);   // his choke/takedown is offered: only his arms are a grab
             std::optional<PalmTarget> best;std::optional<LivingBone> best_bone;double best_cost=std::numeric_limits<double>::infinity();
             for(int bone=0;bone<17;++bone) {
-                if(!living_hold_bone(bone)) continue;
+                if(!living_hold_bone(bone,NativeLivePose::installed()) || (reserved && !living_limb_bone(bone))) continue;
                 const auto b=living_bone(read_,base_,n.entity,bone);
                 if(!b || b->entity_id!=n.id) continue;
                 PalmTarget t;t.id=b->entity_id;t.kind=PalmKind::living;t.priority=tuning_.priority(PalmKind::living);
@@ -642,16 +650,26 @@ private:
     void living_tick(Lane& lane,UINT64 now,bool usable) {
         const auto grasp=lane.living->grasp();const auto& p=lane.published;
         const auto bone=living_bone(read_,base_,grasp.entity,grasp.bone);
-        LivingTick t;t.controller=p.hand.position;t.bone=bone?bone->position:grasp.position;t.hand_velocity=p.palm.velocity;t.grip=p.grip;
+        const unsigned side=static_cast<unsigned>(&lane-&lanes_[0]);
+        NativeLivePose::publish(side,p.hand.position);   // live pose (live-grab-design.md): the hook reads the raw controller, answers with where it left the held point
+        const auto posed=bone?NativeLivePose::grip(side):std::nullopt;
+        LivingTick t;t.controller=p.hand.position;t.bone=posed?*posed:bone?bone->position:grasp.position;t.hand_velocity=p.palm.velocity;t.grip=p.grip;t.followed=lane.living_followed;t.posed=posed.has_value();   // v1658: topple measured against the followed limb
         t.dt=lane.living_tick && now>lane.living_tick?static_cast<double>(now-lane.living_tick)/1000.:0.;t.epoch=p.epoch;
-        t.alive=bone && bone->entity_id==grasp.entity_id && usable && !npc_reserved(grasp.entity_id,now);
+        t.alive=bone && bone->entity_id==grasp.entity_id && usable && (!npc_reserved(grasp.entity_id,now) || living_limb_bone(grasp.bone));
         lane.living_tick=now;
         const auto step=lane.living->tick(t);
-        if(step.hard_pull) {lane.hard_pull=grasp;++living_hard_pulls_;}
+        if(!step.release) {   // v1660 counters: anchored grab frames, frames the drawn hand sits at the limb (beyond reach), the largest stretch
+            ++living_anchored_frames_;if(step.stretch>0) ++living_at_limb_frames_;
+            const UINT64 mm=static_cast<UINT64>(step.stretch*1000.);UINT64 cur=living_max_stretch_mm_.load();while(mm>cur && !living_max_stretch_mm_.compare_exchange_weak(cur,mm)) {}
+        }
+        if(step.hard_pull) {lane.hard_pull=grasp;++living_hard_pulls_;++(step.by_yank?living_topple_yank_:living_topple_balance_);}
         if(step.pull_step && living_pull_enabled_ && !step.release)
             if(const auto at=rig::value<std::array<float,3>>(read_,grasp.entity+0x300))
                 lane.pull_request=std::make_pair(grasp.entity,std::array<float,3>{static_cast<float>((*at)[0]+step.pull_step->x),static_cast<float>((*at)[1]+step.pull_step->y),(*at)[2]});
-        if(step.release) {lane.living.reset();lane.anchor_view={};if(!step.hard_pull) ++living_releases_;return;}
+        if(step.release) {
+            NativeLivePose::release(side,step.hard_pull || !bone);   // a yank / death / ragdoll: records stop now; otherwise the hook blends out over 150 ms
+            lane.living.reset();lane.anchor_view={};if(!step.hard_pull) ++living_releases_;return;
+        }
         lane.anchor_view=HoldAnchorView{true,step.anchor,now,false,false,grasp.entity,grasp.bone,-1,0,true};
     }
     static bool same_body(const NativeRigidBody& a,const NativeRigidBody& b) {
@@ -1030,9 +1048,13 @@ private:
         if(lane.living_candidate && physical_usable && p.grip>=.35f && !lane.held) {   // G6: a grip-alone press on a living NPC's collar or arm
             const auto c=*lane.living_candidate;lane.living_candidate.reset();
             const auto bone=living_bone(read_,base_,c.entity,c.bone);
-            if(bone && bone->entity_id==c.entity_id && !npc_reserved(c.entity_id,now) && length(bone->position-p.hand.position)<=grab_acquire_distance+bone->radius) {
-                lane.living.emplace(*bone,p.hand.position,p.epoch,living_pull_enabled_);lane.living_tick=now;lane.living_started=*bone;lane.acquired=true;++living_holds_;
+            if(bone && bone->entity_id==c.entity_id && (!npc_reserved(c.entity_id,now) || living_limb_bone(c.bone)) && length(bone->position-p.hand.position)<=grab_acquire_distance+bone->radius) {
+                lane.living_followed=false;lane.living.emplace(*bone,p.hand.position,p.epoch,living_pull_enabled_);lane.living_tick=now;lane.living_started=*bone;lane.acquired=true;++living_holds_;
                 lane.anchor_view=HoldAnchorView{true,bone->position,now,false,false,bone->entity,bone->bone,-1,0,true};
+                {   // live pose: the point of him the hand seats on (LivingHold's anchor rule) is the grip the hook keeps on the hand; no live pose = today's hold
+                    const Vec3 gap=p.hand.position-bone->position;const double d=length(gap);
+                    if(NativeLivePose::begin(read_,base_,side,bone->entity,bone->entity_id,bone->bone,d>bone->radius && bone->radius>0?bone->position+gap*(bone->radius/d):p.hand.position,p.hand.position)) lane.living_followed=true;else ++living_no_pose_;   // v1655: a hold without live pose (reason: live_pose.refusals / last_start)
+                }
             }
             return;
         }
@@ -1596,7 +1618,8 @@ public:
     std::optional<FocusScore> focus_score(unsigned side,UINT64 now,UINT64 max_age_ms=250) {
         if(side>=2) return {};
         std::lock_guard<std::mutex> lock(mutex_);const auto& lane=lanes_[side];
-        if(!lane.focus || !lane.score || !lane.focus_tick || now<lane.focus_tick || now-lane.focus_tick>max_age_ms) return {};
+        // v1654: a living NPC's pick has a living_focus and no lane.focus (his bones are no rigid bodies): v1626-v1652 never gave it to the grip decision
+        if((!lane.focus && !(lane.living_focus && lane.score && lane.score->kind==PalmKind::living)) || !lane.score || !lane.focus_tick || now<lane.focus_tick || now-lane.focus_tick>max_age_ms) return {};
         return lane.score;
     }
     // {buffered_grabs, buffer_expired} of this hand since install.
@@ -1616,8 +1639,9 @@ public:
     std::optional<std::pair<std::uintptr_t,std::array<float,3>>> take_living_pull(unsigned side) {if(side>=2) return {};std::lock_guard<std::mutex> lock(mutex_);auto v=lanes_[side].pull_request;lanes_[side].pull_request.reset();return v;}
     void living_pull(bool enabled) {std::lock_guard<std::mutex> lock(mutex_);living_pull_enabled_=enabled;}
     bool living_enabled() {std::lock_guard<std::mutex> lock(mutex_);return living_enabled_;}
-    struct LivingCounters {UINT64 holds{},hard_pulls{},releases{};};
-    LivingCounters living_counters() const {return {living_holds_.load(),living_hard_pulls_.load(),living_releases_.load()};}
+    struct LivingCounters {UINT64 holds{},hard_pulls{},releases{},seen_guard{},no_palm{},noted{},picks{},offered{},fist{},refused_far{},refused_reserved{},refused_body{},grip{},no_pose{},topple_yank{},topple_balance{},anchored_frames{},at_limb_frames{},max_stretch_mm{};};
+    LivingCounters living_counters() const {return {living_holds_.load(),living_hard_pulls_.load(),living_releases_.load(),living_seen_guard_.load(),living_no_palm_.load(),living_noted_.load(),living_picks_.load(),living_offered_.load(),
+        living_fist_.load(),living_refused_far_.load(),living_refused_reserved_.load(),living_refused_body_.load(),living_grip_.load(),living_no_pose_.load(),living_topple_yank_.load(),living_topple_balance_.load(),living_anchored_frames_.load(),living_at_limb_frames_.load(),living_max_stretch_mm_.load()};}
     // G3 (Task 8): the stage-0 hit owners' registry indices for this hand's discovery (taken within 250 ms), from NativeInteractionAim::hint_indices.
     void hints(unsigned side,const std::array<unsigned,8>& indices,UINT64 tick) {if(side>=2) return;std::lock_guard<std::mutex> lock(mutex_);lanes_[side].hints=indices;lanes_[side].hint_tick=tick;}
     // Status: is the LOS (obstruction) query required (on whenever the physical grab is attached to the interaction aim), and the hover LOS counters.
@@ -1756,8 +1780,18 @@ public:
             if(candidate) {const auto gap=focus_gap(lane,*candidate);const auto candidate_gate=candidate->bone<0?(candidate->limb>=0?limb_reach_m:grab_acquire_distance):bone_gate;if(!gap || *gap>candidate_gate) candidate.reset();}   // v1088: a severed limb at its reach
             lane.candidates.clear();lane.living_candidate.reset();
             // G6 (Task 14): only a grip-alone press holds a living NPC (the fist keeps today's yank); his bone within the grip-alone gate
-            if(!candidate && grip_alone && living_enabled_ && lane.living_focus && lane.score && lane.score->kind==PalmKind::living &&
-               lane.score->distance<=gate && !npc_reserved(lane.living_focus->entity_id,now)) {lane.living_candidate=lane.living_focus;eligible=true;}
+            // v1654 (headset v1652: picks 770, offered 0): the fist (grip + trigger, grip_alone false) is the physical grab (user 2026-10-13), so it reaches this
+            // too; the old `grip_alone &&` kept every fist out. A fist on his arm or collar grabs even with his choke offered (arms only then); never a choke.
+            if(candidate) {if(lane.living_focus && lane.score && lane.score->kind==PalmKind::living) ++living_refused_body_;}
+            else if(living_enabled_ && lane.living_focus && lane.score && lane.score->kind==PalmKind::living) {
+                if(!grip_alone) ++living_fist_;else ++living_grip_;   // v1655: grip_on_living
+                // headset v1639: the decision grabs a living bone within body_gate_m, so the lane must too (it used the 10 cm grip_alone gate)
+                switch(living_verdict(lane.score->distance,bone_gate,npc_reserved(lane.living_focus->entity_id,now),lane.living_focus->bone)) {
+                    case LivingVerdict::too_far: ++living_refused_far_;break;
+                    case LivingVerdict::choke_reserved: ++living_refused_reserved_;break;
+                    case LivingVerdict::offer: lane.living_candidate=lane.living_focus;eligible=true;++living_offered_;break;
+                }
+            }
             if(candidate) {
                 lane.candidates.push_back(*candidate);
                 if(obstruction_required_ && lane.obstruction && lane.obstruction->request.hover && cleared(lane,*candidate,now)) ++hover_used_;

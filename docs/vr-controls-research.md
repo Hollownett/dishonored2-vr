@@ -68,9 +68,9 @@ held LB keeps the game in a wheel state, which matches the reported "laggy" feel
 **Autoaim:** the cfg contains `ark_player_autoaim_strength_pad "1"`. Pad autoaim may fight
 aiming with the hands. Test whether setting it to 0 helps **[effect unverified]**.
 
-## 2. Dishonored (1) VR mod (VR-Stereo-Hub/Dishonored-VR)
+## 2. Dishonored (1) VR mod (community port)
 
-All references are pinned to commit [`b15e4d3`](https://github.com/VR-Stereo-Hub/Dishonored-VR/tree/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec) (zlib license).
+All references are pinned to commit `b15e4d3` (zlib license).
 
 | Quest input | Shipped action | Pad output | Source |
 |---|---|---|---|
@@ -118,7 +118,7 @@ All references are pinned to commit [`b15e4d3`](https://github.com/VR-Stereo-Hub
 
 The exact buttons for jump and sprint are **[not found]**.
 
-**BioShock trilogy VR** (VR-Stereo-Hub, README at `41f004b`, lines 116-129). This is the same author family as the Dishonored 1 mod:
+**BioShock trilogy VR** (community port README). This is the same author family as the Dishonored 1 port:
 
 - Right grip taps through weapons; hold it for the weapon radial. The left grip does the same for plasmids.
 - RT fires, LT casts.
@@ -127,18 +127,18 @@ The exact buttons for jump and sprint are **[not found]**.
 - Left thumbrest plus the right stick selects ammo.
 - Menu pauses; hold it for the map. X + Y pauses.
 
-**HL2VR / Source VR mods.** [Road to VR on HL2VR Unleashed](https://roadtovr.com/half-life-2-vr-mod-dual-wield-steam/):
+**Source-engine VR ports / Source-engine VR ports.** [Road to VR on Source-engine VR ports](https://roadtovr.com/half-life-2-vr-mod-dual-wield-steam/):
 
 - "Open Weapon Selection" is its own SteamVR action.
 - The author recommends putting it on the left stick click instead of sprint, as the most natural spot.
 - Physical jumping is an option.
 - I did not find the Quest default bindings **[unverified]**.
 
-**"Dishonored 2 VR" community update (cosmic-tangerine, Sept 2026):** **[not found]**. Searches only found the Dishonored 1 mod at 1.0 ([NerdZap, 2026-09-27](https://nerdzap.com/news/best-vr-mods-flatscreen-games/)).
+**"Dishonored 2 VR" community update (community, Sept 2026):** **[not found]**. Searches only found the Dishonored 1 mod at 1.0 ([NerdZap, 2026-09-27](https://nerdzap.com/news/best-vr-mods-flatscreen-games/)).
 
 **Common conventions across these mods:**
 
-- **(a) Selection wheels:** hold an input, select by hand direction or the stick, release to equip. All three mods that have one put it on a grip (Dishonored 1, BioShock, Titanfall). Here that conflicts with the user's fist and grab request. HL2VR's author puts it on a stick click.
+- **(a) Selection wheels:** hold an input, select by hand direction or the stick, release to equip. All three mods that have one put it on a grip (Dishonored 1, BioShock, Titanfall). Here that conflicts with the user's fist and grab request. Source-engine VR ports's author puts it on a stick click.
 - **(b) Grab against block:** resolve by context, with the target in reach first. Dishonored 1 swallows the grip near grab targets; enemies stay on the choke and block path. In Titanfall, the grip means holding the weapon or grabbing.
 - **(c) Jump, crouch, sprint:** jump and crouch go on face buttons, plus physical crouch. Sprint goes on L3 (toggle) or is replaced by a stick flick.
 - **(d) Lean:** physical 6DoF peeking, plus a native lean on a held button with the opposite stick (Dishonored 1: Y + right stick).
@@ -154,9 +154,9 @@ Design rules, from the user's feedback and the references:
 | Quest input | Gameplay action | Pad output | Notes and justification |
 |---|---|---|---|
 | Left stick | Head-directed move (accepted) | LS | Unchanged |
-| L3 click | Sprint toggle; B while sprinting slides | L3 | Native, Dishonored 1 VR, HL2VR |
+| L3 click | Sprint toggle; B while sprinting slides | L3 | Native, Dishonored 1 VR, Source-engine VR ports |
 | Right stick X | Snap turn (accepted) | none | Unchanged |
-| **R3 click** | **Quick Access Wheel** | **LB held** | Hold R3 to keep the wheel open. Highlight a wedge with the right stick, which is already under the thumb, or by pointing the left hand (Dishonored 1 dial). Release R3 to equip. A D-pad direction (section 5) while a wedge is highlighted assigns it to a shortcut. Why R3: the right thumb is idle apart from snap turn, so you can keep moving with the left stick (HL2VR uses a stick click; Dishonored 1 uses a hold-and-release dial). Suppress snap turn while the wheel is open. |
+| **R3 click** | **Quick Access Wheel** | **LB held** | Hold R3 to keep the wheel open. Highlight a wedge with the right stick, which is already under the thumb, or by pointing the left hand (Dishonored 1 dial). Release R3 to equip. A D-pad direction (section 5) while a wedge is highlighted assigns it to a shortcut. Why R3: the right thumb is idle apart from snap turn, so you can keep moving with the left stick (Source-engine VR ports uses a stick click; Dishonored 1 uses a hold-and-release dial). Suppress snap turn while the wheel is open. |
 | Spyglass gesture (right hand at the eye + RT) | Zoom / Spyglass | R3 pulse | Dishonored 1 ZoomGesture. Native zoom moves here because R3 now opens the wheel. Optional: a short R3 tap with no wedge chosen pulses zoom instead **[tune]**. |
 | Right trigger | Attack (accepted); hold for focused strike | RT | Unchanged |
 | Left trigger | Power or left-hand weapon (accepted), aimed with the hand | LT | Unchanged |

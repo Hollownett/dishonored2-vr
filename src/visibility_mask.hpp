@@ -1,5 +1,5 @@
 #pragma once
-// v1105 probe (read-only, Metro Exodus VR research 2026-11-08): how much of each eye image the lenses hide (XR_KHR_visibility_mask,
+// v1105 probe (read-only, a shipped VR port research 2026-11-08): how much of each eye image the lenses hide (XR_KHR_visibility_mask,
 // hidden triangles) and how much of the image we actually render is wasted (hidden by the mask, or outside the runtime's FOV because
 // the render frustum is symmetric or canted). Pure math, no OpenXR types, so the lab check runs it.
 //

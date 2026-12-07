@@ -277,12 +277,14 @@ void grazing_slides() {
     r.move_x({.5,0,.5},p.x,1,ignore);
     for(int i=0;i<5;++i) r.step(p);
     const int before=r.holds;
+    int since_hold=99;
     for(int i=0;i<90;++i) {
         p.z+=speed*dt;
-        const auto o=r.step(p);
+        const auto o=r.step(p);since_hold=o.held?0:since_hold+1;
         CHECK(o.state==ClampState::contact);
         CHECK(o.drawn.position.x>=.945-1e-9 && o.drawn.position.x<=.95);
-        if(!o.held) CHECK(std::abs(o.drawn.position.z-p.z)<=1e-3 && std::abs(o.drawn.position.y)<=1e-9);
+        // v1626: a hold's lag closes at catchup_speed instead of in one frame
+        if(!o.held) CHECK((since_hold>8?std::abs(o.drawn.position.z-p.z)<=1e-3:std::abs(o.drawn.position.z-p.z)<.2) && std::abs(o.drawn.position.y)<=1e-9);
     }
     CHECK(r.holds-before<=static_cast<int>(r.lead()));
   }
@@ -713,11 +715,13 @@ void fast_wall_slide_no_stutter() {
         r.step({.5,0,.5});
         r.move_x({.5,0,.5},1.,1,ignore);
         for(int i=0;i<10;++i) r.step({1.,0,.5});
-        int holds=0;
+        int holds=0,since_hold=99;
         r.move_to({1.,0,.5},{1.,4,.5},speed,[&](const ClampOutput& o,Vec3 t) {
-            holds+=o.held;
+            holds+=o.held;since_hold=o.held?0:since_hold+1;
             CHECK(std::abs(o.drawn.position.x-.945)<1e-6);
-            if(!o.held) CHECK(std::abs(o.drawn.position.y-t.y)<1e-9);
+            // v1626: the lag a hold leaves closes at catchup_speed (not in one frame), so the hand is on the target again within 8 frames
+            if(!o.held && since_hold>8) CHECK(std::abs(o.drawn.position.y-t.y)<1e-9);
+            if(!o.held) CHECK(o.drawn.position.y<=t.y+1e-9 && t.y-o.drawn.position.y<.2);
         });
         CHECK(holds<=static_cast<int>(r.lead()));   // one cast cycle at the onset: 1 frame, or 2 in C14 alternate mode
     }

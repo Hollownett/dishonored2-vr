@@ -20,7 +20,7 @@ The pose/image pairing was checked in the sim with `build/alt-pose-trace` and `t
 - 6801 one-eye frames at 138 fps: 0 mismatches;
 - 7644 one-eye frames at 105 fps (4400x4700 eyes): 0 mismatches.
 
-Each eye carries its own image and pose. The remaining effect is the nature of alternate-eye rendering: the two eyes show the world one game frame apart. At headset frame rates (about 44 fps paired in this session) this reads as a double image when you move or turn. Head rotation is reprojected, but stick turning, walking and animation are not. UEVR's documentation says the same of AFR: the eyes are not synchronized.
+Each eye carries its own image and pose. The remaining effect is the nature of alternate-eye rendering: the two eyes show the world one game frame apart. At headset frame rates (about 44 fps paired in this session) this reads as a double image when you move or turn. Head rotation is reprojected, but stick turning, walking and animation are not. a generic injector's documentation says the same of AFR: the eyes are not synchronized.
 
 Performance mode is now **off by default** for new installs. An existing install keeps its choice: turn it off in the launcher under Settings → Features → "performance mode".
 

@@ -49,7 +49,7 @@ inline bool native_region_readable(const MEMORY_BASIC_INFORMATION& r) noexcept {
 //     covers an unmap inside the TTL and native_readable_range_forget drops a verdict that faulted, from the slots and the list.
 inline constexpr std::uint64_t native_region_readable_ttl_ms=2500,native_region_readable_stagger_ms=1000,native_region_unreadable_ttl_ms=200;
 // v1457+ours: Hollow's v1394 recent-region list and TTLs, with a 4-way set-associative table (1024 sets of four, the same memory as
-// 2048 direct slots). Indurhra's v1300 profile (sim, AFW, idle) found the direct table's misses were 91% "the slot holds ANOTHER
+// 2048 direct slots). the upstream port's v1300 profile (sim, AFW, idle) found the direct table's misses were 91% "the slot holds ANOTHER
 // still-valid region" (two live regions under one 64 KB-block index); the recent list answers misses inside big regions, the ways
 // answer the aliasing. Keys, TTLs, readability rules and forget-on-fault are Hollow's.
 struct NativeRegionCache {

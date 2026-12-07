@@ -130,11 +130,11 @@ trace before changing capture ownership or crop classification.
 
 ## Dishonored1 reference
 
-Pinned D1 source [HUD layout](https://raw.githubusercontent.com/VR-Stereo-Hub/Dishonored-VR/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec/src/core/gfx/hud_layout.cpp)
+Pinned D1 source HUD layout
 lines35–67 distinguishes measured native prompt draws, unmeasured fallbacks,
 full-screen vignette draws and owned reading contexts. Its prompt claiming
 rectangle is measured for D1; it is not a verified D2 crop. The
-[menu immersion source](https://raw.githubusercontent.com/VR-Stereo-Hub/Dishonored-VR/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec/src/game/dishonored/menu_immersion.cpp)
+menu immersion source
 provides reference practices for render-only head tracking and owned menu state.
 Use the ownership and lifecycle practice rather than transplanting D1's memory
 layouts or screen coordinates into D2.

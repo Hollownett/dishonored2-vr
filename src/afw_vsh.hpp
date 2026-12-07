@@ -1,6 +1,6 @@
 #pragma once
 // AFW (alternate frame warping), open source: VR Stereo Hub's held-eye rebuild from their Dishonored 1 VR mod
-// (third_party/vsh_afw, zlib license, modified), replacing the closed PureDark plugin. In alternate-eye gameplay the engine renders one
+// (third_party/vsh_afw, zlib license, modified), replacing the earlier closed plugin. In alternate-eye gameplay the engine renders one
 // eye per displayed frame; the other (held) eye is REBUILT from two sources, each with its own depth: the fresh eye of this moment
 // (near content: the hands, the weapon, and the world a moved hand or a turn uncovered) and the held eye's own last image (the
 // world from its own viewpoint, carried by the camera change since). Moved content is caught by the stale test.
@@ -50,7 +50,7 @@ struct Tuning {
     std::atomic<float> near_range{0.04f};
     std::atomic<float> held_depth{9.f};     // their compression: still-pair stereo disparity of the held sword measured 9.0 (the rig 5.0)
     std::atomic<bool>  mask{true};          // the fresh eye's player-rig mask (arms, body, held weapon) is the foreground, not a depth limit
-    // Kept from the PureDark backend so old knob files and commands still parse; unused by this backend.
+    // Kept from the earlier plugin backend so old knob files and commands still parse; unused by this backend.
     std::atomic<float> ignore_motion_threshold{2.5f},jitter_scale{0.f},motion_scale{1.f};std::atomic<bool> reset_on_gap{true};
     std::atomic<int> max_frame_gap{1},halo{2};
 };

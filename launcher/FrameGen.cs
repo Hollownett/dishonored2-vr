@@ -80,7 +80,7 @@ public static class FrameGen
                 "Or set it Off now: SteamVR > Settings > Video > Per-application video settings > " + gameName + ".";
             Replace(settingsPath, WriteOverride(json, off, appSection));
             if (!recorded) File.WriteAllText(stateFile, current);
-            return "SteamVR Motion Smoothing switched off for " + gameName + ": spacewarp generates the in-between frames (put back when Spacewarp is Off).";
+            return "SteamVR Motion Smoothing switched off for " + gameName + ": the mod's Spacewarp extrapolates the missing frames (put back when Spacewarp is Off).";
         }
         if (current != off) { File.Delete(stateFile); return null; }  // the user changed it since: theirs now
         if (steamVrRunning) return "SteamVR is running, so its Motion Smoothing for " + gameName + " is put back at the next launch with SteamVR closed.";

@@ -8,7 +8,7 @@ The candidate allows **Game TAA** (mode 1) when the pinned ABI, projection jitte
 
 ## Native ownership and implementation
 
-The reference is EternalVR's [TAA hooks](https://github.com/ArcadaLabs-Jason/EternalVR/blob/12b31c836a84593f7e207ff2946d92062d7554e6/src/vkcore/taa_hooks.hpp) and [stereo temporal investigation](https://github.com/ArcadaLabs-Jason/EternalVR/blob/12b31c836a84593f7e207ff2946d92062d7554e6/docs/rig-findings/stereo-temporal.md). Its separation of temporal state by logical eye informed this implementation. Dishonored 2 offsets and calling conventions were verified independently against executable SHA-256 `b671f8249422862bf557d00aab2f4bb671ed4515cc10ad8a8a9decad84516180`.
+The reference is the id Tech reference's TAA hooks and stereo temporal investigation. Its separation of temporal state by logical eye informed this implementation. Dishonored 2 offsets and calling conventions were verified independently against executable SHA-256 `b671f8249422862bf557d00aab2f4bb671ed4515cc10ad8a8a9decad84516180`.
 
 Native Setup at RVA `374e40` rolls three disjoint 64-byte current matrix blocks (`7390`, `7450`, `7510`) to previous blocks (`7410`, `74d0`, `7590`) when the native counter changes. Old render-copy position at `3a78` becomes previous position at `3a84`. Jitter at `7850` rolls to `7858` on every call, even with an unchanged counter. Setup then rebuilds current matrices. Native reset byte `bcfc` replaces previous matrices/position with newly generated current values.
 

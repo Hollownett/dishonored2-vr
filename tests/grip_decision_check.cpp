@@ -29,8 +29,24 @@ int main() {
         in.physical->distance=.25;in.physical->kind=PalmKind::bone;
         assert(decide_grip_alone(in,tuning,.25)==GripAloneChoice::grab);
         in.physical->distance=.29;assert(decide_grip_alone(in,tuning,.25)!=GripAloneChoice::grab);
-        in.physical->kind=PalmKind::living;in.physical->distance=.20;in.native_fresh=true;   // a living NPC keeps the hand-on-him gate
-        assert(decide_grip_alone(in,tuning,.25)!=GripAloneChoice::grab);
+        // 2026-12-05 (user, headset v1627): an aware living guard is grabbed within body_gate_m, even with a gun drawn (fast_native) and
+        // when he is the hand's own native target; an offered takedown (unaware: the choke) or a choke keeps Use.
+        // v1655 (user, headset v1653: grab NPC joints): grip alone grabs a living joint within body_gate_m - hand, forearm, upper arm, chest, thigh, calf;
+        // the neck and head are the choke's, a hand at his neck chokes, the chest keeps the choke while his choke/takedown is offered; limbs grab even then;
+        // a drawn gun (fast_native), an occupied hand or a distance beyond the gate leaves it to the rules below (Use).
+        in.physical->kind=PalmKind::living;in.physical->distance=.20;in.native_fresh=true;
+        for(const int bone:{2,5,6,7,8,9,10,11,12,14,15}) {in.physical->bone=bone;in.takedown_offered=false;assert(decide_grip_alone(in,tuning,.25)==GripAloneChoice::grab);}
+        for(const int bone:{5,6,7,8,9,10,11,12,14,15}) for(const bool offered:{false,true}) {in.physical->bone=bone;in.takedown_offered=offered;in.choke_owns=offered;assert(decide_grip_alone(in,tuning,.25)==GripAloneChoice::grab);}
+        in.takedown_offered=false;in.choke_owns=false;
+        for(const int bone:{3,4}) {in.physical->bone=bone;assert(decide_grip_alone(in,tuning,.25)!=GripAloneChoice::grab);}   // neck, head: the choke's
+        in.physical->bone=2;in.takedown_offered=true;assert(decide_grip_alone(in,tuning,.25)==GripAloneChoice::use);in.takedown_offered=false;   // chest + offer: the choke
+        in.choke_owns=true;assert(decide_grip_alone(in,tuning,.25)==GripAloneChoice::use);in.choke_owns=false;
+        in.physical->bone=6;in.hand_at_neck=true;assert(decide_grip_alone(in,tuning,.25)!=GripAloneChoice::grab);in.hand_at_neck=false;   // palm within 12 cm of his neck: choke
+        in.fast_native=true;assert(decide_grip_alone(in,tuning,.25)==GripAloneChoice::use);in.fast_native=false;
+        in.occupied=true;assert(decide_grip_alone(in,tuning,.25)==GripAloneChoice::use);in.occupied=false;
+        in.physical->distance=.30;assert(decide_grip_alone(in,tuning,.25)!=GripAloneChoice::grab);in.physical->distance=.20;
+        in.native=PalmTarget{};in.native->id=in.physical->entity;in.native->kind=PalmKind::usable;assert(decide_grip_alone(in,tuning,.25)==GripAloneChoice::grab);in.native.reset();   // his own Talk (Y) / pickpocket (trigger) target: the grip still grabs
+        in.physical->bone=-1;
     }
 
     const GrabTuning t;const double hover=t.hover_radius_m;
@@ -77,7 +93,7 @@ int main() {
         assert(std::abs(prop.distance-.02)<1e-9 && palm_cost(probe(),table,hover,grab_acquire_distance)->distance>.19);
         assert(decide_grip_alone(input(table,prop),t,hover)==GripAloneChoice::grab);
         auto living=prop;living.kind=PalmKind::living;   // ruling H6: an awake NPC's bone is a grab too
-        assert(decide_grip_alone(input(table,living),t,hover)==GripAloneChoice::grab);
+        assert(decide_grip_alone(input(table,living),t,hover)==GripAloneChoice::grab);   // v1655: his joint under the palm is a grab
     }
     {   // Outside the hand sphere: buffer the press, then use; entering the sphere catches it.
         const auto prop=physical(box(7,PalmKind::prop,{.31,0,.015},.05,t));assert(std::abs(prop.distance-.26)<1e-9);
@@ -137,13 +153,10 @@ int main() {
     }
     {   // I1: a living NPC's native target on HIM (choke, talk, knock-out) is Use; a corpse's own carry stays grab. His hold waits for a current verdict.
         const auto npc_box=box(0x9100,PalmKind::usable,{.07,0,.015},.3,t);auto bone=physical(box(16,PalmKind::living,{.07,0,.015},.05,t));
-        bone.entity=0x9100;assert(decide_grip_alone(input(npc_box,bone),t,hover)==GripAloneChoice::use);
-        bone.kind=PalmKind::bone;assert(decide_grip_alone(input(npc_box,bone),t,hover)==GripAloneChoice::grab);
+        bone.entity=0x9100;assert(decide_grip_alone(input(npc_box,bone),t,hover)==GripAloneChoice::grab);   // v1655: his own native target (Talk is Y) does not take the grip
+        bone.kind=PalmKind::bone;assert(decide_grip_alone(input(npc_box,bone),t,hover)==GripAloneChoice::grab);   // a corpse bone still grabs
         bone.kind=PalmKind::living;
-        auto in=input(std::nullopt,bone,1050);in.native_fresh=false;assert(decide_grip_alone(in,t,hover)==GripAloneChoice::pending);   // stale verdict: pending
-        in.now_ms=1120;assert(decide_grip_alone(in,t,hover)==GripAloneChoice::pending);   // past the 100 ms fresh wait, inside the 150 ms window: still pending for a living NPC
-        in.now_ms=1160;assert(decide_grip_alone(in,t,hover)==GripAloneChoice::use);        // window over: native, never an unverified living hold
-        in=input(std::nullopt,bone,1000);assert(decide_grip_alone(in,t,hover)==GripAloneChoice::grab);   // fresh "none": the hold
+        auto in=input(std::nullopt,bone,1000);assert(decide_grip_alone(in,t,hover)==GripAloneChoice::grab);   // v1655: grip alone grabs him
     }
     {   // I2: the left hand at the hip or with a gun out is Use at the edge (no 150 ms buffer), even for a prop on the palm or nothing in reach
         auto in=input(std::nullopt,std::nullopt,1000);in.fast_native=true;assert(decide_grip_alone(in,t,hover)==GripAloneChoice::use);
@@ -154,6 +167,9 @@ int main() {
             b.fast_native=false;b.takedown_offered=true;assert(decide_grip_alone(b,t,hover)==GripAloneChoice::grab);
             b.choke_owns=true;assert(decide_grip_alone(b,t,hover)==GripAloneChoice::use);
             b.choke_owns=false;b.occupied=true;assert(decide_grip_alone(b,t,hover)==GripAloneChoice::use);
+            // headset v1642: the gun hand's grip on a corpse whose bones are out of the palm's pick still drags it (buffer, then grab), never the blocked Use
+            {const PalmTarget corpse{0x7777,PalmKind::usable,{-.5,-.5,-.5},{.5,.5,.5}};auto c=input(corpse,std::nullopt,1000);c.native_corpse=true;c.fast_native=true;
+             assert(decide_grip_alone(c,t,hover)!=GripAloneChoice::use);c.now_ms=1000+static_cast<std::uint64_t>(t.grab_buffer_ms)+10;assert(decide_grip_alone(c,t,hover)==GripAloneChoice::grab);}
             b.occupied=false;b.physical->distance=.30;assert(decide_grip_alone(b,t,hover)==GripAloneChoice::use);   // out of reach: the old rule
         }
         in=input(std::nullopt,std::nullopt,1000);assert(decide_grip_alone(in,t,hover)==GripAloneChoice::pending);   // without it the H1 buffer still runs

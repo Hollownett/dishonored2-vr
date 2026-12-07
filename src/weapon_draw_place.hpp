@@ -671,6 +671,7 @@ enum Stage:unsigned {rejected,no_views,no_certificate,far_away,ambiguous,unbound
 // Sides::hands-1 there, with body = true; place / near_place = the true side (0..2), which Place's own census uses.
 struct Result {int side{-1},eye{-1},hint{-1};Stage stage{rejected};bool alt{},extra{};int near_side{-1};bool near_like{};bool predicted{};int age{};   // v1239: predicted match / ring age
     int place{-1},near_place{-1};bool body{};
+    bool mark_only{};   // 2026-12-05: matched a mark-only side (Side::mark_only): name the hand, keep the draw as it is
     // 2026-11-28: the placed draw's model matrix is a reflection of the engine's (a reflected target: the right forearm Voltaic as the exact mirror
     // of the left one); q = inverse(engine model) * placed model, the model-space correction its other model rows take (ObjectMotion::reflect_rows)
     bool reflect{};Mat q{};};
@@ -690,6 +691,7 @@ struct Sides {static constexpr unsigned hands=2,all=3,body=2;};
 struct Side {
     bool valid{},have_prev{},bound{},rigid{};   // rigid (v1223): a held thing (reach > 0): its draws use RigidLocal's settled L
     bool provisional{};   // v1284 (plan C2): a weapon published at its engine frame (B = F) while its G is not known yet
+    bool mark_only{};   // 2026-12-05: published (B = F) only to name its draws' hand - a thing the game carries in stereo: marked held, never placed
     double reach{};   // v1067: >0 = this side's own match radius (a held thing: 0.5 m since v1072, its parts sit at offsets from F)
     std::uint32_t prev_frame{};
     Mat model{},delta{},prev{},relative{},bound_frame{},prev_bound{};
@@ -1098,7 +1100,7 @@ public:
             }
             out.valid=true;out.model=model;out.reach=reach_s;out.rigid=reach_s>0;out.src=staged_[s].src;out.nsrc=staged_[s].nsrc;
             if(!bound_s || !finite(*bound_s)) {last_[s]={};continue;}   // no G yet: no placement, no previous chain
-            out.bound=true;out.bound_frame=*bound_s;out.provisional=staged_[s].provisional;
+            out.bound=true;out.bound_frame=*bound_s;out.provisional=staged_[s].provisional;out.mark_only=staged_[s].mark_only;
             if(out.provisional) provisional_renders_.fetch_add(1,std::memory_order_relaxed);
             out.delta=mul(*bound_s,inverse_model);
             {   // v1304: each part's place on the weapon (see Side::extra_r)
@@ -1215,6 +1217,7 @@ public:
     // v145817 (user, DOTO headset v145816: "with any second weapon the Voltaic becomes unstable"): targets[k] (with has_target[k]) is where child k's
     // entity frame belongs this render (the forearm gun under the hand's mine: its own forearm, not the hand's motion); its draws go there
     // (extra_r = inverse(B) * target * inverse(E_k)) instead of riding the lead with its learned place.
+    static void stage_mark_only(unsigned s) noexcept {if(s<Sides::all) staged_[s].mark_only=true;}   // 2026-12-05: after stage(), before publish_bound
     static void stage(unsigned s,unsigned kind,const Mat* extra=nullptr,unsigned n=0,bool provisional=false,const std::uintptr_t* ids=nullptr,
                       const Mat* targets=nullptr,const bool* has_target=nullptr) noexcept {
         if(s>=Sides::all) return;
@@ -1636,7 +1639,7 @@ public:
         }
         if(!still(*slot,frame)) {result.stage=rejected;return result;}
         note_reflection(result,m,mul(views.inv[eye],now));
-        result.side=report(candidate);result.place=candidate;result.body=candidate==static_cast<int>(Sides::body);result.eye=eye;result.alt=use_alt;result.extra=h>1 && h<hist0;result.predicted=predicted;result.age=age_of(w,h);
+        result.side=report(candidate);result.place=candidate;result.mark_only=w.mark_only && !(h>1 && h<hist0 && w.extra_tgt[static_cast<std::size_t>(h-2)]);result.body=candidate==static_cast<int>(Sides::body);result.eye=eye;result.alt=use_alt;result.extra=h>1 && h<hist0;result.predicted=predicted;result.age=age_of(w,h);
         result.stage=pass_eye_ok?placed_pass:tagged?placed_tagged:last_frame?placed_last_frame:placed_same_frame;
         if(weapon_perf::enabled()) note_match(static_cast<unsigned>(candidate),result);   // v1284 (B6)
         return result;
@@ -2042,7 +2045,7 @@ public:
         if(rigid && weapon_perf::enabled()) RigidLocal::note_placed(static_cast<unsigned>(candidate),lref,frame,l,vp,cur_out);   // v1241 pass_spread_renders (v1284 B6: diagnostics)
         if(!still(*slot,frame)) {result.stage=rejected;if(weapon_perf::enabled()) miss_probe(*slot,m,2);return result;}
         note_reflection(result,full(m),mul(inv,now));
-        result.side=report(candidate);result.place=candidate;result.body=candidate==static_cast<int>(Sides::body);result.eye=-1;result.alt=use_alt;result.extra=hit>1 && hit<hist0;result.predicted=predicted;result.age=age_of(w,hit);result.stage=placed_pass;
+        result.side=report(candidate);result.place=candidate;result.mark_only=w.mark_only && !(hit>1 && hit<hist0 && w.extra_tgt[static_cast<std::size_t>(hit-2)]);result.body=candidate==static_cast<int>(Sides::body);result.eye=-1;result.alt=use_alt;result.extra=hit>1 && hit<hist0;result.predicted=predicted;result.age=age_of(w,hit);result.stage=placed_pass;
         if(weapon_perf::enabled()) note_match(static_cast<unsigned>(candidate),result);   // v1284 (B6)
         return result;
     }
@@ -2094,7 +2097,7 @@ private:
     struct SevDraw {std::uint64_t key{},layout{},passes{},placed{};unsigned size{};double scale_min{1e9},scale_max{},ortho_max{};std::array<double,3> l_mm{};};
     inline static std::mutex sev_mutex_;static std::array<SevDraw,8> sev_;inline static unsigned sev_n_{};
     inline static std::uint32_t last_frame_l_{};inline static Mat sev_first_{};inline static std::uint64_t sev_first_key_{},sev_pairs_{},sev_apart_{};inline static double sev_spread_um_{};
-    struct Staged {unsigned kind{},extras{};std::array<Mat,Side::cap> extra{};std::array<std::uintptr_t,Side::cap> extra_id{};unsigned bucket{};std::array<Mat,2> src{};unsigned nsrc{};double rig_mm{-1},rig_deg{-1};bool provisional{};
+    struct Staged {unsigned kind{},extras{};std::array<Mat,Side::cap> extra{};std::array<std::uintptr_t,Side::cap> extra_id{};unsigned bucket{};std::array<Mat,2> src{};unsigned nsrc{};double rig_mm{-1},rig_deg{-1};bool provisional{},mark_only{};
         std::array<Mat,Side::cap> extra_target{};std::array<bool,Side::cap> extra_has_target{};};   // v1258: motion bucket, source poses; v145817: a child's own target
     static std::array<Staged,Sides::all> staged_;
     struct BodyStage {bool valid{};Mat model{};};inline static BodyStage body_staged_{};   // publisher thread (stage_body -> publish_bound)

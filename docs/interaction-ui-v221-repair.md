@@ -22,7 +22,7 @@ Both interaction classes expose bounded diagnostic snapshots through try-lock ac
 
 ## Research and ABI boundary
 
-The pinned D1 [physical pickup](https://github.com/VR-Stereo-Hub/Dishonored-VR/blob/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec/src/game/dishonored/physical_pickup.cpp) uses incremental registry discovery, a nearby shortlist and lifetime revalidation; its [interaction aim](https://github.com/VR-Stereo-Hub/Dishonored-VR/blob/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec/src/game/dishonored/interact_aim.cpp) preserves native focused-target acceptance. The useful behavior is adopted. UE object layouts and bridges are not transplanted into Void.
+The pinned D1 physical pickup uses incremental registry discovery, a nearby shortlist and lifetime revalidation; its interaction aim preserves native focused-target acceptance. The useful behavior is adopted. UE object layouts and bridges are not transplanted into Void.
 
 D2 ownership and ABI authority remains the exact pinned PE `b671f8249422862bf557d00aab2f4bb671ed4515cc10ad8a8a9decad84516180`, and the existing native hand-volume/use-ranking/prompt/marker/UI documents. No queue type, offset, calling convention, borrowed shape lifetime or native engine mutation is changed by this repair.
 

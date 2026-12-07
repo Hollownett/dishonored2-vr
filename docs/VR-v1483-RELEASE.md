@@ -16,7 +16,7 @@ Comfort and feel always still need a person in a headset. If you want the last h
 Performance mode draws one eye per frame and rebuilds the other, for a higher frame rate. It now offers two ways to rebuild that eye:
 
 - **Built-in warp:** the mod's own. It moves the eye's last image.
-- **AFW (alternate frame warping)** (sim-proven): VR Stereo Hub's open-source rebuild, brought in by **Indurhra** (PR #7) and compiled
+- **AFW (alternate frame warping)** (sim-proven): the open-source rebuild, brought in by **Indurhra** (PR #7) and compiled
   into the mod; there is nothing to install. It rebuilds the eye from the fresh eye and its own last image. In the simulator it kept
   moving arms and hands solid where the built-in warp breaks them into see-through dots: 8-13% less error around moving arms, with a
   pistol held. The whole picture is about 10% softer. It also costs about half the GPU time of the built-in warp (0.6 ms against
@@ -103,7 +103,7 @@ An empty file with one of these names undoes that change. Put it in `%LOCALAPPDA
 - Both DLLs and the launcher were built on Linux, not with the usual Windows build.
 
 ## Credits
-AFW: **Indurhra** (PR #7: the Dishonored 2 adapter, the region cache, the DLSS fix) and **VR Stereo Hub** (the open-source rebuild
+AFW: **Indurhra** (PR #7: the Dishonored 2 adapter, the region cache, the DLSS fix) and **the open AFW rebuild** (the open-source rebuild
 from their Dishonored 1 VR mod, zlib license, `third_party/vsh_afw`; see `THIRD_PARTY_NOTICES.md`).
 
 ## Linux (Proton)

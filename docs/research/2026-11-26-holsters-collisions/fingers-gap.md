@@ -20,7 +20,7 @@ Read-only research, 2026-11-26. Nothing was built or run. Reference mod source (
    cached shapes appended after de-dup by 1 micrometre (`:12244-12248`), so near-identical slabs are NOT merged.
 4. **Solve** (`finger_contact`, `finger_ik.hpp:595-950`, args `ease_opening=true`, `stop_extended=true`, `budget=5`; `dxgi_probe.cpp:12337`).
    - Each finger closes along its own path in three stages: knuckle until the proximal phalanx touches, then PIP (DIP follows at `dip_per_pip=80/110`,
-     `:27`), then DIP alone until the tip touches (`:446-452`, `:660-695`). Skin test = three HIGGS arcs (tip/outer/inner) per phalanx; contact
+     `:27`), then DIP alone until the tip touches (`:446-452`, `:660-695`). Skin test = three the reference grab design arcs (tip/outer/inner) per phalanx; contact
      tolerance 4 mm (`contact_tolerance`, `:457`).
    - Thumb starts open (`finger_open_degrees` CMC -45, MCP -5, IP -15, `:26`) and closes as one across the palm; it also sees the folded index and
      middle phalanges as shapes and a clear-of-the-hand search (`thumb_nearest_clear` 7x7x7 grid, `:414`).
@@ -85,7 +85,7 @@ All in the reference source unless noted. Our digest (the reference mod's notes 
 - **Edge detection**: `edgeWrap = wrap && middleWrap > 1.1`: the middle finger passed the knuckle share (1.1 rad) before touching = over an edge (used elsewhere for the hand clamp).
 - **Back of hand pressed** (`:3995-4005`): fingers straighten up to 35% of the way to the open hand, 4 mm to 4.4 cm held off.
 - **Solve geometry**: the fingers are solved where the palm alone would be held (the body moved on toward tracking at most 5 cm until the palm box meets something, 8 steps + 4 bisections, `:3860-3890`), so fingers lie on a table the hand is pressed into.
-- **Per-tick**: the worker runs `SolveFingers` once per physics step against up to 1536 near shapes (real geometry, `penetration` queries), query budget 1400 per hand per step (`calls < 1400`); the drawn side takes the turns once per batch (`newBatch = now - lastPassMs > VrikBatchGapMs`, the reference source) and rewrites them in each of the engine's 4-5 passes.
+- **Per-tick**: the worker runs `SolveFingers` once per physics step against up to 1536 near shapes (real geometry, `penetration` queries), query budget 1400 per hand per step (`calls < 1400`); the drawn side takes the turns once per batch (`newBatch = now - lastPassMs > batchGapMs`, the reference source) and rewrites them in each of the engine's 4-5 passes.
 - **Smoothing**: shown angles are critically damped, tau .035 s into a bend (more bent) and .07 s out, max 6 rad/s (`Damped`, `:4060ff`); the drawn side adds `kTurnRate 9 rad/s`, `kTurnTau 0.03 s`, weight .35/batch. **Then a put-out step** (`:4080-4165`): the eased finger in something (`kInMost = skinMargin + 0.6 mm`) is set out at once, by the least of the way to the solve, else toward the open hand (6 bisections), else back-bent (5 bisections).
 - **Hold freeze**: after 150 ms of a hold (`kFreezeMs`) the latched turns stop updating.
 - **Which joints yield more**: the back-bend shares `{.35,.10,.30}` (PIP barely: volar plate) and the wrap shares `{1.1,1.5,.9}` (middle largest).

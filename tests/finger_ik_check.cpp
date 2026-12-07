@@ -361,7 +361,7 @@ int main() {
             assert(rejects([&] {(void)r::seat_held(bad_seat,h.palm,in,{});}));
             assert(rejects([&] {(void)r::seat_held(cyl,h.palm,in,{},1.5);}));
         }
-        // One contact system for everything (Bonelab / HIGGS style): shapes of any kind, one set, one solver.
+        // One contact system for everything (Bonelab style): shapes of any kind, one set, one solver.
         {
             const auto world=[&](Vec3 p) {return h.palm.position+h.palm.basis[0]*p.x+h.palm.basis[1]*p.y+h.palm.basis[2]*p.z;};
             // A table under the open hand: a slab from a cast hit, 3 cm on the palm side, its normal out of the table.
@@ -454,7 +454,7 @@ int main() {
             }
             assert(r::grip_curls(free_hand,.6f,.3f)==r::grip_curls(free_hand,std::array<float,5>{std::max(.6f,.15f),.3f,.6f,.6f,.6f}));
             {bool threw=false;try {(void)r::grip_curls(free_hand,std::array<float,5>{0,0,2.f,0,0});} catch(const std::invalid_argument&) {threw=true;}assert(threw);}
-            // Holding wants every finger shut (to HIGGS's minimum openness 0.2: curl 0.8) whatever the trigger does: the index follows the
+            // Holding wants every finger shut (to a minimum openness of 0.2: curl 0.8) whatever the trigger does: the index follows the
             // middle finger and stops at the surface.
             const auto bottle2=across_palm(h,mirror,.035,.01);
             r::FingerIkState sh{};const auto touch=r::finger_contact(g,h.palm,&bottle2,0,sh);
@@ -483,7 +483,7 @@ int main() {
             assert(r::finger_turns(weak,free_hand,1.f,1.f,false)[1][1]<fist_turns[1][1]-.4f);
             assert(rejects([&] {(void)r::finger_turns(g,touch,2.f,0.f,true);}));
         }
-        // HIGGS-style contact refinements (user, headset 2026-10-14: fingers must react to every object like Boneworks/Bonelab).
+        // Contact refinements (user, headset 2026-10-14: fingers must react to every object like Boneworks/Bonelab).
         {
             const Vec3 up=r::palm_normal(h.palm,g);
             const auto world=[&](Vec3 p) {return world_of(h,p);};
@@ -1478,7 +1478,8 @@ int main() {
         r::FingerPoseFilter filter{};std::array<std::array<float,3>,5> zero{},one{};for(auto& f:one) f.fill(1);
         assert(filter.step(zero,1/90.)[2][1]==0);
         float last=0;
-        for(unsigned i=0;i<32;++i) {const float v=filter.step(one,1/90.)[2][1];assert(v-last<=.2f && v>=last-1e-6f && v<=1+1e-4f);last=v;}
+        for(unsigned i=0;i<60;++i) {const float v=filter.step(one,1/90.)[2][1];   // 2026-12-05: slower spring (.16 s), settles in .65 s
+           assert(v-last<=.2f && v>=last-1e-6f && v<=1+1e-4f);last=v;}
         assert(last>.98f);
         r::FingerPoseFilter off{};(void)off.step(zero,1/90.,0);assert(off.step(one,1/90.,0)[0][0]==1);
         r::FingerPoseFilter held{};(void)held.step(zero,1/90.);assert(held.step(one,0)[0][0]==0); // no time, no move
@@ -1511,7 +1512,8 @@ int main() {
             r::FingerPoseFilter c2{},o2{};(void)c2.step(zero2,1/90.);(void)o2.step(zero2,1/90.);
             assert(vc==c2.step(pos,1/90.,.035)[0][1] && vo==o2.step(neg,1/90.,.07)[0][1]);
         }
-        assert(t_in>0 && t_in<=.16+1e-9);assert(t_out<0 || t_out>t_in);   // v1553: the softer timing (into 90 % at ~0.13 s)assert(p_in<=6+1e-6 && p_out<=6+1e-6);assert(o_in<=1e-6 && o_out<=1e-6);
+        assert(t_in>0 && t_in<=.30+1e-9);   // 2026-12-05: slower fingers (user), was .16
+        assert(t_out<0 || t_out>t_in);   // v1553: the softer timing (into 90 % at ~0.13 s)assert(p_in<=6+1e-6 && p_out<=6+1e-6);assert(o_in<=1e-6 && o_out<=1e-6);
     }
     {   // finger_pose_filter_defaults_identical (G8): close_time 0 and max_rate 0 are the old symmetric spring, bit for bit
         r::FingerPoseFilter f{};std::array<std::array<float,3>,5> oldturn{},oldspeed{},target{};

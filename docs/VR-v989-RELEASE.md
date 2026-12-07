@@ -47,7 +47,7 @@ Measured and **not** shipped: `r_skipShadowModelSort` (neutral), `r_maxDynamicDe
 
 At the heavy spot: engine ~14-20 ms for the two views, Present hook 1-4 ms, mod CPU ~0.7 ms. The budget at 90 Hz is 11.1 ms, at
 72 Hz 13.9 ms. The engine cost is per-view draw submission and does not move with shadows, decals, culling, resolution or
-quality. The DOOM Eternal VR project (EternalVR, id Tech 7) has the same architecture and the same profile: stereo 2.5x mono CPU,
+quality. The DOOM Eternal VR project (the id Tech reference, id Tech 7) has the same architecture and the same profile: stereo 2.5x mono CPU,
 command recording the serial critical path, shared culling between eyes measured slower (152.8 -> 143.1 ticks/s), and 72 Hz their
 target at Quest-3 size. Treat 72 Hz as the realistic target and 90 Hz as a light-scene ceiling.
 

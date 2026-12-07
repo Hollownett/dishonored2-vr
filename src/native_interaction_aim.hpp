@@ -1,5 +1,6 @@
 #pragma once
 #include "interaction_ray.hpp"
+#include "stage_timer.hpp"
 #include "selection_policy.hpp"
 #include "native_hand_sphere.hpp"
 #include <algorithm>
@@ -1498,6 +1499,18 @@ private:
              }}
             // Keep the native query (and its Add/Gauge artwork) intact, but a
             // gaze preview can never become a hand/FSM action receipt.
+            // v1652 (user, headset v1651: "faced an NPC, the prompt showed GRIP for Talk"): the prompt of an NPC the player only FACES comes from the
+            // gaze preview, whose object is zeroed below, so no Talk was ever classified (y_press_kind none) and the glyph stayed the native Use.
+            // Keep the preview's raw Talk descriptor (sensor+0xa8/+0xb0 vs the declaration) as a Talk-only offer; never a receipt.
+            NpcOffer preview_offer{};const auto st_gaze=stage::now_ns();
+            if(scope.hand.preview && object && spawn && generation) {
+                const auto decl=rig::value<std::uintptr_t>(read_,object+8);
+                const auto pri=rig::value<std::uintptr_t>(read_,scope.sensor+0xa8),sec=rig::value<std::uintptr_t>(read_,scope.sensor+0xb0);
+                const auto is_talk=[&](std::optional<std::uintptr_t> d) {
+                    return decl && *decl && d && (*d==*decl+native_talk_offer_detail::talk_offset || *d==*decl+native_talk_offer_detail::busy_talk_offset);};
+                if(is_talk(pri) || is_talk(sec)) preview_offer={NpcOfferKind::talk,object,owner,*spawn,*generation};
+            }
+            stage::add(stage::gaze_talk,st_gaze);
             if(scope.hand.preview)object=0;
             if(loot_cycle_.open) loot_cycle_.selected=object?owner:0; // G1 trace: the native-selected owner (thread-local, read-only)
             const auto talk_offer=object && spawn && generation?native_talk_offer(read_,base_,scope.sensor,scope.camera.player,
@@ -1528,6 +1541,7 @@ private:
                    scope.ownership_revision==routing_.ownership_revision())
                     passive_preview_.observe(static_cast<unsigned>(scope.side),now,
                         scope.completed_volumes==7 && !scope.incomplete_volume && !scope.hover_overflow,object!=0);
+                preview_offer_[scope.side]=preview_offer;preview_offer_tick_[scope.side]=now;
                 target_object_[scope.side]=object;target_tick_[scope.side]=now;ready_revision_[scope.side]=scope.revision;
                 target_sensor_[scope.side]=object?scope.sensor:0;
                 loot_raw_[scope.side]=object&&loot_raw;loot_receipt_[scope.side]=loot_offer.has_value();
@@ -2431,11 +2445,14 @@ public:
         NpcOfferKind kind{};std::uintptr_t component{},owner{};unsigned spawn{};int generation{-1};
         explicit operator bool() const noexcept {return kind!=NpcOfferKind::none && component && generation>=0 && spawn;}
     };
+    std::array<NpcOffer,2> preview_offer_{};std::array<std::uint64_t,2> preview_offer_tick_{};   // v1652: the gaze preview's raw Talk offer (mutex_)
     static constexpr std::int64_t native_carry_offer_offset=0x70;   // the NPC interaction's Carry (112 in the shoulder journal's offer)
     NpcOffer npc_offer(int side,std::uint64_t now) {
         if(side<0 || side>1) return {};
         std::lock_guard<std::mutex> lock(mutex_);
         const auto at=static_cast<unsigned>(side);
+        if(hands_[at].preview && routing_.selected()==side && preview_offer_[at] && preview_offer_tick_[at] &&
+           now>=preview_offer_tick_[at] && now-preview_offer_tick_[at]<=250) return preview_offer_[at];   // v1652
         if(!live_target(at,now) || !target_object_[at]) return {};
         const auto kind_of=[](std::int64_t offset) {
             if(offset==static_cast<std::int64_t>(native_talk_offer_detail::pickpocket_offset)) return NpcOfferKind::pickpocket;

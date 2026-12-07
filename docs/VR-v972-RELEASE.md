@@ -26,7 +26,7 @@ Cost: six full-screen passes per eye instead of three (still tiny against the sc
   anti-aliases geometric edges without blurring textures and works with stereo. Dishonored 2 is deferred, so the mod
   cannot use MSAA from the game.
 - **Supersampling (1.2-1.5x render scale)** is the most common quality lever in VR, with or without MSAA.
-- **TAA / DLSS / FSR** are increasingly common in modern PCVR and UEVR titles; they handle subpixel/motion aliasing but
+- **TAA / DLSS / FSR** are increasingly common in modern PCVR and a generic injector titles; they handle subpixel/motion aliasing but
   bring ghosting, stereo history and shimmer, which is why this mod keeps them as separate modes.
 - **FXAA/SMAA** are the cheap spatial fallbacks, mostly on standalone or deferred engines. They cannot remove temporal
   aliasing or subpixel geometry; SMAA 1x only blends 1-2 pixels along detected edges.

@@ -190,8 +190,8 @@ claimed features pass; source fixtures alone do not establish headset quality.
   authored camera, native-art wrist/object rendering, full static-volume Use,
   duplicate-copy optimization or validated 90 FPS performance improvement.
 
-Primary reference practices: [Dishonored1 native HUD draw routing](https://raw.githubusercontent.com/VR-Stereo-Hub/Dishonored-VR/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec/src/core/gfx/hud_layout.cpp)
-and [menu immersion ownership](https://raw.githubusercontent.com/VR-Stereo-Hub/Dishonored-VR/b15e4d32a720bd4cfdb5ce4d600f3f8fba8d2cec/src/game/dishonored/menu_immersion.cpp).
+Primary reference practices: Dishonored1 native HUD draw routing
+and menu immersion ownership.
 The output recovery uses the existing verified native cache and [64-bit atomic
 compare-exchange semantics](https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-interlockedcompareexchange64).
 D1 memory layouts and crop coordinates must not be transplanted into D2.

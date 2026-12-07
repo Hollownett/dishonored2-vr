@@ -9,7 +9,7 @@ Every step needs a build knob and a lab check; image quality must not regress.
   0.6-1.0 ms. The engine cost is per-view draw submission; it does not move with shadows (`noShadow 1` + preset 0 + cull 15 +
   slice 2 all applied: 14.35 -> 14.03 ms), decals, culling (`r_useGPUCulling` was a test-spot artefact), resolution or quality.
 - `object-motion.json`: 266 draws per Present, per-draw bookkeeping 84.6 us. `frame_split`: eye1 costs ~1.7x eye0 (e.g. 5.2 vs 9.1).
-- id Tech reference (EternalVR, DOOM Eternal VR): stereo = 2.5x mono CPU, recording/submission is the serial critical path,
+- id Tech reference (the id Tech reference, DOOM Eternal VR): stereo = 2.5x mono CPU, recording/submission is the serial critical path,
   shared culling between eyes measured slower (152.8 -> 143.1 ticks/s), eye 2 reuses eye 1's shadow atlas in Parallel Eyes,
   target 72 Hz at Quest-3 size.
 
@@ -63,7 +63,7 @@ pass identified per view (render-pass names exist: `ARK_RENDERPASS_SHADOWS_DYNAM
 
 ## Step 5 - UI/post-process/exposure once per tick
 
-Small, safe. Matches EternalVR's single exposure update. Identify the passes and skip them for the second view when their inputs
+Small, safe. Matches the id Tech reference's single exposure update. Identify the passes and skip them for the second view when their inputs
 are view-independent.
 
 ## Explicitly not

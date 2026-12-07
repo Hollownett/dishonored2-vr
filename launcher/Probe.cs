@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -396,6 +396,7 @@ public static class Probe
             File.WriteAllText(Path.Combine(root, "build", "dxgi-probe.cfg"), config, Encoding.ASCII);
             var art = Path.Combine(root, "artifacts"); Directory.CreateDirectory(art);
             Preserve(root, "previous-artifacts");
+            KeepSession(art);  // v1658: the mod's own archive ran after this delete, so it never saw the last session
             foreach (var n in ProbeOutputs) File.Delete(Path.Combine(art, n));
             log("Loading exact-build diagnostic; game-image XR preview until stopped...");
             if (a.Prior.Count == 0)
@@ -537,6 +538,24 @@ public static class Probe
     }
 
     /// <summary>preserve_probe_outputs: copy the shared outputs (and timed eye captures, recovery log, identity, provenance) to artifacts\runs\&lt;UTC stamp&gt;-&lt;label&gt;.</summary>
+    /// <summary>v1658: the last session's status, frame timing and exit record go to artifacts\sessions\<time>\ (8 kept) before the
+    /// launch deletes them, so a SteamVR session can be compared with the next Virtual Desktop one.</summary>
+    static void KeepSession(string art)
+    {
+        try
+        {
+            var st = Path.Combine(art, "xr-live-status.json");
+            if (!File.Exists(st)) return;
+            var root = Path.Combine(art, "sessions");
+            var dest = Path.Combine(root, File.GetLastWriteTime(st).ToString("yyyyMMdd-HHmmss"));
+            Directory.CreateDirectory(dest);
+            foreach (var n in new[] { "xr-live-status.json", "xr-frame-timing.csv", "exit-record.txt" })
+                if (File.Exists(Path.Combine(art, n))) File.Copy(Path.Combine(art, n), Path.Combine(dest, n), true);
+            foreach (var old in Directory.GetDirectories(root).Order().SkipLast(8)) Directory.Delete(old, true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
     static string? Preserve(string root, string label, string? identity = null, List<(string, string)>? extra = null)
     {
         // v1046: "Save diagnostic logs" off (no build\diagnostics) = nothing is archived: the shared outputs are small status files plus

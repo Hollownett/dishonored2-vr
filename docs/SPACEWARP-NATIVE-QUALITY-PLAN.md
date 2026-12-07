@@ -200,7 +200,7 @@ Each table row gets one rigid step `T_k` in source camera coordinates (16 x 3x4 
 - **Body item**: the body step at its anchor (pelvis: torso rule with `rho`; thigh: the leg capsule's step).
 - **Body avatar**: today's leg and torso rules, selected by ID 3 instead of the cylinder; the cylinder stays as the fallback when
   the mask is not live.
-- **World, movers, sky**: unchanged (D1's cap becomes confidence-gated as `docs/research/FRAMEGEN-OTHER-MODS.md` item 3 proposes).
+- **World, movers, sky**: unchanged (D1's cap becomes confidence-gated as `docs/research/FRAMEGEN-SURVEY.md` item 3 proposes).
 
 Classify becomes a table look-up for ID != 0. The seven `PrevShows` tests per near texel remain only in the fallback path and for
 ID 14, so Classify gets cheaper.
@@ -243,7 +243,7 @@ For each filled cell, in order; the first that passes wins; each source is count
    camera (still-world motion only) and overwrites it wherever the new frame shows ID 0 that is not a mover; texels now hidden by the
    rig keep their old colour and get an age. A cell takes the plate's colour if its depth agrees and its age is under 0.5 s. This
    covers a hand waving in place and anything uncovered that was seen in the last half second. Reset on a cut.
-3. **Pyramid inpainting** (`FRAMEGEN-OTHER-MODS.md` item 1) or today's blend, class-gated.
+3. **Pyramid inpainting** (`FRAMEGEN-SURVEY.md` item 1) or today's blend, class-gated.
 
 ### 3.6 The quality number
 
@@ -387,7 +387,7 @@ Each phase ships on its own behind a knob (default off until the headset check, 
 | 3 | **Exact silhouettes and arms** | Backward gather (3.4); arms as three solver segments (3.2, A5); held objects' own relative motion (A4). | Lab: a 1-texel wire in front of a mover survives; a stepped edge comes back anti-aliased (edge displacement bar); truth: edges layer, swing and reload scenarios | M |
 | 4 | **Real pixels in holes** | Other-eye fill with gain, background plate, then pyramid inpainting for the rest (3.5). | Lab test 14 (striped wall behind a hand) against the hidden truth; truth: disoccluded layer PSNR and `invented` bar | M |
 | 5 | **Quality-aware Auto** | Policy levels 1 and 3 (section 4), thresholds from phases 0-4's data, status rows. | `tests/frame_pacer_check.cpp` cases for the biased unlock; sim: level 2 share bar; headset decision on thresholds | S |
-| 6 | Research, each separate | Rig-attached effects (ID 15, E2) after a draw census; confidence-gated mover cap and motion dilation (`FRAMEGEN-OTHER-MODS.md` items 3-4); a lit second render of the rig; generating later with re-located poses | A headset check per item | — |
+| 6 | Research, each separate | Rig-attached effects (ID 15, E2) after a draw census; confidence-gated mover cap and motion dilation (`FRAMEGEN-SURVEY.md` items 3-4); a lit second render of the rig; generating later with re-located poses | A headset check per item | — |
 
 Order: phase 0 is first because no phase can be judged without it (the hand rules have never been exercised by a sim, 5.2). Phase 1 is
 the smallest user-visible step. Phase 2 is where the reported artifacts (pouch, weapons) should go; if only one phase is built, it is

@@ -209,7 +209,7 @@ public:
         auto result=previous_;result.position=previous_.position+grab_world(previous_,relative_.position);
         for(unsigned i=0;i<3;++i) result.basis[i]=grab_world(previous_,relative_.basis[i]);
         if(second_) {
-            // Two-handed hold (docs/NATIVE-HANDS-PLAN.md phase 2, HIGGS): the main hand keeps the position; the goal turns about the main hand
+            // Two-handed hold (docs/NATIVE-HANDS-PLAN.md phase 2): the main hand keeps the position; the goal turns about the main hand
             // by the shortest arc that puts the second hand's grasp point on the line toward the second hand. Twist about that line stays the main hand's.
             const auto pivot=previous_.position;
             const auto have=result.position+grab_world(result,second_->local)-pivot,want=second_->hand-pivot;

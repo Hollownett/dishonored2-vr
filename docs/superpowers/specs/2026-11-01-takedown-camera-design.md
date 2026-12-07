@@ -81,13 +81,13 @@ From the executable's strings (not yet observed live):
 
 ## What others do (summary; sources in the research notes)
 
-- **Rotation is the player's.** Every source agrees: Oculus/Meta guidance, Doom VFR (glory kills dropped for exactly this), Fallout 4 VR (VATS camera removed), and both Dishonored VR mods. Pitch and roll are never applied. Keshavarz & Hecht 2011 found that pitch plus roll is much worse than pitch alone.
-- **The rival D2 mod** (cosmictangerine, GPL, ideas only):
+- **Rotation is the player's.** Every source agrees: Oculus/Meta guidance, Doom VFR (glory kills dropped for exactly this), Fallout 4 VR (VATS camera removed), and other Dishonored VR work. Pitch and roll are never applied. Keshavarz & Hecht 2011 found that pitch plus roll is much worse than pitch alone.
+- **A community Dishonored 2 VR build** (ideas only):
   - Rotation comes from the head.
   - Position follows the animated camera at **at most 4 m/s**. Their 2.5 m/s left the eye 0.7 m behind a lunge, and 4 m/s turned a 0.66 m entry pop into about 0.17 s.
   - Exit waits until the camera is within 1.5° and 2 cm, then glides 0.3 s.
   - It has no vignette and no kill-cam handling.
-- **The D1 VR mod** (zlib):
+- **A community Dishonored 1 VR build:**
   - It keeps the authored yaw and position, and strips pitch and roll.
   - It re-seats the game arm on the player's shoulder.
   - It turns the game's Kill Cam off by default.
@@ -335,6 +335,6 @@ Knobs keep the old behaviour reachable for A/B: `build/legacy-takedown-eye`, `bu
 ## References
 
 Research notes with sources:
-- `artifacts/takedown-camera-research/web-research.md`: Oculus Best Practices; Meta locomotion and comfort pages; Draper et al. 2001; Keshavarz & Hecht 2011; Fernandes & Feiner 2016; Teixeira & Palmisano 2021; Serrano et al. 2017; the Doom VFR, Fallout 4 VR, Hellblade VR, RE4 VR, Sniper Elite VR and Arkham Shadow coverage; the cosmictangerine D2 VR and VR-Stereo-Hub Dishonored VR repositories.
+- `artifacts/takedown-camera-research/web-research.md`: Oculus Best Practices; Meta locomotion and comfort pages; Draper et al. 2001; Keshavarz & Hecht 2011; Fernandes & Feiner 2016; Teixeira & Palmisano 2021; Serrano et al. 2017; the Doom VFR, Fallout 4 VR, Hellblade VR, RE4 VR, Sniper Elite VR and Arkham Shadow coverage; public Dishonored VR repositories.
 - `artifacts/takedown-camera-research/code-map.md`: the code map with file:line references.
 - `artifacts/takedown-camera-census/summary.md`: the clip census.

@@ -278,7 +278,7 @@ svg .metal { fill: var(--rule); stroke: var(--ink); stroke-width: 1.4; }
       <p>Squeeze a grip at a corpse's or unconscious guard's wrist, ankle or collar and walk away. Your hand pulls that one body part, and the ragdoll's joints drag the rest along the floor. Let go to drop it, or swing and let go to fling a light body.</p>
       <dl class="spec">
         <dt>Pull</dt><dd>The prop-grab motor on the gripped limb, plus a tow on the pelvis so the whole body follows (simulator: dragged 5.9 m)</dd>
-        <dt>Fallback</dt><dd>A strength-limited joint between your hand and the limb, as in the Skyrim VR mod HIGGS</dd>
+        <dt>Fallback</dt><dd>A strength-limited joint between your hand and the limb, as in other physics-based VR games</dd>
         <dt>Carry instead</dt><dd>The game's shoulder carry stays available, as today</dd>
       </dl>
     </div>
@@ -294,7 +294,7 @@ svg .metal { fill: var(--rule); stroke: var(--ink); stroke-width: 1.4; }
       <dl class="spec">
         <dt>Safety</dt><dd>Squeeze over the shoulder to call a dropped sword back at once. It also returns by itself after 30 s or 12 m. Nothing is locked, so a save never keeps the hand empty</dd>
         <dt>Look</dt><dd>The dropped sword is the game's howler sword prop, not Corvo's own model</dd>
-        <dt>Same as</dt><dd>HIGGS for Skyrim VR and ROCK for Fallout 4 VR: drop as a world object, pick up to re-equip</dd>
+        <dt>Same as</dt><dd>Physics-based VR games: drop as a world object, pick up to re-equip</dd>
       </dl>
     </div>
   </div>
@@ -343,7 +343,7 @@ svg .metal { fill: var(--rule); stroke: var(--ink); stroke-width: 1.4; }
       <h3>Hands that close on things</h3>
       <p>Fingers curl until each fingertip meets the held object's shape, so a bottle, a sword hilt and a guard's wrist are each held differently. Your hands also get simple physics bodies, so they can push props and doors.</p>
       <dl class="spec">
-        <dt>Fingers</dt><dd>Per-finger curl stopped by the object's collision box (HIGGS method)</dd>
+        <dt>Fingers</dt><dd>Per-finger curl stopped by the object's collision box (the common method)</dd>
         <dt>Hands</dt><dd>Push loose objects; the hand appears on the held object and lets go past about 0.7 m of drift</dd>
       </dl>
     </div>
