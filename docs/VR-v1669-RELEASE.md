@@ -47,7 +47,7 @@ Dishonored 2 **v1669** and Death of the Outsider **v145964**. Everything below i
 - **Pimax and other SteamVR headsets: start SteamVR first,** then launch from the launcher.
 - **With Spacewarp on, on SteamVR, Meta and other runtimes (everything except Virtual Desktop): aim for a stable half refresh rate.** Set the mod's resolution and the game's graphics settings so the game holds half the headset rate steadily: **45 fps at 90 Hz, 36 fps at 72 Hz, 60 fps at 120 Hz.** Spacewarp then fills every other frame at an even rhythm.
 - **Virtual Desktop (VDXR)** runs frames on its own thread, so Spacewarp there can follow a variable frame rate.
-- **Performance guide:** [docs/PERFORMANCE.md](PERFORMANCE.md).
+- **Performance guide:** [docs/PERFORMANCE.md](https://github.com/Hollownett/dishonored2-vr/blob/main/docs/PERFORMANCE.md).
 
 ## Known issues
 
