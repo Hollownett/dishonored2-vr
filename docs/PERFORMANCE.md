@@ -14,6 +14,24 @@ in the launcher only and applies after Stop, then Launch VR.
 Start the game once without VR (flat), and in its video options set **Display mode: Windowed** and **Resolution: 1280x720 or
 1920x1080**. A large or fullscreen desktop resolution costs GPU time while you play in VR and can make the first VR start slow.
 
+## Aim for a stable half refresh rate (SteamVR, Meta and other runtimes)
+
+On every runtime except Virtual Desktop, set the mod's **Resolution** and the game's graphics settings so the game holds
+**half the headset's refresh rate** steadily:
+
+| Headset | Target game fps |
+|---|---|
+| 72 Hz | 36 |
+| 90 Hz | 45 |
+| 120 Hz | 60 |
+
+Spacewarp then fills every other frame at an even rhythm. If a heavy area drops the game below that, the mod switches to a
+slower even rhythm (for example 30 fps at 90 or 120 Hz) and comes back when the game recovers, but a steady half rate looks
+best.
+
+**Virtual Desktop (VDXR)** runs frames on its own thread, so Spacewarp there can follow a variable frame rate: the game
+simply runs as fast as it can.
+
 ## Quick list
 
 Work down this list, one change at a time, until the motion looks smooth to you.
