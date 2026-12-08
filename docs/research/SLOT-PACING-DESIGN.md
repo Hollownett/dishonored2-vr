@@ -259,3 +259,17 @@ Built: stages 1-7 (branch feat/slot-pacing, 55e26de..c6bc692). Stage 8 (headset 
   dropped unseen (v1674 sim: 1498 of 1728), GPU work only; (3) stage 6 re-places real frames by pose: the compositor turns them,
   walking is not moved (generated frames do move it); (4) the frame thread's poll is a 250 us high-resolution nap (one core wakes
   4x a millisecond while it waits for a frame).
+
+## Status update (2026-12-08 03:00; headset candidate v1678, replaces v1674)
+
+- Stage 9 (built, untested on those runtimes): the mod's own device is the default on every runtime but Virtual Desktop
+  (no `xr-own-device` file = 1; `steamvr` in it = the v1457 SteamVR-only default), so Meta Link / WMR / Pimax take slot pacing.
+- Stage 10 (part): PERFORMANCE.md no longer asks for half rate. Deleting the old flow, queue-half, the one-thread hold-claim
+  variable mode and auto-rate waits one release, as planned.
+- Generated frames: 3 pools; far slots generated first as side passes and the nearest last as the normal run (before: the
+  normal run's history swap took the kept images and every later side pass failed: lab 120 Hz / 30 ms 381 of 381 failed,
+  holes 628 -> 248); nothing planned while the forecast interval is under 0.9 T (sim: 98 % of those passes were dropped).
+- Tried and reverted (v1675-v1677): counting the display wait as the game's pace and an above-normal frame thread. Lab rows
+  passed, but the heavy sim fell from 83 to 65 real fps (the v1674 control in the same night: 83). `slot-high-priority` keeps
+  the priority as an opt-in. Lesson: lab timing rows do not model a game thread that competes with the frame thread.
+- v1678 heavy sim (2496x2688, 90 Hz): 6797 real of 7423 slots, 3.2 % late, 7.2 % holes, 6 real frames dropped (v1674: 59).
