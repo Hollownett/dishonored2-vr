@@ -110,9 +110,14 @@ public:
         if(std::abs(stick(in.move_x))>5000 || std::abs(stick(in.move_y))>5000) analog|=16;
         if(std::abs(stick(in.turn_x))>5000 || std::abs(stick(in.turn_y))>5000) analog|=32;
         // Fresh activation or leaving a menu requires releasing any held input.
+        // v1688 (headset v1687, wheel opens and closes: pad_diag [0,6,0,6], lb 24 of 188): the wheel's LB is a hold begun in gameplay; the
+        // game's logic leaves gameplay while the wheel opens and can come back while the button is still held. Such a hold is not a menu
+        // press leaking into gameplay, so leaving a menu keeps it; a fresh activation still blocks everything.
         if(!previous_active_ || (gameplay && !previous_gameplay_)) {
-            if(analog&12) ++diag[previous_active_?1:0];   // 2026-12-08 wheel diagnosis: a held grip blocked by [0] fresh activation, [1] leaving a menu
-            blocked_buttons_|=buttons;blocked_analog_|=analog;
+            unsigned keep=0;
+            if(previous_active_) for(unsigned side=0;side<2;++side) if(shoulder_held_[side] && !shoulder_tap_[side]) keep|=side?8u:4u;
+            if(analog&12&~keep) ++diag[previous_active_?1:0];   // a held grip blocked by [0] fresh activation, [1] leaving a menu
+            blocked_buttons_|=buttons;blocked_analog_|=analog&~keep;
         }
         if(previous_modifier_ && !in.menu_modifier) blocked_analog_|=analog;
         if(previous_directional_ && !native_directional_stick(in) && gameplay) blocked_analog_|=analog&32;
@@ -168,7 +173,7 @@ class XInputBridge {
     std::mutex mutex_;
     PadComposer composer_;
     XINPUT_STATE state_{};
-    ULONGLONG updated_{};
+    ULONGLONG updated_{};std::uint64_t stale_releases_{};
     bool virtual_active_{};
     std::atomic<UINT64> reads_{0},virtual_reads_{0},nonzero_reads_{0},pause_reads_{0},lb_reads_{0},x_reads_{0},lb_inputs_{0},lb_published_{0};
     HWND game_window_{};
@@ -197,7 +202,7 @@ class XInputBridge {
                     const XINPUT_GAMEPAD neutral{};
                     if(GetTickCount64()-self.updated_>250 &&
                        std::memcmp(&self.state_.Gamepad,&neutral,sizeof(XINPUT_GAMEPAD))!=0) {
-                        self.state_.Gamepad={};++self.state_.dwPacketNumber;
+                        self.state_.Gamepad={};++self.state_.dwPacketNumber;++self.stale_releases_;
                     }
                     *out=self.state_;++self.virtual_reads_;
                     if(self.state_.Gamepad.wButtons&XINPUT_GAMEPAD_START) ++self.pause_reads_;
@@ -250,6 +255,7 @@ public:
         }
         installed_.store(true,std::memory_order_release);
     }
+    std::uint64_t stale_releases() {std::lock_guard<std::mutex> lock(mutex_);return stale_releases_;}
     void publish(const ControllerInput& input,bool gameplay) {
         {
             std::lock_guard<std::mutex> lock(mutex_);

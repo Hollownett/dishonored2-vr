@@ -35,6 +35,7 @@ struct Chain {
 struct Control {
     ControllerInput input{};
     XrPosef head{{0,0,0,1},{0,1.65f,0}};
+    XrPosef (*head_at)(XrTime)=nullptr;   // v1688 lab: the head pose as a function of time (a moving head), else head
     std::array<XrPosef,2> grips{{{{0,0,0,1},{-.2f,1.3f,-.4f}},{{0,0,0,1},{.2f,1.3f,-.4f}}}};
     std::array<XrPosef,2> aims=grips;
     bool should_render=true,poses_valid=true,scripted=false;
@@ -53,6 +54,7 @@ struct Control {
     // whose time after blocking is more than late_fraction * period after the slot opening is late, and the next xrWaitFrame returns display
     // time two periods on. skip_waits: skip that many slots regardless of timing (injection).
     bool strict=false;XrTime now_ns{};double late_fraction=.5;unsigned skip_waits{};
+
     bool throttle_report{};unsigned fail_chains_after{};unsigned chains_created{};   // > 0: every swapchain after that many is refused (a runtime that will not create more; headset v1680)
 };
 struct Summary {
@@ -106,6 +108,7 @@ inline XrPosef extrapolated(const XrPosef& a,const XrPosef& b,double s) {   // b
 }
 inline XrPosef pose_at(const XrPosef& now,int which,int side,XrTime time) {   // which: 0 head, 1 grip, 2 aim
     const auto& p=pose_samples;
+    if(which==0 && control.head_at && time) return control.head_at(time);
     if(!control.at_time || pose_sample_count<2 || !(p[0].time>p[1].time) || time==p[0].time || !time) return now;
     const double s=std::clamp(static_cast<double>(time-p[0].time)/static_cast<double>(p[0].time-p[1].time),-4.,4.);
     const auto& a=which==0?p[1].head:which==1?p[1].grips[side&1]:p[1].aims[side&1];

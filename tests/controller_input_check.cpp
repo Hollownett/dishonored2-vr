@@ -61,6 +61,17 @@ int main() {
     input.active=false;pad=composer.compose(input,true);
     const XINPUT_GAMEPAD neutral{};assert(!std::memcmp(&pad,&neutral,sizeof(pad)));
 
+    { // v1688: the wheel's LB (a hold begun in gameplay) survives logic leaving and re-entering gameplay; a menu-begun grip does not leak
+        d2vr::PadComposer wheel;d2vr::ControllerInput w{};w.active=true;wheel.compose(w,true);
+        w.left_grip=1;
+        assert(wheel.compose(w,true).wButtons&XINPUT_GAMEPAD_LEFT_SHOULDER);
+        assert(wheel.compose(w,false).wButtons&XINPUT_GAMEPAD_LEFT_SHOULDER);   // the wheel opens: logic leaves gameplay
+        assert(wheel.compose(w,true).wButtons&XINPUT_GAMEPAD_LEFT_SHOULDER);    // logic flickers back while X is held
+        assert(wheel.compose(w,false).wButtons&XINPUT_GAMEPAD_LEFT_SHOULDER);
+        d2vr::PadComposer menu;d2vr::ControllerInput m{};m.active=true;menu.compose(m,false);
+        m.left_grip=1;menu.compose(m,false);                                      // grip squeezed in a menu: a tap
+        assert(!(menu.compose(m,true).wButtons&XINPUT_GAMEPAD_LEFT_SHOULDER));   // leaving the menu still blocks it until release
+    }
     { // v996 simulated/test path: a gameplay-script segment must not deactivate the simulated controller. If it did, the
       // load-screen "pad a" would start a fresh activation and PadComposer would mask the whole held press until release.
         d2vr::ControllerInput live{};live.active=true;
