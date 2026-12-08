@@ -18708,6 +18708,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                 if(!diag_status) {
                                     std::ostringstream brief;
                                     brief << "{\"gameplay\":" << (game_logic_mask()==2?"true":"false") << ",\"logic_mask\":" << published_logic.load()
+                                          << ",\"cutscene\":" << cutscene_status_json()   // 2026-12-08 (user: cutscenes flat with VR comfort): the fallback reason, also without diagnostics
                                           << ",\"game_layers_submitted\":" << xr_submitted
                                           << ",\"spacewarp\":" << (game_xr && spacewarp_knob?game_xr->spacewarp_brief_json():std::string("null")) // headset evidence without diagnostics
                                           << ",\"hands\":" << (game_xr?game_xr->hands_brief_json():std::string("null")) // v1421: grip tracking, and who drove the arms

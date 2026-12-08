@@ -3585,7 +3585,7 @@ public:
     unsigned sw_retarget_mask_{};bool sw_pose_only_{};
     // plan item 4 (knob build/spacewarp-per-slot): the in-between slots 2 and 3 of a pinned k >= 3 get their own extrapolation (one thread; at most 3 distinct frames, then repeats)
     std::array<std::array<XrSwapchain,2>,kPools> gen_chains_{};std::array<std::array<std::vector<XrSwapchainImageD3D11KHR>,2>,kPools> gen_images_;
-    std::array<std::array<UINT,2>,kPools> gen_w_{},gen_h_{};DXGI_FORMAT gen_fmt_{};
+    std::array<std::array<UINT,2>,kPools> gen_w_{},gen_h_{};DXGI_FORMAT gen_fmt_{};Microsoft::WRL::ComPtr<ID3D11Texture2D> sw_pool_scratch_;   // [q][0] only: one double-wide chain per pool
     std::array<std::array<XrCompositionLayerProjectionView,2>,4> sw_extra_views_{};std::array<SwRigid,4> sw_extra_shown_{};unsigned sw_extra_ok_{};
     std::uint64_t spacewarp_extra_frames{},spacewarp_extra_shown{};
     void generate_extra_slots_(const XrFrameEndInfo& real) noexcept {
@@ -3594,8 +3594,8 @@ public:
         const int m=std::min(pacer_.k-1,3);
         try {
             if(gen_fmt_!=format_) for(auto& w:gen_w_) w={};   // a new format: rebuilt
-            for(int j=2;j<=m;++j) for(UINT eye=0;eye<2;++eye) {const auto q=static_cast<std::size_t>(j-2);
-                rebuild_overlay_chain(gen_chains_[q][eye],gen_images_[q][eye],gen_w_[q][eye],gen_h_[q][eye],width_,height_,"spacewarp slot "+std::to_string(j)+" eye "+std::to_string(eye));}
+            for(int j=2;j<=m;++j) {const auto q=static_cast<std::size_t>(j-2);
+                rebuild_overlay_chain(gen_chains_[q][0],gen_images_[q][0],gen_w_[q][0],gen_h_[q][0],2*width_,height_,"spacewarp slot "+std::to_string(j));}
             gen_fmt_=format_;
         } catch(...) {sw_fail_(3596);return;}
         const auto play=sw_play_;const auto off=sw_hand_off_;
@@ -3679,6 +3679,8 @@ public:
                 play[eye]=S*sw_from_pose(rendered_views_[eye].pose).inverse();
             }
             {const auto d=play[0]*play[1].inverse();spacewarp_play_mismatch_mm=d.step()*1000;}  // one play space for both eyes, if the pairing holds
+            XrSwapchain pool_held=XR_NULL_HANDLE;uint32_t pool_index=0;   // a pool chain holds both eyes: acquired once, released after the second eye
+            struct PoolRelease {GameXr* x;XrSwapchain& c;~PoolRelease() {if(c) {XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};x->xrReleaseSwapchainImage(c,&r);c=XR_NULL_HANDLE;}}} pool_release{this,pool_held};
             for(UINT eye=0;eye<2;++eye) {
                 const auto& cam=rendered_cameras_[eye];const auto& view=rendered_views_[eye];
                 const SwRigid S=sw_from_world_camera({cam.pose.position.x,cam.pose.position.y,cam.pose.position.z},
@@ -4296,16 +4298,30 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 }
                 XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};uint32_t index{};
                 const std::size_t pool=sw_slot_pool_>=0?static_cast<std::size_t>(sw_slot_pool_):static_cast<std::size_t>(std::max(extra-2,0));   // reserved slots: its pool pair
-                const XrSwapchain chain=extra>0?gen_chains_[pool][eye]:chains_[eye];
-                auto& chain_images=extra>0?gen_images_[pool][eye]:images_[eye];
-                checked(xrAcquireSwapchainImage(chain,&acquire,&index),"Acquire spacewarp eye");
+                const bool shared=extra>0;   // a pool: one chain, this eye's half
+                const XrSwapchain chain=shared?gen_chains_[pool][0]:chains_[eye];
+                auto& chain_images=shared?gen_images_[pool][0]:images_[eye];
+                if(shared && pool_held==chain) index=pool_index;
+                else {
+                    if(shared && pool_held) {XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};xrReleaseSwapchainImage(pool_held,&r);pool_held=XR_NULL_HANDLE;}
+                    checked(xrAcquireSwapchainImage(chain,&acquire,&index),"Acquire spacewarp eye");
+                    if(shared) {pool_held=chain;pool_index=index;}
+                }
                 XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                 bool drawn=false;
                 try {
                     XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};wait.timeout=1'000'000'000;
-                    const auto ready=xrWaitSwapchainImage(chain,&wait);checked(ready,"Wait spacewarp eye");
-                    if(ready==XR_TIMEOUT_EXPIRED) throw std::runtime_error("Spacewarp eye wait timed out");
-                    ID3D11Texture2D* target=chain_images.at(index).texture;D3D11_TEXTURE2D_DESC td{};target->GetDesc(&td);
+                    if(!shared || eye==0) {const auto ready=xrWaitSwapchainImage(chain,&wait);checked(ready,"Wait spacewarp eye");
+                        if(ready==XR_TIMEOUT_EXPIRED) throw std::runtime_error("Spacewarp eye wait timed out");}
+                    ID3D11Texture2D* const chain_texture=chain_images.at(index).texture;
+                    if(shared) {   // drawn at eye size, then copied into this eye's half
+                        D3D11_TEXTURE2D_DESC cd{};chain_texture->GetDesc(&cd);
+                        D3D11_TEXTURE2D_DESC have{};if(sw_pool_scratch_) sw_pool_scratch_->GetDesc(&have);
+                        if(!sw_pool_scratch_ || have.Width!=width_ || have.Height!=height_ || have.Format!=cd.Format) {
+                            cd.Width=width_;cd.Height=height_;cd.MipLevels=1;cd.ArraySize=1;cd.Usage=D3D11_USAGE_DEFAULT;cd.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;cd.CPUAccessFlags=0;cd.MiscFlags=0;
+                            sw_pool_scratch_.Reset();if(FAILED(device->CreateTexture2D(&cd,nullptr,&sw_pool_scratch_))) throw std::runtime_error("spacewarp pool scratch");}
+                    }
+                    ID3D11Texture2D* target=shared?sw_pool_scratch_.Get():chain_texture;D3D11_TEXTURE2D_DESC td{};target->GetDesc(&td);
                     D3D11_RENDER_TARGET_VIEW_DESC rv{};rv.Format=sw_srgb_(td.Format);rv.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
                     p.encode_srgb=rv.Format==td.Format && (td.Format==DXGI_FORMAT_R8G8B8A8_UNORM || td.Format==DXGI_FORMAT_B8G8R8A8_UNORM);  // typed UNORM: encode ourselves
                     if(p.encode_srgb) rv.Format=td.Format;
@@ -4336,12 +4352,13 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                         if(eye==0 && sw_capture_pending_ && sw_capture_frame_==alternate_frame) {
                             wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-generated-ui",sw_capture_index_);afw_capture_save_(target,n);}
                     }
-                } catch(...) {xrReleaseSwapchainImage(chain,&release);throw;}
-                if(extra>0) {   // its own chain: released at once (its last released image is what its slot shows)
-                    if(XR_FAILED(xrReleaseSwapchainImage(chain,&release))) {sw_fail_(4337);return;}
+                    if(shared && drawn) context_->CopySubresourceRegion(chain_texture,0,eye*width_,0,0,target,0,nullptr);
+                } catch(...) {if(!shared) xrReleaseSwapchainImage(chain,&release);throw;}   // a pool image: the guard releases it
+                if(extra>0) {   // its own chain: released after the second eye (its last released image is what its slot shows)
+                    if(eye==1 || !drawn) {pool_held=XR_NULL_HANDLE;if(XR_FAILED(xrReleaseSwapchainImage(chain,&release))) {sw_fail_(4337);return;}}
                     if(!drawn) return;
                     auto& v=sw_extra_views_[static_cast<std::size_t>(extra)][eye];v={XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};v.pose=sw_to_pose(head*Vimg);v.fov=image_fov;
-                    v.subImage.swapchain=chain;v.subImage.imageRect.extent={static_cast<int32_t>(width_),static_cast<int32_t>(height_)};
+                    v.subImage.swapchain=chain;v.subImage.imageRect.offset={static_cast<int32_t>(eye*width_),0};v.subImage.imageRect.extent={static_cast<int32_t>(width_),static_cast<int32_t>(height_)};
                     if(eye==1) sw_extra_ok_|=1u<<extra;
                     if(sw_slot_keep_prev_) {keep_spacewarp_prev_(eye,S,O,grips_now,cam,view.fov,p.colour_m,p.colour_tan);}   // reserved slots: the first planned frame is the pass's normal run (slot_replace_ reports the real frame)
                     continue;}
@@ -4985,7 +5002,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             std::int64_t gs[slot_schedule::kMaxGen]{};const int n=next && T>0 && !fast?slot_schedule::plan(slot,next,T,gs):0;
             if(!n || !sw_keep_ || !width_ || !height_) {slot_note_play_(slot);return;}   // no pass: its history still gets this frame
             if(gen_fmt_!=format_) for(auto& w:gen_w_) w={};   // a new format: rebuilt
-            for(int q=0;q<sl_pools_;++q) try {for(UINT eye=0;eye<2;++eye) rebuild_overlay_chain(gen_chains_[q][eye],gen_images_[q][eye],gen_w_[q][eye],gen_h_[q][eye],width_,height_,"spacewarp pool "+std::to_string(q)+" eye "+std::to_string(eye));}
+            for(int q=0;q<sl_pools_;++q) try {rebuild_overlay_chain(gen_chains_[q][0],gen_images_[q][0],gen_w_[q][0],gen_h_[q][0],2*width_,height_,"spacewarp pool "+std::to_string(q));}   /* one chain per pool, the eyes side by side: headset v1682, SteamVR refused the 20th swapchain (-10 LIMIT_REACHED) */
                 catch(const std::exception& e) {sw_fail_what(e.what());sl_pools_=q;break;}   // a runtime that refuses more swapchains: the pools it gave are used, never asked again
             if(sl_pools_<2) {sl_gen_broken_=true;slot_note_play_(slot);return;}
             gen_fmt_=format_;

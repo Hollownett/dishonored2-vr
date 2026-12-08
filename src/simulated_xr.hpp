@@ -256,7 +256,7 @@ inline XrResult XRAPI_CALL formats(XrSession,uint32_t capacity,uint32_t* count,i
 inline XrResult XRAPI_CALL create_chain(XrSession,const XrSwapchainCreateInfo* info,XrSwapchain* out) {
     if(begun) ++summary.chain_ops_in_frame;
     if(control.fail_chains_after && control.chains_created>=control.fail_chains_after) return XR_ERROR_LIMIT_REACHED;
-    if(!info->width || !info->height || info->width>4096 || info->height>4096 || info->sampleCount!=1) return XR_ERROR_VALIDATION_FAILURE;
+    if(!info->width || !info->height || info->width>16384 || info->height>16384 || info->sampleCount!=1) return XR_ERROR_VALIDATION_FAILURE;
     auto chain=std::make_unique<Chain>();chain->info=*info;
     D3D11_TEXTURE2D_DESC desc{};desc.Width=info->width;desc.Height=info->height;desc.MipLevels=desc.ArraySize=1;
     desc.Format=static_cast<DXGI_FORMAT>(info->format);desc.SampleDesc.Count=1;
