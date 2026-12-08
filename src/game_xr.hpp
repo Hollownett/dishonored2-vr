@@ -2645,7 +2645,7 @@ public:
     bool steamvr_queue_half{false};   // 2026-12-06 (SV): queue the real frame also at half rate with variable off (knob build/steamvr-queue-half; lab LAB_QUEUE_HALF=1)
     bool sw_flow_{},sw_pinned_{};   // flow pacing active this frame
     std::uint64_t sw_hold_n_{},sw_hold_ns_sum_{},sw_hold_ns_max_{},sw_direct_n_{};   // 2026-12-06 (SV): real frames that waited >=0.5 ms in the collect/hold (count, sum, max), and the ones that did not (direct)
-    bool slot_pacing{},slot_replace{true},slot_priority{true};int slot_guard_pct{95},slot_cutoff_pct{50};   // slot_replace (stage 6; knob build/slot-no-replace: off): real frames re-placed to their slot by pose   // 2026-12-08 reserved slots (knobs build/slot-pacing, slot-guard, slot-cutoff)
+    bool slot_pacing{},slot_replace{true},slot_priority{};   /* slot_priority: knob build/slot-high-priority (v1675 default on: heavy sim real frames 83 -> 65 fps with it and the pace change) */int slot_guard_pct{95},slot_cutoff_pct{50};   // slot_replace (stage 6; knob build/slot-no-replace: off): real frames re-placed to their slot by pose   // 2026-12-08 reserved slots (knobs build/slot-pacing, slot-guard, slot-cutoff)
     inline static std::int64_t (*lab_slot_done_ns)(std::int64_t posted)=nullptr;   // lab: when a real frame posted at `posted` is finished (no own device)
     bool steamvr_queued_real{true};   // 2026-12-05 (step 2): knob build/no-steamvr-queued-real turns it off (dxgi_probe.cpp); the lab sets it directly
     std::uint64_t spacewarp_q_queued{},spacewarp_q_same_slot{},spacewarp_q_pdt_miss{},spacewarp_q_backpressure{},spacewarp_q_cancelled{},spacewarp_q_gen_dropped{};
@@ -4999,7 +4999,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             if(sl_pending_on_) {
                 const auto from=cpu_time_ns();++sl_free_waits_;
                 if(!sw_job_cv_.wait_for(l,std::chrono::seconds(2),[&] {return !sl_pending_on_ || !sl_in_loop_;})) {++spacewarp_stuck;slot_off_("the frame thread did not show a frame for 2 s");}
-                const auto us=static_cast<std::uint64_t>((cpu_time_ns()-from)/1000);sl_free_us_sum_+=us;sl_free_us_max_=std::max(sl_free_us_max_,us);   // not blocked time: waiting for the display to show the frame before IS the game's pace (excluded, a game ahead of the display forecast its frames a period early and the guard rose to a full period); only the Present's own sleep is excluded
+                const auto us=static_cast<std::uint64_t>((cpu_time_ns()-from)/1000);sl_free_us_sum_+=us;sl_free_us_max_=std::max(sl_free_us_max_,us);sl_blocked_ns_+=cpu_time_ns()-from;   // excluded from the game's pace (v1675 counted it: heavy sim real frames 83 -> 65 fps)
                 if(sl_pending_on_) sl_pending_on_=false;   // the thread is gone or stuck: the frame is dropped
             }
             const auto orphan=sl_held_;sl_held_={};l.unlock();
