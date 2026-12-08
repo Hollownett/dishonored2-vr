@@ -22318,7 +22318,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
                 spacewarp_no_legs_knob=fs::exists(root/L"build"/L"no-spacewarp-legs");   // v1438
                 spacewarp_legacy_body_knob=fs::exists(root/L"build"/L"spacewarp-legacy-body");   // v1460: v1445's body rule
                 spacewarp_inline_knob=!fs::exists(root/L"build"/L"spacewarp-no-inline");spacewarp_force_inline_knob=fs::exists(root/L"build"/L"spacewarp-force-inline");  // v1440 (v1444: on by default)
-                slot_pacing_knob=fs::exists(root/L"build"/L"slot-pacing") && !fs::exists(root/L"build"/L"no-slot-pacing");slot_replace_knob=!fs::exists(root/L"build"/L"slot-no-replace");   // 2026-12-08 reserved slots, off by default until the headset A/B
+                slot_pacing_knob=!fs::exists(root/L"build"/L"no-slot-pacing");   /* 2026-12-08 v1674 headset candidate: ON (only the one-thread own-device path takes it: never Virtual Desktop); build/no-slot-pacing = the old pacer */slot_replace_knob=!fs::exists(root/L"build"/L"slot-no-replace");   // 2026-12-08 reserved slots, off by default until the headset A/B
                 {std::ifstream g(root/L"build"/L"slot-guard");int v=0;slot_guard_knob=(g>>v && v>=50 && v<=100)?v:95;std::ifstream c(root/L"build"/L"slot-cutoff");int w=0;slot_cutoff_knob=(c>>w && w>=20 && w<=80)?w:50;}
                 {std::ifstream own_knob(root/L"build"/L"xr-own-device");std::string own_mode;  // v1457: ON by default (headset 2026-11-21: SteamVR steady, its spacewarp on time); "off" turns it off
                  if(own_knob) {own_knob>>own_mode;xr_own_device_knob=own_mode=="all"?2:own_mode=="off"?0:1;} else xr_own_device_knob=3;}
