@@ -24,6 +24,9 @@
 #include <cstdio>
 #include <deque>
 #include <map>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -98,7 +101,9 @@ public:
         const auto at=chains_.find(chain);if(at==chains_.end()) return;
         Chain& c=at->second;if(c.waited>=c.acquired.size()) return;
         const Image& image=c.images[c.acquired[c.waited++]];
-        if(image.last_copy) game_ctx4_->Wait(own_fence_on_game_.Get(),image.last_copy);
+        if(image.last_copy) {
+            if(image.last_copy>queued_.load(std::memory_order_acquire)) {pump(false);if(image.last_copy>queued_.load(std::memory_order_acquire)) pump(true);}   // lazy: its copy must be queued before the game device waits for it (an old frame: normally long pumped)
+            game_ctx4_->Wait(own_fence_on_game_.Get(),image.last_copy);}
     }
     // The oldest waited image is complete on the game device: copy it into the runtime's image (call before xrReleaseSwapchainImage).
     void released(std::uintptr_t chain) noexcept {
@@ -108,7 +113,37 @@ public:
         copy(image);
     }
     void forget(std::uintptr_t chain) noexcept {try {chains_.erase(chain);chain_count_.store(chains_.size(),std::memory_order_relaxed);} catch(...) {}}
+    // v1689 lazy copies (reserved slots; headset v1688: 23 % of the Ends showing a generated frame missed SteamVR's deadline by about one
+    // period). The eager copy put a GPU-side Wait for the game's frame, still being drawn (GPU lag ~13 ms), into the own device's only
+    // queue; every runtime call that queues work on the own device (xrEndFrame's submit) then waited behind it. Lazy: the copy is queued
+    // only once the game's fence has passed (CPU check, pump()), so the own device's queue never holds a wait for the game. Off: as before.
+    void lazy(bool on) noexcept {
+        lazy_.store(on,std::memory_order_release);
+        if(!on) {pump(true);return;}
+        try {if(!pumper_.joinable() && own_ctx_) {pumper_quit_=false;pumper_=std::thread([this] {pumper_loop_();});}} catch(...) {lazy_.store(false);pump(true);}
+    }
+    bool lazy() const noexcept {return lazy_.load(std::memory_order_acquire);}
+    // Queues the copies whose game work is finished (gpu_wait: all of them, each behind a GPU-side wait, the eager path). Any thread.
+    void pump(bool gpu_wait=false) noexcept {
+        try {
+            std::lock_guard<std::mutex> l(pending_m_);if(pending_.empty() || !own_ctx_) return;
+            const std::uint64_t done=gpu_wait?0:game_fence_->GetCompletedValue();bool any=false;
+            while(!pending_.empty()) {
+                const Pending& p=pending_.front();if(!gpu_wait && done<p.a) break;
+                if(gpu_wait) own_ctx4_->Wait(game_fence_on_own_.Get(),p.a);
+                own_ctx_->CopyResource(p.runtime.Get(),p.game_on_own.Get());own_ctx4_->Signal(own_fence_.Get(),p.b);
+                queued_.store(p.b,std::memory_order_release);pending_.pop_front();any=true;copies_.fetch_add(1,std::memory_order_relaxed);
+                if(!gpu_wait) lazy_copies_.fetch_add(1,std::memory_order_relaxed);
+            }
+            if(any) own_ctx_->Flush();
+        } catch(...) {}
+    }
+    ~XrOwnDevice() {stop_pumper_();}
+    std::uint64_t lazy_copies() const noexcept {return lazy_copies_.load(std::memory_order_relaxed);}
+    std::size_t pending() noexcept {std::lock_guard<std::mutex> l(pending_m_);return pending_.size();}
     void reset() noexcept {
+        stop_pumper_();
+        {std::lock_guard<std::mutex> l(pending_m_);pending_.clear();}queued_.store(0);lazy_.store(false);
         chains_.clear();chain_count_.store(0,std::memory_order_relaxed);game_fence_.Reset();game_fence_on_own_.Reset();own_fence_.Reset();own_fence_on_game_.Reset();
         own_ctx4_.Reset();own5_.Reset();own_ctx_.Reset();own_.Reset();game_ctx4_.Reset();game_ctx_.Reset();game5_.Reset();game_.Reset();
         game_value_=own_value_=0;
@@ -159,14 +194,13 @@ private:
         } catch(...) {}
         return false;
     }
+    // The copy's fence values are fixed here (own_value_: what a frame waits for); the copy itself is queued in order by pump().
     void copy(Image& image) noexcept {
         game_ctx4_->Signal(game_fence_.Get(),++game_value_);
-        game_ctx_->Flush();  // the own device's wait can only end once the game device's work and its signal reach the GPU
-        own_ctx4_->Wait(game_fence_on_own_.Get(),game_value_);
-        own_ctx_->CopyResource(image.runtime.Get(),image.game_on_own.Get());
-        own_ctx4_->Signal(own_fence_.Get(),++own_value_);
-        own_ctx_->Flush();    // and the game device's next wait for this copy only once the copy reaches the GPU
-        image.last_copy=own_value_;copies_.fetch_add(1,std::memory_order_relaxed);
+        game_ctx_->Flush();  // the own device's wait (or the CPU check) can only end once the game device's work and its signal reach the GPU
+        try {std::lock_guard<std::mutex> l(pending_m_);pending_.push_back({image.runtime,image.game_on_own,game_value_,++own_value_});} catch(...) {return;}
+        image.last_copy=own_value_;pending_cv_.notify_one();
+        pump(!lazy_.load(std::memory_order_acquire));   // eager: behind a GPU-side wait, at once (as before v1689)
     }
     bool self_test() noexcept {
         D3D11_TEXTURE2D_DESC desc{};desc.Width=desc.Height=16;desc.MipLevels=desc.ArraySize=1;desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -181,6 +215,25 @@ private:
     Com<ID3D11Device> own_;Com<ID3D11Device5> own5_;Com<ID3D11DeviceContext> own_ctx_;Com<ID3D11DeviceContext4> own_ctx4_;
     Com<ID3D11Fence> game_fence_,game_fence_on_own_,own_fence_,own_fence_on_game_;
     std::uint64_t game_value_{},own_value_{};
+    struct Pending {Com<ID3D11Texture2D> runtime,game_on_own;std::uint64_t a{},b{};};
+    // The pumper: queues each copy the moment the game device's fence passes it (an event on the fence, not a poll), at high priority
+    void pumper_loop_() noexcept {
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
+        const HANDLE ev=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!ev) return;
+        for(;;) {
+            std::uint64_t a=0;
+            {std::unique_lock<std::mutex> l(pending_m_);pending_cv_.wait_for(l,std::chrono::milliseconds(50),[&] {return pumper_quit_ || (!pending_.empty() && lazy_.load(std::memory_order_acquire));});
+             if(pumper_quit_) break;if(pending_.empty() || !lazy_.load(std::memory_order_acquire)) continue;a=pending_.front().a;}
+            if(game_fence_->GetCompletedValue()<a && SUCCEEDED(game_fence_->SetEventOnCompletion(a,ev))) WaitForSingleObject(ev,20);
+            if(lazy_.load(std::memory_order_acquire)) pump(false);
+        }
+        CloseHandle(ev);
+    }
+    void stop_pumper_() noexcept {
+        try {if(!pumper_.joinable()) return;{std::lock_guard<std::mutex> l(pending_m_);pumper_quit_=true;}pending_cv_.notify_all();pumper_.join();} catch(...) {}
+    }
+    std::condition_variable pending_cv_;std::thread pumper_;bool pumper_quit_{};
+    std::mutex pending_m_;std::deque<Pending> pending_;std::atomic<std::uint64_t> queued_{},lazy_copies_{};std::atomic<bool> lazy_{};
     std::map<std::uintptr_t,Chain> chains_;
     std::string why_,mirror_failure_;
     std::atomic<std::uint64_t> copies_{},failures_{},mirrored_chains_{};

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <chrono>
+#include <atomic>
 
 using Microsoft::WRL::ComPtr;
 static int failures=0;
@@ -101,6 +103,40 @@ int main() {
         for(int f=0;f<200;++f) {own.acquired(0x77,f%3);own.waited(0x77);draw(imgs[f%3],c);own.released(0x77);}
         stop=true;other.join();
         check(runs.load()>0 && runtime_pixel(2)!=0xdeadbeefu,"200 frames of copies beside another thread on the own device");
+    }
+    // v1689 lazy copies: the game device is busy drawing (a long GPU queue); a runtime call on the own device right after the release
+    // (xrEndFrame's submit, modelled as signal + CPU wait on an own-device fence) must not wait behind the game's work.
+    if(hardware) {
+        D3D11_TEXTURE2D_DESC big{};big.Width=big.Height=8192;big.MipLevels=big.ArraySize=1;big.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;big.SampleDesc.Count=1;
+        big.Usage=D3D11_USAGE_DEFAULT;big.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> b0,b1;game->CreateTexture2D(&big,nullptr,&b0);game->CreateTexture2D(&big,nullptr,&b1);
+        ComPtr<ID3D11Device5> own5;own.device()->QueryInterface(IID_PPV_ARGS(&own5));ComPtr<ID3D11DeviceContext4> own4;own_ctx.As(&own4);
+        ComPtr<ID3D11Fence> end_fence;own5->CreateFence(0,D3D11_FENCE_FLAG_NONE,IID_PPV_ARGS(&end_fence));std::uint64_t end_value=0;
+        ID3D11Texture2D* imgs[3]={runtime[0].Get(),runtime[1].Get(),runtime[2].Get()};own.mirror(0x88,imgs,3);
+        const HANDLE ev=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        const auto end_ms=[&](int copies_of_game_work,const float rgba[4],int img) {   // ms from the release until an own-device signal right after it completes
+            own.acquired(0x88,img);own.waited(0x88);
+            for(int i=0;i<copies_of_game_work;++i) game_ctx->CopyResource(i&1?b0.Get():b1.Get(),i&1?b1.Get():b0.Get());
+            draw(imgs[img],rgba);own.released(0x88);
+            const auto t0=std::chrono::steady_clock::now();
+            own4->Signal(end_fence.Get(),++end_value);own_ctx->Flush();end_fence->SetEventOnCompletion(end_value,ev);WaitForSingleObject(ev,2000);
+            return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+        };
+        const float red[4]={1,0,0,1},green[4]={0,1,0,1};
+        end_ms(2,red,0);own.lazy(true);end_ms(2,red,1);own.lazy(false);   // warm-up both paths
+        const double eager=end_ms(40,red,2);
+        own.lazy(true);const auto lazy_before=own.lazy_copies();
+        const double lazy=end_ms(40,green,0);
+        std::printf("     own-device signal after a busy game frame: eager %.2f ms, lazy %.2f ms\n",eager,lazy);
+        check(lazy<eager*0.5 && lazy<5.,"lazy: an own-device call is not queued behind the game's unfinished frame");
+        const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+        while(own.pending() && std::chrono::steady_clock::now()<until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        own_ctx->Flush();
+        check(!own.pending() && own.lazy_copies()==lazy_before+1,"lazy: the pumper queues the copy once the game's fence passes");
+        check(runtime_pixel(0)==0xff00ff00u,"lazy: the runtime image holds the frame (green)");
+        own.acquired(0x88,1);own.waited(0x88);const float blue[4]={0,0,1,1};draw(imgs[1],blue);own.released(0x88);own.lazy(false);
+        check(!own.pending() && runtime_pixel(1)==0xffff0000u,"leaving lazy queues the rest (blue)");
+        CloseHandle(ev);
     }
     own.reset();check(!own && own.chains()==0,"reset drops everything");
     // v1457: status texts in JSON strings

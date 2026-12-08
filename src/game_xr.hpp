@@ -490,7 +490,7 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     }int sl_last_pool_{-1};int sw_slot_pool_{-1};bool sw_slot_keep_prev_{};
     // stage 6: each real frame's play space and clock, for its re-place (the generation pass keeps its own history only when it runs)
     struct SlotPlay {bool valid{};SwRigid O;GameClock clock{};std::uint64_t frame{};};std::array<SlotPlay,2> sl_play_{};std::uint64_t sl_replaced_{};
-    slot_schedule::RefreshClock sl_clock_;std::uint64_t sl_leave_us_max_{};std::array<std::int64_t,7> sl_stage_max_{};   // + [5] the longest relock after the spacing sleep, [6] the spacing sleep itself   // End after open, by stage (us): opened late, lock, take-wait, spacing, begin+end
+    slot_schedule::RefreshClock sl_clock_;std::uint64_t sl_leave_us_max_{};std::array<std::int64_t,7> sl_stage_max_{};std::array<std::array<std::uint64_t,3>,3> sl_kind_end_{};   // v1689: per shown kind (real, generated, repeat): Ends, call us sum, calls over half a period   // + [5] the longest relock after the spacing sleep, [6] the spacing sleep itself   // End after open, by stage (us): opened late, lock, take-wait, spacing, begin+end
     std::uint64_t sl_gen_fast_{},sl_gen_guessed_{},sl_gen_posted_{},sl_gen_shown_{},sl_gen_dropped_{},sl_gen_failed_{},sl_real_dropped_{};
     // stage 4: overlay images (HUD, prompts, quads, vignette, wrist) are held like the eyes: copied at the Present's release, given to the runtime only once the
     // copy is finished (an End for an older frame must never wait for a newer overlay's GPU work); by the frame thread at its slots, or by the Present right
@@ -1310,7 +1310,8 @@ public:
     // Native menus and cutscenes are laid out in the 16:9 middle band of the portrait eye
     // image; the panel shows only that band (rows menu_band*width), so no black margins.
     double menu_band=9.0/16.0;
-    inline static bool slot_space_from_start=true;   // v1688 (lab A/B: LAB_OLD_SPACING)
+    inline static bool slot_space_from_start=true;
+    inline static bool slot_lazy_copies=true;   // v1689 (build/slot-eager-copies: off): own-device copies queued once the game's fence passed   // v1688 (lab A/B: LAB_OLD_SPACING)
     bool slot_late_move=true;inline static double slot_late_reach=4.;   // how far (in the lines' own spans) a late or repeated frame is moved on (lab LAB_TRUTH: 4 after SteamVR End stalls)
       // a late real frame moved on to the slot it shows at (lab A/B: LAB_NO_LATE_MOVE)
     std::array<std::uint64_t,8> input_skips{};   // [0] disabled [1] not focused [2] views invalid [3] should_render false [4] continuity other; [5] of them in slot mode; [6] Presents without active input; [7] of them carried (transient)
@@ -2602,7 +2603,7 @@ public:
     std::string own_device_json_() const {
         std::ostringstream o;
         o<<"{\"on\":"<<(own_device_active_?"true":"false")<<",\"why\":\""<<json_text(own_device_why_)<<"\",\"copies\":"<<own_.copies()
-         <<",\"failures\":"<<own_.failures()<<",\"chains\":"<<own_.chains()<<",\"timing_stalls\":"<<runtime_timing_stalls
+         <<",\"failures\":"<<own_.failures()<<",\"chains\":"<<own_.chains()<<",\"lazy\":"<<(own_.lazy()?"true":"false")<<",\"lazy_copies\":"<<own_.lazy_copies()<<",\"timing_stalls\":"<<runtime_timing_stalls
          <<",\"timing_stall_frames\":"<<runtime_timing_stall_frames<<",\"timing_recoveries\":"<<runtime_timing_recoveries
          <<",\"frames\":"<<own_frames_ended_<<",\"strikes\":"<<own_device_strikes<<",\"blocked\":\""<<json_text(own_device_blocked)<<"\"}";
         return o.str();
@@ -4903,7 +4904,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
              const std::uint64_t done=sl_fence_?sl_fence_->GetCompletedValue():UINT64_MAX;
              for(auto it=sl_overlays_.begin();it!=sl_overlays_.end();) {if((chain?it->chain==chain:true) && (wait || it->copy<=done)) {go.push_back(*it);it=sl_overlays_.erase(it);} else ++it;}}
             for(const auto& g:go) {
-                if(sl_fence_ && sl_fence_->GetCompletedValue()<g.copy) {++sl_ov_waits_;const auto until=cpu_time_ns()+50'000'000;while(sl_fence_->GetCompletedValue()<g.copy && cpu_time_ns()<until) SwitchToThread();}
+                if(sl_fence_ && sl_fence_->GetCompletedValue()<g.copy) {++sl_ov_waits_;const auto until=cpu_time_ns()+50'000'000;while(sl_fence_->GetCompletedValue()<g.copy && cpu_time_ns()<until) {if(own_device_active_) own_.pump();SwitchToThread();}}
                 XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};if(!raw_release_image_ || XR_FAILED(raw_release_image_(g.chain,&r))) sw_fail_(4837);
                 if(chain) ++sl_ov_by_present_;else ++sl_ov_by_thread_;
             }
@@ -4969,6 +4970,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             const auto t1=cpu_time_ns();
             l.lock();sl_last_end_=slot_space_from_start && sl_end_call_>=t0?sl_end_call_:t1;
             if(sl_last_done_ && t1-sl_last_done_<T/2) ++sl_close_ends_;sl_last_done_=t1;   // review (Fable 5.2): completions under T/2 apart
+            if(sl_end_call_>=t0) {auto& k=sl_kind_end_[show?0u:gq>=0?1u:2u];++k[0];k[1]+=static_cast<std::uint64_t>((t1-sl_end_call_)/1000);if(t1-sl_end_call_>T/2) ++k[2];}
             if(sl_end_call_>=t0) {sl_pre_us_sum_+=static_cast<std::uint64_t>((sl_end_call_-t0)/1000);sl_call_us_sum_+=static_cast<std::uint64_t>((t1-sl_end_call_)/1000);++sl_split_n_;}   // end_us = before the call + the call
             /* v1688 (headset v1687 trace): the spacing counts from the End call (its start). From its
                completion, with SteamVR's End costing 3.6 ms, Ends were >= 6.25 + 3.6 ms apart, slower than the 8.33 ms refresh: each End 2 ms later
@@ -5119,6 +5121,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     }
     void slot_release_(std::array<bool,2> held) noexcept {   // images held and never shown: back to the runtime, unseen (their leases went at the hold)
         if(!held[0] && !held[1]) return;
+        if(own_device_active_ && own_.lazy()) {own_.pump();if(own_.pending()) own_.pump(true);}   // v1689: their copies queued before the runtime may read them
         try {std::lock_guard<std::mutex> rt(sw_rt_mutex_);
             for(UINT eye=0;eye<2;++eye) if(held[eye]) {++sl_orphans_;XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&r))) sw_fail_(5023);}
         } catch(...) {}
@@ -5158,6 +5161,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             sl_pending_on_=false;sl_held_={};sl_gen_={};sl_last_pool_=-1;sl_play_={};sl_reserved_=0;sl_posted_slot_=frame_.predictedDisplayTime;sl_guess_={};sl_sent_={};sl_prev_start_=0;sl_win_from_=0;sl_win_slots_=sl_win_holes_=0;sl_end_fail_run_=0;sl_blocked_ns_=0;sl_last_end_=cpu_time_ns();sl_depth_=2;sl_win_missed_=0;   // the entering frame was just ended
             if(own_device_active_) {sl_fence_=own_.copy_fence();if(!sl_stamps_ || sl_stamps_->fence.Get()!=sl_fence_.Get()) sl_stamps_=std::make_unique<FenceStamps>(sl_fence_.Get());} else {sl_fence_.Reset();sl_stamps_.reset();}
             sl_prev_d_=0;   // v1688: no display step across the menu
+            if(own_device_active_ && slot_lazy_copies) own_.lazy(true);   // v1689: copies queued only once the game's frame is done (no GPU wait ahead of xrEndFrame)
             sl_mode_=true;++sl_entries_;sw_job_cv_.notify_all();
         } catch(...) {}
     }
@@ -5176,6 +5180,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             if(!sw_job_cv_.wait_for(l,std::chrono::seconds(2),[&] {return !sl_in_loop_ || !sw_thread_alive_;})) ++spacewarp_stuck;   // the loop's xrWaitFrame/End (<= a throttled frame): two threads must never wait at once
             sl_leave_us_max_=std::max<std::uint64_t>(sl_leave_us_max_,static_cast<std::uint64_t>(std::max<std::int64_t>(cpu_time_ns()-from,0)/1000));
             sl_pending_on_=false;sl_gen_={};sl_last_pool_=-1;const auto held=sl_held_;sl_held_={};++sl_leaves_;l.unlock();
+            if(own_device_active_) own_.lazy(false);   // v1689: the rest queued behind GPU waits, as before (the old pacer's eager copies)
             slot_release_(held);
             {std::lock_guard<std::mutex> rt(sw_rt_mutex_);slot_release_overlays_(XR_NULL_HANDLE,true);}
         } catch(...) {sl_mode_=false;}
@@ -5188,7 +5193,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
          <<",\"free_wait_us\":["<<sl_free_waits_<<','<<sl_free_us_sum_/std::max<std::uint64_t>(1,sl_free_waits_)<<','<<sl_free_us_max_<<"],\"end_us\":["<<sl_end_us_sum_/std::max<std::uint64_t>(1,sl_c_.slots)<<','<<sl_end_us_max_
          <<"],\"end_after_open_us_max\":"<<sl_after_open_us_max_<<",\"guard_ms\":"<<static_cast<double>(sl_fc_.guard(sl_grid_.period))/1e6<<",\"gpu_lag_ms\":"<<static_cast<double>(sl_fc_.gpu_lag())/1e6
-         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"skipped_refreshes\":"<<sl_skips_<<",\"close_ends\":"<<sl_close_ends_<<",\"end_split_us\":["<<(sl_split_n_?sl_pre_us_sum_/sl_split_n_:0)<<','<<(sl_split_n_?sl_call_us_sum_/sl_split_n_:0)<<']'<<",\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
+         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"skipped_refreshes\":"<<sl_skips_<<",\"close_ends\":"<<sl_close_ends_<<",\"end_split_us\":["<<(sl_split_n_?sl_pre_us_sum_/sl_split_n_:0)<<','<<(sl_split_n_?sl_call_us_sum_/sl_split_n_:0)<<']'<<",\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"end_by_kind\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_kind_end_[k];t+=(k?",[":"[")+std::to_string(c[0])+","+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]"<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
         return o.str();
     }
     // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it
