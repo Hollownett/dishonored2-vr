@@ -225,6 +225,13 @@ template<class Read> std::optional<bool> physics_busy_flag(Read& read,std::uintp
 }
 
 // Counters fed by the existing hooks (0x89fb0 in NativeGrab::invoke, Stage0 in NativeInteractionAim). All relaxed atomics; a disabled probe costs one load.
+// 2026-12-08 (crashes in hknp worker jobs at 0xd21993 and 0xd1befd while choking after physical interaction, v1684/v1685): the physics step
+// 0x97bc0 runs its jobs on worker threads, and 0x89fb0 dispatches also arrive inside it (its drain). The mod's grab, contact and poke paths
+// called 0xc85dc0 (it wakes the body and re-queues active-set state) on every dispatch, mid-step included; only the hand body kept to the
+// outside. HandBodyNative's step hook publishes the depth here; with it installed, those paths wait for a dispatch outside the step.
+inline std::atomic<bool> physics_step_hooked{false};
+inline std::atomic<int> physics_step_depth{0};
+inline std::atomic<std::uint64_t> physics_step_deferred{0};
 struct HandBodyProbeCounters {
     static constexpr std::size_t record_type_slots=64;
     inline static std::atomic<bool> enabled{false};

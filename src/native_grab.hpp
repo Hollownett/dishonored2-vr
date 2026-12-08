@@ -1411,6 +1411,7 @@ private:
         if(const auto spike=hand_body_spike_dispatch.load(std::memory_order_relaxed)) {try {spike(manager);} catch(...) {}}
         // B13 hand body (build/hand-body, default off): set only when the knob installed it; otherwise one relaxed load.
         if(const auto hand_body=hand_body_dispatch.load(std::memory_order_relaxed)) {try {hand_body(manager);} catch(...) {}}
+        if(physics_step_hooked.load(std::memory_order_relaxed) && physics_step_depth.load()>0) {physics_step_deferred.fetch_add(1,std::memory_order_relaxed);return;}   // inside the step: the next dispatch
         try {apply_poke();} catch(...) {}
         try {apply_release_depen();} catch(...) {}
         try {apply_contact(reinterpret_cast<std::uintptr_t>(manager));} catch(...) {++contact_.faults;}

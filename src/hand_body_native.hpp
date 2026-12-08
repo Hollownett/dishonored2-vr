@@ -95,12 +95,12 @@ public:
             if(MH_EnableHook(target)!=MH_OK) {why="cannot enable a count-only hook";disable_hooks();return false;}
             enabled_rvas_.push_back(t.rva);
         }
-        counting_.store(true,std::memory_order_release);
+        counting_.store(true,std::memory_order_release);physics_step_hooked.store(true);
         return true;
     }
     // Keeps the RVAs that failed to disable (a later stop can retry). The hooks are count-only and harmless while installed.
     static bool disable_hooks() {
-        counting_.store(false,std::memory_order_release);
+        counting_.store(false,std::memory_order_release);physics_step_hooked.store(false);
         bool ok=true;
         std::vector<std::uintptr_t> kept;
         for(const auto rva:enabled_rvas_) if(MH_DisableHook(reinterpret_cast<void*>(base_+rva))!=MH_OK) {ok=false;kept.push_back(rva);}
@@ -361,7 +361,7 @@ private:
             steps_.fetch_add(1,std::memory_order_relaxed);step_thread_.store(static_cast<std::uint32_t>(GetCurrentThreadId()),std::memory_order_relaxed);
             if(busy_now()) step_busy_.fetch_add(1,std::memory_order_relaxed);
         }
-        step_depth_.fetch_add(1);step_original_(physics,a,b,c);step_depth_.fetch_sub(1);
+        step_depth_.fetch_add(1);physics_step_depth.fetch_add(1);step_original_(physics,a,b,c);physics_step_depth.fetch_sub(1);step_depth_.fetch_sub(1);
     }
     static void __fastcall drain_hook(void* p,void* a,void* b,void* c) {drain_depth_.fetch_add(1);drain_original_(p,a,b,c);drain_depth_.fetch_sub(1);}
     static void __fastcall wake_hook(void* p,void* owner,void* a,void* b) {
