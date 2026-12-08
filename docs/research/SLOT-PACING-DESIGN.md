@@ -273,3 +273,8 @@ Built: stages 1-7 (branch feat/slot-pacing, 55e26de..c6bc692). Stage 8 (headset 
   passed, but the heavy sim fell from 83 to 65 real fps (the v1674 control in the same night: 83). `slot-high-priority` keeps
   the priority as an opt-in. Lesson: lab timing rows do not model a game thread that competes with the frame thread.
 - v1678 heavy sim (2496x2688, 90 Hz): 6797 real of 7423 slots, 3.2 % late, 7.2 % holes, 6 real frames dropped (v1674: 59).
+- Stage 7 bar not met: holes 2.4-2.7 % at 1600x1728 (late 0.1 %), 7.2 % at 2496x2688 (late 3.2 %; v1674 control 5.7 / 2.5 %).
+  Not the guard (percentile 85: late 0.08 -> 3.3 %, holes 2.53 -> 2.57 %) and not unreserved frames (13 of 7432 in v1679,
+  where the forecast miss excluded the display wait: guard 11.1 -> 8.9 ms, holes unchanged; reverted). Holes minus
+  "missed" are slots with no frame in flight at all: most likely the game's own stalls in the walk script (unverified).
+  Next tool: a per-slot trace in the sim (slot, reserved?, start/finish of the frame in flight) replayed into the lab.
