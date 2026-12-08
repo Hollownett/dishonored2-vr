@@ -53,6 +53,7 @@ struct Control {
     // whose time after blocking is more than late_fraction * period after the slot opening is late, and the next xrWaitFrame returns display
     // time two periods on. skip_waits: skip that many slots regardless of timing (injection).
     bool strict=false;XrTime now_ns{};double late_fraction=.5;unsigned skip_waits{};
+    unsigned fail_chains_after{};unsigned chains_created{};   // > 0: every swapchain after that many is refused (a runtime that will not create more; headset v1680)
 };
 struct Summary {
     std::uint64_t waits{},begins{},ends{},layers{},protocol_errors{},chain_ops_in_frame{},subrect_layers{},call_order_errors{},late_ends{},injected_skips{},slots_skipped{},blocked_ends{}; // chain_ops_in_frame: create/destroy swapchain between begin and end (SteamVR rejects the frame)
@@ -254,12 +255,14 @@ inline XrResult XRAPI_CALL formats(XrSession,uint32_t capacity,uint32_t* count,i
 }
 inline XrResult XRAPI_CALL create_chain(XrSession,const XrSwapchainCreateInfo* info,XrSwapchain* out) {
     if(begun) ++summary.chain_ops_in_frame;
+    if(control.fail_chains_after && control.chains_created>=control.fail_chains_after) return XR_ERROR_LIMIT_REACHED;
     if(!info->width || !info->height || info->width>4096 || info->height>4096 || info->sampleCount!=1) return XR_ERROR_VALIDATION_FAILURE;
     auto chain=std::make_unique<Chain>();chain->info=*info;
     D3D11_TEXTURE2D_DESC desc{};desc.Width=info->width;desc.Height=info->height;desc.MipLevels=desc.ArraySize=1;
     desc.Format=static_cast<DXGI_FORMAT>(info->format);desc.SampleDesc.Count=1;
     desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
     for(auto& texture:chain->textures) if(FAILED(device->CreateTexture2D(&desc,nullptr,&texture))) return XR_ERROR_OUT_OF_MEMORY;
+    ++control.chains_created;
     *out=reinterpret_cast<XrSwapchain>(chain.get());chains.emplace(*out,std::move(chain));return XR_SUCCESS;
 }
 inline XrResult XRAPI_CALL destroy_chain(XrSwapchain chain) {

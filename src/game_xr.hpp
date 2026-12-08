@@ -2682,7 +2682,7 @@ public:
     bool spacewarp_truth{};std::uint64_t spacewarp_truth_frames{},spacewarp_truth_saved{},spacewarp_truth_missed{},spacewarp_truth_irregular{};
     std::uint64_t spacewarp_generated{},spacewarp_submitted{},spacewarp_late{},spacewarp_unusable{},spacewarp_failures{},spacewarp_cuts{};
     // which line counted each failure (headset v1680: 650 failures, one per real frame in slot mode, none in the simulator) and the last exception text
-    std::array<std::pair<int,std::uint64_t>,6> sw_fail_sites_{};std::string sw_fail_what_;int sl_gen_fail_run_{};bool sl_gen_broken_{};
+    std::array<std::pair<int,std::uint64_t>,6> sw_fail_sites_{};std::string sw_fail_what_;int sl_gen_fail_run_{};bool sl_gen_broken_{};int sl_pools_{kPools};
     void sw_fail_what(const char* w) noexcept {try {sw_fail_what_=w?w:"?";for(auto& c:sw_fail_what_) if(c=='"' || c=='\\' || c<32) c='_';} catch(...) {}}
     void sw_fail_(int line) noexcept {++spacewarp_failures;for(auto& f:sw_fail_sites_) if(f.first==line || !f.first) {f.first=line;++f.second;return;}}
     std::uint64_t spacewarp_held_far_eyes{};  // v1418: generated eyes that had their previous real frame (the held-far-part rule on)
@@ -4985,13 +4985,15 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             std::int64_t gs[slot_schedule::kMaxGen]{};const int n=next && T>0 && !fast?slot_schedule::plan(slot,next,T,gs):0;
             if(!n || !sw_keep_ || !width_ || !height_) {slot_note_play_(slot);return;}   // no pass: its history still gets this frame
             if(gen_fmt_!=format_) for(auto& w:gen_w_) w={};   // a new format: rebuilt
-            for(std::size_t q=0;q<static_cast<std::size_t>(kPools);++q) for(UINT eye=0;eye<2;++eye) rebuild_overlay_chain(gen_chains_[q][eye],gen_images_[q][eye],gen_w_[q][eye],gen_h_[q][eye],width_,height_,"spacewarp pool "+std::to_string(q)+" eye "+std::to_string(eye));
+            for(int q=0;q<sl_pools_;++q) try {for(UINT eye=0;eye<2;++eye) rebuild_overlay_chain(gen_chains_[q][eye],gen_images_[q][eye],gen_w_[q][eye],gen_h_[q][eye],width_,height_,"spacewarp pool "+std::to_string(q)+" eye "+std::to_string(eye));}
+                catch(const std::exception& e) {sw_fail_what(e.what());sl_pools_=q;break;}   // a runtime that refuses more swapchains: the pools it gave are used, never asked again
+            if(sl_pools_<2) {sl_gen_broken_=true;slot_note_play_(slot);return;}
             gen_fmt_=format_;
             std::vector<SwQItem> real;if(!copy_layers_(end,real)) return;
             const auto play=sw_play_;const auto off=sw_hand_off_;bool kept=false;
             for(int i=n-1;i>=0;--i) {   // the far slots first as side passes, the nearest last as the pass's normal run (its history swap takes the kept images: a side pass after it finds none)
                 const bool first=i==0;
-                const int q=slot_schedule::free_pool(busy.data(),kPools);if(q<0) {++sl_c_.pool_skips;continue;}
+                const int q=slot_schedule::free_pool(busy.data(),sl_pools_);if(q<0) {++sl_c_.pool_skips;continue;}
                 const int m=static_cast<int>((gs[i]-slot+T/2)/T);if(m<1 || m>3) continue;
                 sw_slot_pool_=q;sw_slot_keep_prev_=first;sw_extra_ok_&=~(1u<<m);
                 generate_spacewarp_(end,false,m);
@@ -5089,7 +5091,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
          <<",\"free_wait_us\":["<<sl_free_waits_<<','<<sl_free_us_sum_/std::max<std::uint64_t>(1,sl_free_waits_)<<','<<sl_free_us_max_<<"],\"end_us\":["<<sl_end_us_sum_/std::max<std::uint64_t>(1,sl_c_.slots)<<','<<sl_end_us_max_
          <<"],\"end_after_open_us_max\":"<<sl_after_open_us_max_<<",\"guard_ms\":"<<static_cast<double>(sl_fc_.guard(sl_grid_.period))/1e6<<",\"gpu_lag_ms\":"<<static_cast<double>(sl_fc_.gpu_lag())/1e6
-         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<"},\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
+         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
         return o.str();
     }
     // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it
