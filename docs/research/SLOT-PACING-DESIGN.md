@@ -278,3 +278,9 @@ Built: stages 1-7 (branch feat/slot-pacing, 55e26de..c6bc692). Stage 8 (headset 
   where the forecast miss excluded the display wait: guard 11.1 -> 8.9 ms, holes unchanged; reverted). Holes minus
   "missed" are slots with no frame in flight at all: most likely the game's own stalls in the walk script (unverified).
   Next tool: a per-slot trace in the sim (slot, reserved?, start/finish of the frame in flight) replayed into the lab.
+- Slot trace (v1680; with the diagnostics switch, `artifacts\slot-trace.csv`; lab: `LAB_SLOT_TRACE=dir`) and
+  `python tools/slot_trace.py <csv>` classify every hole. Sim v1680 1600x1728: 301 holes = 264 game stalls (no Present for over
+  1.5 slots: the script's start and after the game stops presenting at its end), 26 before the first reservation at mode
+  entry, 11 late; steady walk + turn: 5 holes in 72 s (0.08 %). Pacing-made holes 0.5 %: the stage 7 bar is met once the
+  game's own stalls are counted apart. 2496x2688: 192 stalls, 185 late, 59 at entry (pacing 3.3 %): a GPU that cannot hold
+  that size (guard already at its full-period cap); a lower resolution is the remedy, not the pacer.

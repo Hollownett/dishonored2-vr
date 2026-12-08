@@ -462,7 +462,15 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     // (a repeat shows that pool's image again). sw_slot_pool_: the pool the pass draws into; sw_slot_keep_prev_: this pass is the normal run (its history)
     struct SlotGen {XrTime slot{};SwRigid shown{};std::vector<SwQItem> items;XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};std::uint64_t copy{};std::int64_t ready{};bool on{};};
     static constexpr int kPools=3;   // one shown (repeated if the next real frame is late) + up to 2 planned
-    std::array<SlotGen,kPools> sl_gen_{};int sl_last_pool_{-1};int sw_slot_pool_{-1};bool sw_slot_keep_prev_{};
+    std::array<SlotGen,kPools> sl_gen_{};
+    // Slot trace (with spacewarp_trace, i.e. the diagnostics switch): slot-trace.csv, one row per reservation (R), finished real frame (F) and
+    // display slot (S), times in ms; tools/slot_trace.py classifies every hole (a frame in flight late, or none in flight: a game stall)
+    std::mutex sl_trace_m_;std::ostringstream sl_trace_o_;std::uint64_t sl_trace_n_{};
+    void sl_trace_(const char* kind,std::int64_t a,std::int64_t b,std::int64_t c,std::int64_t e,int x) noexcept {
+        if(!spacewarp_trace || afw_capture_dir.empty()) return;
+        try {std::lock_guard<std::mutex> l(sl_trace_m_);sl_trace_o_<<kind<<','<<std::fixed<<static_cast<double>(a)*1e-6<<','<<static_cast<double>(b)*1e-6<<','<<static_cast<double>(c)*1e-6<<','<<static_cast<double>(e)*1e-6<<','<<x<<'\n';
+             if(++sl_trace_n_%512==0) {std::thread([text=sl_trace_o_.str(),path=afw_capture_dir+L"\\slot-trace.csv"] {static std::mutex m;std::lock_guard<std::mutex> g(m);try {std::ofstream(path,std::ios::app)<<text;} catch(...) {}}).detach();sl_trace_o_.str({});sl_trace_o_.clear();}} catch(...) {}
+    }int sl_last_pool_{-1};int sw_slot_pool_{-1};bool sw_slot_keep_prev_{};
     // stage 6: each real frame's play space and clock, for its re-place (the generation pass keeps its own history only when it runs)
     struct SlotPlay {bool valid{};SwRigid O;GameClock clock{};std::uint64_t frame{};};std::array<SlotPlay,2> sl_play_{};std::uint64_t sl_replaced_{};
     std::array<std::int64_t,7> sl_stage_max_{};   // + [5] the longest relock after the spacing sleep, [6] the spacing sleep itself   // End after open, by stage (us): opened late, lock, take-wait, spacing, begin+end
@@ -4888,7 +4896,9 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 if(sl_pending_on_ && sl_pending_.slot==shown) {sl_last_=std::move(sl_pending_);sl_last_on_=true;sl_pending_on_=false;}
                 ++sl_c_.real_shown;if(shown>d-T/2) ++sl_c_.on_time;else ++sl_c_.late;
                 if(XR_SUCCEEDED(e)) {sw_last_real_display_=d;if(observe_real && rendered) observe_real(rendered,d);}
-            } else if(gq>=0) {} else {++sl_c_.holes;if(sl_pending_on_ && sl_pending_.slot<=d+T/2) {++sl_missed_;++sl_win_missed_;} else for(const auto& g:sl_guess_) if(g.slot>sl_posted_slot_+T/2 && g.slot>d-T/2 && g.slot<=d+T/2) {++sl_missed_;++sl_win_missed_;break;}}   // missed: its frame was reserved here, not ready
+            } else if(gq>=0) {} else {++sl_c_.holes;const auto missed_before=sl_missed_;if(sl_pending_on_ && sl_pending_.slot<=d+T/2) {++sl_missed_;++sl_win_missed_;} else for(const auto& g:sl_guess_) if(g.slot>sl_posted_slot_+T/2 && g.slot>d-T/2 && g.slot<=d+T/2) {++sl_missed_;++sl_win_missed_;break;}
+                sl_trace_("S",d,cpu_time_ns(),sl_pending_on_?sl_pending_.slot:0,sl_posted_slot_,sl_missed_!=missed_before?4:3);}
+            if(show) sl_trace_("S",d,cpu_time_ns(),shown,sl_posted_slot_,shown>d-T/2?0:1);else if(gq>=0) sl_trace_("S",d,cpu_time_ns(),0,sl_posted_slot_,2);   // missed: its frame was reserved here, not ready
             if(!began || xr_result_session_fatal(e)) {++spacewarp_failures;try {sw_inline_fault_=std::string(began?"slot end ":"slot begin ")+std::to_string(e);} catch(...) {}slot_off_("a frame call failed");}
             else if(XR_SUCCEEDED(e)) {sl_end_fail_run_=0;sw_last_end_display_=d;}
             else if(++sl_end_fail_run_>=3) slot_off_("three Ends failed in a row");
@@ -4905,7 +4915,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         const XrTime T=sl_grid_.period;
         for(auto& p:sl_sent_) if(!p.learned) {   // finished times: GPU lag and the miss of the slot's forecast
             const std::int64_t done=p.ready?p.ready:sl_stamps_?sl_stamps_->done_at(p.copy):0;if(!done) continue;
-            p.learned=true;sl_fc_.lag.add(done-p.start-p.blocked);
+            p.learned=true;sl_fc_.lag.add(done-p.start-p.blocked);sl_trace_("F",p.slot,p.start,done,p.blocked,0);
             for(const auto& g:sl_guess_) if(g.forecast && g.slot>p.slot-T/2 && g.slot<=p.slot+T/2) {sl_fc_.miss.add(done-g.forecast);break;}
         }
         if(sl_prev_start_) sl_fc_.interval.add(start-sl_prev_start_-sl_blocked_ns_);sl_prev_start_=start;sl_blocked_ns_=0;
@@ -4914,7 +4924,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         XrTime slot=0;
         if(const XrTime r=rendered_display_times_[0];r>0) {const auto snapped=sl_grid_.snap(r);if(snapped>sl_posted_slot_+T/2 && snapped>=reach-2*T && snapped<=reach+8*T) slot=snapped;
             for(const auto& g:sl_guess_) if(g.present && g.slot>snapped-T/2 && g.slot<=snapped+T/2) {sl_depth_=static_cast<int>(std::clamp<std::uint64_t>(present_count_-g.present,1,4));break;}}   // how many Presents a located frame takes to come back (the game: 2)   // kept: a late frame shows a slot late, never earlier
-        if(!slot) {slot=reach;++sl_unreserved_;}
+        const bool unres=!slot;if(!slot) {slot=reach;++sl_unreserved_;}
+        sl_trace_("R",start,reach,slot,sl_fc_.frame_interval(),unres?1:0);
         const auto z=slot_schedule::present_sleep(sl_fc_,sl_grid_,now,slot);
         XrFrameState f{XR_TYPE_FRAME_STATE};f.predictedDisplayTime=slot;f.predictedDisplayPeriod=T;f.shouldRender=XR_TRUE;
         l.unlock();
