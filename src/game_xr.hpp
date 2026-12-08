@@ -461,7 +461,7 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     // stage 5: a generated frame per planned in-between slot (rule 4), one per pool pair (gen_chains_): busy while posted or while it is the frame last shown
     // (a repeat shows that pool's image again). sw_slot_pool_: the pool the pass draws into; sw_slot_keep_prev_: this pass is the normal run (its history)
     struct SlotGen {XrTime slot{};SwRigid shown{};std::vector<SwQItem> items;XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};std::uint64_t copy{};std::int64_t ready{};bool on{};};
-    static constexpr int kPools=3;   // one shown (repeated if the next real frame is late) + up to 2 planned
+    static constexpr int kPools=4;   // one shown (repeated if the next real frame is late) + up to 3 planned (30 fps at 120 Hz: 3 slots between)
     std::array<SlotGen,kPools> sl_gen_{};
     // Slot trace (with spacewarp_trace, i.e. the diagnostics switch): slot-trace.csv, one row per reservation (R), finished real frame (F) and
     // display slot (S), times in ms; tools/slot_trace.py classifies every hole (a frame in flight late, or none in flight: a game stall)
@@ -2570,7 +2570,7 @@ public:
          <<",\"truth\":{\"on\":"<<(spacewarp_truth?"true":"false")<<",\"frames\":"<<spacewarp_truth_frames<<",\"saved\":"<<spacewarp_truth_saved<<",\"missed\":"<<spacewarp_truth_missed<<",\"irregular\":"<<spacewarp_truth_irregular<<"}"<<",\"loco_newest\":"<<spacewarp_loco_newest_n<<",\"turn_display\":"<<spacewarp_turn_display_n<<",\"elbow_eyes\":["<<spacewarp_elbow_eyes[0]<<","<<spacewarp_elbow_eyes[1]<<"]"
          <<",\"work_ms_p50\":"<<(static_cast<double>(pacer_.work_median())/1e6)<<",\"locks\":"<<pacer_.locks<<",\"unlocks\":"<<pacer_.unlocks
          <<",\"generated\":"<<spacewarp_generated<<",\"submitted\":"<<spacewarp_submitted<<",\"late\":"<<spacewarp_late
-         <<",\"unusable\":"<<spacewarp_unusable<<",\"failures\":"<<spacewarp_failures<<",\"skip\":\""<<spacewarp_skip
+         <<",\"unusable\":"<<spacewarp_unusable<<",\"failures\":"<<spacewarp_failures<<",\"fail_sites\":["<<[&] {std::ostringstream o;bool first=true;for(const auto& f:sw_fail_sites_) if(f.first) {o<<(first?"":",")<<'['<<f.first<<','<<f.second<<']';first=false;}return o.str();}()<<"],\"fail_what\":\""<<sw_fail_what_<<"\",\"skip\":\""<<spacewarp_skip
          <<"\",\"gameplay_presents\":"<<spacewarp_gameplay_presents<<",\"not_kept\":"<<spacewarp_not_kept<<",\"not_kept_why\":\""<<spacewarp_not_kept_why
          <<"\",\"play_mismatch_mm\":"<<spacewarp_play_mismatch_mm<<",\"held_far_eyes\":"<<spacewarp_held_far_eyes
          <<",\"weapon_eyes\":"<<spacewarp_weapon_eyes<<",\"late_wait\":"<<spacewarp_late_wait<<",\"late_slot\":"<<spacewarp_late_slot
@@ -2681,6 +2681,10 @@ public:
     // oracle there; on a headset it includes the runtime's prediction.
     bool spacewarp_truth{};std::uint64_t spacewarp_truth_frames{},spacewarp_truth_saved{},spacewarp_truth_missed{},spacewarp_truth_irregular{};
     std::uint64_t spacewarp_generated{},spacewarp_submitted{},spacewarp_late{},spacewarp_unusable{},spacewarp_failures{},spacewarp_cuts{};
+    // which line counted each failure (headset v1680: 650 failures, one per real frame in slot mode, none in the simulator) and the last exception text
+    std::array<std::pair<int,std::uint64_t>,6> sw_fail_sites_{};std::string sw_fail_what_;int sl_gen_fail_run_{};bool sl_gen_broken_{};
+    void sw_fail_what(const char* w) noexcept {try {sw_fail_what_=w?w:"?";for(auto& c:sw_fail_what_) if(c=='"' || c=='\\' || c<32) c='_';} catch(...) {}}
+    void sw_fail_(int line) noexcept {++spacewarp_failures;for(auto& f:sw_fail_sites_) if(f.first==line || !f.first) {f.first=line;++f.second;return;}}
     std::uint64_t spacewarp_held_far_eyes{};  // v1418: generated eyes that had their previous real frame (the held-far-part rule on)
     std::uint64_t spacewarp_mover_eyes{};  // v1426: generated eyes with a motion texture (movers extrapolated)
     std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>,2> sw_motion_srv_{};std::array<ID3D11Texture2D*,2> sw_motion_key_{};  // v1426
@@ -3525,7 +3529,7 @@ public:
     void release_spacewarp_images_() noexcept {
         for(UINT eye=0;eye<2;++eye) if(sw_acquired_[eye]) {
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            if(!(sw_q_sent_ && defer_release_(eye)) && XR_FAILED(xrReleaseSwapchainImage(chains_[eye],&release))) ++spacewarp_failures;   // step 2: after a queued real frame the release waits for its end
+            if(!(sw_q_sent_ && defer_release_(eye)) && XR_FAILED(xrReleaseSwapchainImage(chains_[eye],&release))) sw_fail_(3528);   // step 2: after a queued real frame the release waits for its end
             sw_acquired_[eye]=false;
         }
     }
@@ -3593,7 +3597,7 @@ public:
             for(int j=2;j<=m;++j) for(UINT eye=0;eye<2;++eye) {const auto q=static_cast<std::size_t>(j-2);
                 rebuild_overlay_chain(gen_chains_[q][eye],gen_images_[q][eye],gen_w_[q][eye],gen_h_[q][eye],width_,height_,"spacewarp slot "+std::to_string(j)+" eye "+std::to_string(eye));}
             gen_fmt_=format_;
-        } catch(...) {++spacewarp_failures;return;}
+        } catch(...) {sw_fail_(3596);return;}
         const auto play=sw_play_;const auto off=sw_hand_off_;
         for(int j=2;j<=m;++j) {generate_spacewarp_(real,false,j);sw_play_=play;sw_hand_off_=off;if(sw_extra_ok_>>j&1u) ++spacewarp_extra_frames;}
     }
@@ -4334,7 +4338,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     }
                 } catch(...) {xrReleaseSwapchainImage(chain,&release);throw;}
                 if(extra>0) {   // its own chain: released at once (its last released image is what its slot shows)
-                    if(XR_FAILED(xrReleaseSwapchainImage(chain,&release))) {++spacewarp_failures;return;}
+                    if(XR_FAILED(xrReleaseSwapchainImage(chain,&release))) {sw_fail_(4337);return;}
                     if(!drawn) return;
                     auto& v=sw_extra_views_[static_cast<std::size_t>(extra)][eye];v={XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};v.pose=sw_to_pose(head*Vimg);v.fov=image_fov;
                     v.subImage.swapchain=chain;v.subImage.imageRect.extent={static_cast<int32_t>(width_),static_cast<int32_t>(height_)};
@@ -4384,8 +4388,9 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 sw_mid_armed_=true;safe_mid::arm(sw_inline_due_ns_);  // v1450: where the due time falls, and where the frame goes out
                 spacewarp_inline_due.store(sw_inline_due_ns_,std::memory_order_relaxed);spacewarp_inline_pending.store(true,std::memory_order_release);}
             else {sw_pending_=true;sw_inline_mode_=spacewarp_thread && !sw_thread_ok_ && sw_thread_checked_;}  // v1441: the narrow cutoff without the thread
-        } catch(const XrSessionFault&) {release_spacewarp_images_();++spacewarp_failures;spacewarp_skip="session fault";
-        } catch(...) {release_spacewarp_images_();++spacewarp_failures;spacewarp_skip="exception";}
+        } catch(const XrSessionFault&) {release_spacewarp_images_();sw_fail_(4387);spacewarp_skip="session fault";
+        } catch(const std::exception& e) {release_spacewarp_images_();sw_fail_(-3);sw_fail_what(e.what());spacewarp_skip="exception";
+        } catch(...) {release_spacewarp_images_();sw_fail_(4388);spacewarp_skip="exception";}
     }
     // v1420/v1422: may the generated frame's slot be waited for on the waiting thread? Only on runtimes whose xrWaitFrame is known to make
     // no D3D11 call (VDXR, research 2026-11-19; the in-DLL simulator; SteamVR's OpenVR base queues GPU work on the app's device in its
@@ -4545,8 +4550,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         const SwJob job=sw_job_;sw_job_.state=SwJob::idle;
         l.unlock();
         const auto now=cpu_time_ns();
-        if(job.fault) {++spacewarp_failures;spacewarp_skip=job.what;throw XrSessionFault(std::string("Spacewarp thread: ")+job.what+" "+std::to_string(job.result));}
-        if(job.rejected) {++spacewarp_failures;spacewarp_skip=job.what;return 0;}
+        if(job.fault) {sw_fail_(4548);spacewarp_skip=job.what;throw XrSessionFault(std::string("Spacewarp thread: ")+job.what+" "+std::to_string(job.result));}
+        if(job.rejected) {sw_fail_(4549);spacewarp_skip=job.what;return 0;}
         if(job.held_late) {++spacewarp_late;++spacewarp_late_slot;return 0;}   // plan item 1: its slot is the hold's (quiesce_hold_ takes it)
         if(job.late_slot) {sw_vd_late_+=1;sw_handed_frame_=job.handed;sw_handed_=true;sw_handed_wait_ns_=job.waited_ns;sw_src_=3;++spacewarp_late;++spacewarp_late_slot;return 1;}
         if(job.submitted) {
@@ -4627,13 +4632,13 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         {std::lock_guard<std::mutex> rt(sw_rt_mutex_);
          for(UINT eye=0;eye<2;++eye) if(sw_q_.defer[eye]) {
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&release))) ++spacewarp_failures;
+            if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&release))) sw_fail_(4630);
             sw_q_.defer[eye]=false;}}
         sw_q_.items.clear();sw_q_.state=0;sw_q_.in_slot=false;
     }
     // (lock held) the thread's xrWaitFrame failed with a promise made: nobody is in the slot, so the promise goes (0, never 3: state 3 exists only inside queued_slot_)
     void queue_wait_failed_(XrResult r) noexcept {
-        ++spacewarp_failures;if(xr_result_session_fatal(r)) try {sw_inline_fault_="waited slot failed "+std::to_string(r);} catch(...) {}
+        sw_fail_(4636);if(xr_result_session_fatal(r)) try {sw_inline_fault_="waited slot failed "+std::to_string(r);} catch(...) {}
         if(sw_q_.state==2) queue_close_();else sw_q_.state=0;
     }
     // Begin and End of one queued slot under the runtime-call lock (the Present's swapchain calls take it once a payload is out): the payload, or with
@@ -4643,7 +4648,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         try {
             XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};const XrResult b=rt_timed_([&] {return xrBeginFrame(session_,&begin);});began=XR_SUCCEEDED(b);if(!began) return b;
             for(UINT eye=0;eye<2;++eye) if(release[eye]) {   // reserved slots: the shown frame's eye images (finished) go to the runtime right before its End
-                XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&r))) ++spacewarp_failures;}
+                XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&r))) sw_fail_(4646);}
             std::array<const XrCompositionLayerBaseHeader*,16> list{};uint32_t n=0;XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
             if(items) {
                 for(auto& it:*items) {
@@ -4677,7 +4682,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         const auto at=cpu_time_ns();
         l.lock();
         const bool ok=XR_SUCCEEDED(r);
-        if(!ok) {++spacewarp_failures;if(!began || xr_result_session_fatal(r)) try {sw_inline_fault_=std::string(began?"queued real frame ":"queued slot begin ")+std::to_string(r);} catch(...) {}}   // a waited slot that could not be begun: a session fault, as 4318
+        if(!ok) {sw_fail_(4680);if(!began || xr_result_session_fatal(r)) try {sw_inline_fault_=std::string(began?"queued real frame ":"queued slot begin ")+std::to_string(r);} catch(...) {}}   // a waited slot that could not be begun: a session fault, as 4318
         if(payload) {
             if(ok) {sw_last_real_display_=f.predictedDisplayTime;if(observe_real && sw_q_.rendered) observe_real(sw_q_.rendered,f.predictedDisplayTime);sw_q_.end_fail_run=0;if(ready) ++spacewarp_q_same_slot;const auto ms=static_cast<double>(at-ret)/1e6;++spacewarp_q_wait_hist[ms<.5?0u:ms<2?1u:ms<4?2u:ms<8?3u:4u];}
             else {++spacewarp_q_end_failed;if(++sw_q_.end_fail_run>=3) sw_q_off_=true;}   // three rejected Ends in a row: the old one-thread path for the rest of the session
@@ -4834,7 +4839,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
              for(auto it=sl_overlays_.begin();it!=sl_overlays_.end();) {if((chain?it->chain==chain:true) && (wait || it->copy<=done)) {go.push_back(*it);it=sl_overlays_.erase(it);} else ++it;}}
             for(const auto& g:go) {
                 if(sl_fence_ && sl_fence_->GetCompletedValue()<g.copy) {++sl_ov_waits_;const auto until=cpu_time_ns()+50'000'000;while(sl_fence_->GetCompletedValue()<g.copy && cpu_time_ns()<until) SwitchToThread();}
-                XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};if(!raw_release_image_ || XR_FAILED(raw_release_image_(g.chain,&r))) ++spacewarp_failures;
+                XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};if(!raw_release_image_ || XR_FAILED(raw_release_image_(g.chain,&r))) sw_fail_(4837);
                 if(chain) ++sl_ov_by_present_;else ++sl_ov_by_thread_;
             }
         } catch(...) {}
@@ -4851,7 +4856,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             const auto from=cpu_time_ns();try {r=xrWaitFrame(session_,&wait,&f);} catch(...) {}
             const auto opened=cpu_time_ns();
             l.lock();const auto locked=cpu_time_ns();
-            if(XR_FAILED(r)) {++spacewarp_failures;slot_off_("frame thread wait failed");if(xr_result_session_fatal(r)) try {sw_inline_fault_="slot wait failed "+std::to_string(r);} catch(...) {}break;}
+            if(XR_FAILED(r)) {sw_fail_(4854);slot_off_("frame thread wait failed");if(xr_result_session_fatal(r)) try {sw_inline_fault_="slot wait failed "+std::to_string(r);} catch(...) {}break;}
             const XrTime T=f.predictedDisplayPeriod>0?f.predictedDisplayPeriod:sl_grid_.period;const XrTime d=f.predictedDisplayTime;
             if(opened-from>1'000'000) sl_open_.add(opened,d);   // a wait that blocked returned at the slot's opening
             const std::int64_t learned=sl_open_.open(d),open=learned?std::min(learned,opened):opened;
@@ -4899,7 +4904,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             } else if(gq>=0) {} else {++sl_c_.holes;const auto missed_before=sl_missed_;if(sl_pending_on_ && sl_pending_.slot<=d+T/2) {++sl_missed_;++sl_win_missed_;} else for(const auto& g:sl_guess_) if(g.slot>sl_posted_slot_+T/2 && g.slot>d-T/2 && g.slot<=d+T/2) {++sl_missed_;++sl_win_missed_;break;}
                 sl_trace_("S",d,cpu_time_ns(),sl_pending_on_?sl_pending_.slot:0,sl_posted_slot_,sl_missed_!=missed_before?4:3);}
             if(show) sl_trace_("S",d,cpu_time_ns(),shown,sl_posted_slot_,shown>d-T/2?0:1);else if(gq>=0) sl_trace_("S",d,cpu_time_ns(),0,sl_posted_slot_,2);   // missed: its frame was reserved here, not ready
-            if(!began || xr_result_session_fatal(e)) {++spacewarp_failures;try {sw_inline_fault_=std::string(began?"slot end ":"slot begin ")+std::to_string(e);} catch(...) {}slot_off_("a frame call failed");}
+            if(!began || xr_result_session_fatal(e)) {sw_fail_(4902);try {sw_inline_fault_=std::string(began?"slot end ":"slot begin ")+std::to_string(e);} catch(...) {}slot_off_("a frame call failed");}
             else if(XR_SUCCEEDED(e)) {sl_end_fail_run_=0;sw_last_end_display_=d;}
             else if(++sl_end_fail_run_>=3) slot_off_("three Ends failed in a row");
             if(!sl_win_from_) sl_win_from_=t1;
@@ -5001,7 +5006,9 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 busy[static_cast<std::size_t>(q)]=true;++spacewarp_extra_frames;
             }
             if(!kept) slot_note_play_(slot);   // the nearest pass did not run: the history still gets this frame
-        } catch(...) {sw_slot_pool_=-1;sw_slot_keep_prev_=false;++spacewarp_failures;}
+        sl_gen_fail_run_=0;
+        } catch(const std::exception& e) {sw_slot_pool_=-1;sw_slot_keep_prev_=false;sw_fail_(-1);sw_fail_what(e.what());if(++sl_gen_fail_run_>=30) sl_gen_broken_=true;
+        } catch(...) {sw_slot_pool_=-1;sw_slot_keep_prev_=false;sw_fail_(-2);if(++sl_gen_fail_run_>=30) sl_gen_broken_=true;}
     }
     // Before the eyes are acquired: the frame posted before is shown first (only when the game outruns the display); images held by a frame that never got posted go back
     void slot_wait_free_() noexcept {
@@ -5020,7 +5027,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     void slot_release_(std::array<bool,2> held) noexcept {   // images held and never shown: back to the runtime, unseen (their leases went at the hold)
         if(!held[0] && !held[1]) return;
         try {std::lock_guard<std::mutex> rt(sw_rt_mutex_);
-            for(UINT eye=0;eye<2;++eye) if(held[eye]) {++sl_orphans_;XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&r))) ++spacewarp_failures;}
+            for(UINT eye=0;eye<2;++eye) if(held[eye]) {++sl_orphans_;XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&r))) sw_fail_(5023);}
         } catch(...) {}
     }
     // The eye image instead of its release: copied to the runtime's image now (own device), released by the frame thread before the End that shows it
@@ -5082,7 +5089,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
          <<",\"free_wait_us\":["<<sl_free_waits_<<','<<sl_free_us_sum_/std::max<std::uint64_t>(1,sl_free_waits_)<<','<<sl_free_us_max_<<"],\"end_us\":["<<sl_end_us_sum_/std::max<std::uint64_t>(1,sl_c_.slots)<<','<<sl_end_us_max_
          <<"],\"end_after_open_us_max\":"<<sl_after_open_us_max_<<",\"guard_ms\":"<<static_cast<double>(sl_fc_.guard(sl_grid_.period))/1e6<<",\"gpu_lag_ms\":"<<static_cast<double>(sl_fc_.gpu_lag())/1e6
-         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<"},\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
+         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<"},\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
         return o.str();
     }
     // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it
@@ -5102,7 +5109,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             eye_released_since_capture_=true;
             {std::lock_guard<std::mutex> l(sw_job_mutex_);if(sw_q_.state==2) {sw_q_.defer[eye]=true;return true;}}
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};   // the thread ended the real frame meanwhile: release it here (copy done)
-            if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&release))) ++spacewarp_failures;
+            if(!raw_release_image_ || XR_FAILED(raw_release_image_(chains_[eye],&release))) sw_fail_(5105);
             return true;
         } catch(...) {return false;}
     }
@@ -5207,7 +5214,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         }
         if(XR_FAILED(ended)) {
             if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}
-            if(xr_result_session_fatal(ended)) checked(ended,"Submit spacewarp frame");++spacewarp_failures;spacewarp_skip="frame rejected";return false;}
+            if(xr_result_session_fatal(ended)) checked(ended,"Submit spacewarp frame");sw_fail_(5210);spacewarp_skip="frame rejected";return false;}
         ++spacewarp_submitted;if(at_safe_point) ++spacewarp_inline_frames;
         record_mid_(safe_mid::sent_ok,cpu_time_ns(),wait_start,wait_ns,call_start,point);
         return false;
@@ -5421,7 +5428,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         sw_q_mine_=false;sw_q_sent_=false;sw_src_=0;QueueGuard queue_guard{*this};   // 2026-12-05 (step 2): a promise this Present makes is cancelled on every way out
         // 2026-12-05 (step 2, Fable 5.2 design): the queued real frame. Only on SteamVR's one thread, in half-rate variable gameplay with the session focused
         // 2026-12-08 reserved slots: this Present's real frame goes to the frame thread's slot loop; the Present that enters runs the old path and starts it after its End
-        const bool slot_wanted=slot_pacing && spacewarp_thread && spacewarp_enabled && spacewarp_thread_ready_() && sw_full_ && sw_thread_ok_ /* the thread check runs once here too: a game at full rate never generates, so the generation path never made it */ && !spacewarp_always && !alternate_enabled && !spacewarp_truth && !sl_off_.load() &&
+        const bool slot_wanted=slot_pacing && !sl_gen_broken_ && spacewarp_thread && spacewarp_enabled && spacewarp_thread_ready_() && sw_full_ && sw_thread_ok_ /* the thread check runs once here too: a game at full rate never generates, so the generation path never made it */ && !spacewarp_always && !alternate_enabled && !spacewarp_truth && !sl_off_.load() &&
             gameplay && !authored_camera && state==XR_SESSION_STATE_FOCUSED && running_ && !exit_requested && !runtime_timing_stalled_ && !resolution_change_ && capture_pending_.empty();
         if(sl_mode_ && !slot_wanted) slot_leave_();
         if(sl_off_.load() && !sl_off_logged_) {sl_off_logged_=true;refresh_log_((std::string("reserved slots: off for this session (")+sl_off_why_+")").c_str());}
@@ -5442,7 +5449,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(spacewarp_enabled && !alternate_enabled) {const auto ms=static_cast<double>(sw_collect_wait_ns_)/1e6;++spacewarp_block_hist[ms<.5?0u:ms<2?1u:ms<4?2u:ms<8?3u:ms<12?4u:5u];}
         std::string why;{std::lock_guard<std::mutex> l(sw_job_mutex_);why.swap(sw_inline_fault_);}   // Fable re-review N3: the thread writes it under this lock
         if(!why.empty()) {  // v1440: an OpenXR error at a safe point: the session's recovery, as a fault here would be
-            ++spacewarp_failures;spacewarp_skip="safe point fault";
+            sw_fail_(5445);spacewarp_skip="safe point fault";
             throw XrSessionFault("Spacewarp safe point: "+why);}
         flush_pulses_();
         XrEventDataBuffer event{};event.type=XR_TYPE_EVENT_DATA_BUFFER;
