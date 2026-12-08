@@ -239,3 +239,23 @@ Desktop decides; lab and sim numbers do not establish headset smoothness.
 
 `slot-pacing` / `no-slot-pacing` (on, kill switch), `slot-guard` (percentile), `slot-cutoff` (percent of a period),
 `frame-thread-priority` (default above normal), and the existing `xr-own-device`.
+
+## Status (2026-12-08, night run; headset candidate v1674)
+
+Built: stages 1-7 (branch feat/slot-pacing, 55e26de..c6bc692). Stage 8 (headset A/B) is the user's; 9-10 open.
+
+- Knobs as built: `no-slot-pacing` (v1674 default ON; before v1674 `slot-pacing` turned it on), `slot-guard`, `slot-cutoff`,
+  `slot-no-replace` (stage 6 off). `frame-thread-priority` was not built. Sim only: `sim-one-thread`.
+- Lab (`build\check-one.cmd slot_schedule_check`; `spacewarp_variable_xr_check slots`): 17/17 rows pass. Real fps 0.95-1.0 of
+  min(Hz, 1000/work), e.g. 72 Hz / 16 ms: 63.5 real fps (the half-rate path: 36); turn off the display line 0.02-0.05 deg rms,
+  walk 0.2-2.9 mm. Mode-off rows unchanged (`steamvr` LAB_ONE_THREAD's queued asserts fail identically on 55e26de).
+- D2 sim (v1673/v1674, `build/sim-one-thread`, walk + turn script): 1600x1728: 6993 real of 7421 slots, 99.9 % on time;
+  2496x2688: 6563 real of 7445 slots, 97 % on time (the old pacer in the same run pinned k=3). Safety net never taken.
+- Found and fixed on the way: the frame thread's take-wait polled with condition_variable::wait_for (rounded to the system
+  timer: Ends up to 35 ms late) -> high-resolution timer naps; a full-rate game never entered the mode (the thread check ran
+  only on a generated frame); a generated frame was charged the real frame's GPU time in the lab.
+- Known: (1) about 0.3 s of uneven turning after each mode entry (first 8 real frames, before the display-time line is learned);
+  (2) a game faster than the display still plans generated frames when the guard pushes a reservation a slot later: most are
+  dropped unseen (v1674 sim: 1498 of 1728), GPU work only; (3) stage 6 re-places real frames by pose: the compositor turns them,
+  walking is not moved (generated frames do move it); (4) the frame thread's poll is a 250 us high-resolution nap (one core wakes
+  4x a millisecond while it waits for a frame).
