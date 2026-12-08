@@ -68,3 +68,21 @@ User: A, B, C bad frames / misalignment while walking; "D" no bad frames but han
   no SteamVR reprojection; the headset decides.
 - Not done: generation on demand at the refresh deadline (VD's headset SSW model). generate_spacewarp_ reads the game's live depth
   and camera records (overwritten during the next frame), so it needs a full input snapshot first. Worth it only if gameplay holes stay.
+
+## Headset v1692 (2026-12-08 21:00) and v1693
+User: A (as drawn) "movement quite smooth" but bad frames still; B and C bad movement / shaking hands; C and D no weapon wheel;
+D very low frame rate; crash dropping a grenade.
+- A's gameplay seconds with 4 pools: holes 5.1 %, missed reservations 1.3 %, late 0.9 %, SteamVR-skipped refreshes 1.9 %.
+  After the wheel's surface took pools (392 yields, 2 pools left, 1803 pool skips): holes 14 %.
+- Gap shapes (4 pools): '-' 31 %, 'G' 27 %, 'GG' 21 %, 'H' 11 %, 'HGG' 3 %: the nearest planned frame, drawn LAST (far slots
+  first), finished after its slot while the farther ones were shown.
+- Crash: same site as the v1688 choke (0xcf551a). Helper analysis: the parent collision cache of the composite pair
+  0x01001a6c / 0x010007de lists 5 child caches; 3 end its stream block, the continuation block is gone (next NULL, count 0); with
+  the stored query count non-zero the caller passes no key list -> NULL read. Neither body is a mod body; no ungated mod write found.
+- v1693: menu-only surfaces (settings panel, controls card, pause-menu band) sleep after 3 s unused in plain gameplay and are made
+  again between frames when a menu shows; pool give-way and regrowth run in prepare_overlays (also while not generating);
+  nearest generated frame drawn first, its history keep deferred until the far passes ran (lab truth identical to far-first;
+  build/slot-far-first = before); slot-trace "G" rows (slot, posted, done, display, m*10+shown); the fatal dump carries the
+  physics world, body pool, motions and each body's owner (0x200 bytes) so the next crash names the pair.
+- Lab note: compiling during a timing run produced a fake 10 deg / 55 gross row; never compile while the lab runs. 120 Hz / 29.6 ms
+  rows report gross misses with re-place on and off (marker out of view; lab limit).

@@ -32,6 +32,30 @@ class CrashObserver {
     std::wstring dump_path_;inline static std::atomic<bool> dumped_{false};
     // One minidump per process when code runs from an address no loaded module owns (always fatal: sessions stopping crashed
     // in amdxx64 calling unmapped code, v369/v397). Unloaded-module and referenced-memory streams show what that address was.
+    // v1693 (choke / grenade crash at 0xcf551a: a composite collision cache whose child block chain lost its continuation; the 1 MB dump did
+    // not hold the bodies, so the pair 0x1a6c / 0x7de could not be named): the physics world, its body pool (world+0x28, 0xb0 a body,
+    // count world+0x30), the motions (world+0x120) and each body's owner (+0x90, 0x200 bytes, the first 4096) go into the dump too.
+    struct Range {std::uint64_t at{};std::uint32_t size{};};
+    inline static std::array<Range,4100> ranges_{};inline static std::atomic<unsigned> range_count_{0},range_next_{0};
+    static bool peek_(std::uintptr_t at,void* out,std::size_t n) noexcept {SIZE_T got{};return at && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(at),out,n,&got) && got==n;}
+    static void physics_ranges_() noexcept {
+        unsigned n=0;const auto add=[&](std::uint64_t at,std::uint64_t size) {if(at && size && n<ranges_.size()) ranges_[n++]={at,static_cast<std::uint32_t>(std::min<std::uint64_t>(size,64ull<<20))};};
+        const auto base=reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));std::uintptr_t game{},world{},pool{},motions{};std::uint32_t count{};
+        if(peek_(base+0x39a5290,&game,8) && peek_(game+0x60410,&world,8) && world) {
+            add(world,0x400);
+            if(peek_(world+0x28,&pool,8) && peek_(world+0x30,&count,4) && pool && count && count<0x100000) {
+                add(pool,std::uint64_t{count}*0xb0);
+                for(std::uint32_t i=0;i<count && n<ranges_.size();++i) {std::uintptr_t user{};if(peek_(pool+std::uintptr_t{i}*0xb0+0x90,&user,8) && user && user>0x10000) add(user,0x200);}}
+            if(peek_(world+0x120,&motions,8) && motions) add(motions,std::uint64_t{count?count:4096}*0x80);
+        }
+        range_count_=n;
+    }
+    static BOOL CALLBACK add_ranges_(PVOID,PMINIDUMP_CALLBACK_INPUT in,PMINIDUMP_CALLBACK_OUTPUT out) {
+        if(!in || !out) return TRUE;
+        if(in->CallbackType==MemoryCallback) {const auto i=range_next_++;if(i>=range_count_) return FALSE;out->MemoryBase=ranges_[i].at;out->MemorySize=ranges_[i].size;return TRUE;}
+        if(in->CallbackType==IncludeModuleCallback || in->CallbackType==IncludeThreadCallback || in->CallbackType==ModuleCallback || in->CallbackType==ThreadCallback || in->CallbackType==ThreadExCallback) return TRUE;
+        return TRUE;
+    }
     static void write_dump(const CrashObserver& self,EXCEPTION_POINTERS* exception) noexcept {write_dump_to(self.dump_path_,exception);}
     static void write_dump_to(const std::wstring& path,EXCEPTION_POINTERS* exception) noexcept {
         using Write=BOOL (WINAPI*)(HANDLE,DWORD,HANDLE,MINIDUMP_TYPE,PMINIDUMP_EXCEPTION_INFORMATION,PMINIDUMP_USER_STREAM_INFORMATION,PMINIDUMP_CALLBACK_INFORMATION);
@@ -40,8 +64,9 @@ class CrashObserver {
         const auto file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
         if(write && file!=INVALID_HANDLE_VALUE) {
             MINIDUMP_EXCEPTION_INFORMATION info{GetCurrentThreadId(),exception,FALSE};
+            physics_ranges_();MINIDUMP_CALLBACK_INFORMATION more{&CrashObserver::add_ranges_,nullptr};range_next_=0;
             write(GetCurrentProcess(),GetCurrentProcessId(),file,static_cast<MINIDUMP_TYPE>(MiniDumpWithIndirectlyReferencedMemory|
-                MiniDumpWithUnloadedModules|MiniDumpWithThreadInfo|MiniDumpScanMemory),&info,nullptr,nullptr);
+                MiniDumpWithUnloadedModules|MiniDumpWithThreadInfo|MiniDumpScanMemory),&info,nullptr,&more);
         }
         if(file!=INVALID_HANDLE_VALUE) CloseHandle(file);
     }
