@@ -50,6 +50,35 @@ struct Forecast {
 
 // The runtime's slot grid, from the frame thread's last xrWaitFrame: a slot is named by its display time. `open_off`: when the runtime opens a slot
 // (its xrWaitFrame returns), relative to its display time (SlotOpening, negative); the frame thread takes a frame up to `cutoff_pct` of a period later.
+// The display's refresh period from what xrWaitFrame reports (2026-12-08, headset v1683 on SteamVR: predictedDisplayPeriod is not the
+// refresh period but how far this one frame is throttled: 8.33 and 16.67 ms on alternate frames at 120 Hz, up to 41.7 ms).
+// Display times lie on a lattice d = d0 + k*T0. T0: the shortest reported period (a longer one is a throttle, a whole multiple);
+// a new rate (the user switching it) only after `confirm` frames in a row report the same shorter-or-different non-multiple.
+// Then each display step is rounded to whole periods m and T0 follows step/m (phase-locked, 1/32 gain), so a drifting clock stays on the grid.
+struct RefreshClock {
+    std::int64_t period{},last_display{},candidate{};int run{};int confirm{16};
+    static bool multiple(std::int64_t p,std::int64_t base) noexcept {   // p is about m*base, m >= 2
+        for(std::int64_t m=2;m<=8;++m) if(std::llabs(p-m*base)*25<=base) return true;
+        return false;}
+    std::int64_t update(std::int64_t display,std::int64_t reported) noexcept {
+        if(reported>0) {
+            if(!period) period=reported;
+            else if(std::llabs(reported-period)*25<=period) {run=0;candidate=0;}   // the same rate (rounding)
+            else if(reported<period || !multiple(reported,period)) {   // shorter, or not a throttle of the current rate: a rate change if it persists
+                if(candidate && std::llabs(reported-candidate)*50<=candidate) ++run;else {candidate=reported;run=1;}
+                if(reported<period && multiple(period,reported)) run=confirm;   // the current one was itself a throttle of this rate: at once
+                if(run>=confirm) {period=candidate;run=0;candidate=0;last_display=0;}
+            } else {run=0;candidate=0;}   // a throttled frame: same refresh
+        }
+        if(period && last_display && display>last_display) {   // phase lock on the display lattice
+            const std::int64_t step=display-last_display,m=(step+period/2)/period;
+            if(m>=1 && m<=16 && std::llabs(step-m*period)*10<=period) period+=(step/m-period)/32;
+        }
+        if(display) last_display=display;
+        return period;
+    }
+};
+
 struct Grid {
     std::int64_t display{},period{},open_off{};int cutoff_pct{50};
     bool known() const noexcept {return period>0 && display!=0;}

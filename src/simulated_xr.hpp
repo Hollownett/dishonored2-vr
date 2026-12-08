@@ -53,7 +53,7 @@ struct Control {
     // whose time after blocking is more than late_fraction * period after the slot opening is late, and the next xrWaitFrame returns display
     // time two periods on. skip_waits: skip that many slots regardless of timing (injection).
     bool strict=false;XrTime now_ns{};double late_fraction=.5;unsigned skip_waits{};
-    unsigned fail_chains_after{};unsigned chains_created{};   // > 0: every swapchain after that many is refused (a runtime that will not create more; headset v1680)
+    bool throttle_report{};unsigned fail_chains_after{};unsigned chains_created{};   // > 0: every swapchain after that many is refused (a runtime that will not create more; headset v1680)
 };
 struct Summary {
     std::uint64_t waits{},begins{},ends{},layers{},protocol_errors{},chain_ops_in_frame{},subrect_layers{},call_order_errors{},late_ends{},injected_skips{},slots_skipped{},blocked_ends{}; // chain_ops_in_frame: create/destroy swapchain between begin and end (SteamVR rejects the frame)
@@ -224,6 +224,7 @@ inline XrResult XRAPI_CALL wait_frame(XrSession,const XrFrameWaitInfo*,XrFrameSt
         control.head.orientation={static_cast<float>(q.x),static_cast<float>(q.y),static_cast<float>(q.z),static_cast<float>(q.w)};
     }
     out->predictedDisplayTime=display_time;out->predictedDisplayPeriod=control.period;
+    if(control.throttle_report) {static unsigned n=0;++n;out->predictedDisplayPeriod=control.period*((n&1)?2:(n%7==0?5:1));}   // SteamVR reports a per-frame throttle, not the refresh (headset v1683)
     out->shouldRender=control.should_render?XR_TRUE:XR_FALSE;return XR_SUCCESS;
 }
 inline XrResult XRAPI_CALL begin_frame(XrSession,const XrFrameBeginInfo*) {

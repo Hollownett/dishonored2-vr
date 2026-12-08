@@ -473,7 +473,7 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     }int sl_last_pool_{-1};int sw_slot_pool_{-1};bool sw_slot_keep_prev_{};
     // stage 6: each real frame's play space and clock, for its re-place (the generation pass keeps its own history only when it runs)
     struct SlotPlay {bool valid{};SwRigid O;GameClock clock{};std::uint64_t frame{};};std::array<SlotPlay,2> sl_play_{};std::uint64_t sl_replaced_{};
-    std::array<std::int64_t,7> sl_stage_max_{};   // + [5] the longest relock after the spacing sleep, [6] the spacing sleep itself   // End after open, by stage (us): opened late, lock, take-wait, spacing, begin+end
+    slot_schedule::RefreshClock sl_clock_;std::uint64_t sl_leave_us_max_{};std::array<std::int64_t,7> sl_stage_max_{};   // + [5] the longest relock after the spacing sleep, [6] the spacing sleep itself   // End after open, by stage (us): opened late, lock, take-wait, spacing, begin+end
     std::uint64_t sl_gen_fast_{},sl_gen_guessed_{},sl_gen_posted_{},sl_gen_shown_{},sl_gen_dropped_{},sl_gen_failed_{},sl_real_dropped_{};
     // stage 4: overlay images (HUD, prompts, quads, vignette, wrist) are held like the eyes: copied at the Present's release, given to the runtime only once the
     // copy is finished (an End for an older frame must never wait for a newer overlay's GPU work); by the frame thread at its slots, or by the Present right
@@ -4874,7 +4874,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             const auto opened=cpu_time_ns();
             l.lock();const auto locked=cpu_time_ns();
             if(XR_FAILED(r)) {sw_fail_(4854);slot_off_("frame thread wait failed");if(xr_result_session_fatal(r)) try {sw_inline_fault_="slot wait failed "+std::to_string(r);} catch(...) {}break;}
-            const XrTime T=f.predictedDisplayPeriod>0?f.predictedDisplayPeriod:sl_grid_.period;const XrTime d=f.predictedDisplayTime;
+            const XrTime d=f.predictedDisplayTime;XrTime T=sl_clock_.update(d,f.predictedDisplayPeriod);if(T<=0) T=sl_grid_.period;   // the refresh period, not SteamVR's per-frame throttle (headset v1683: 8.33/16.67 alternating)
             if(opened-from>1'000'000) sl_open_.add(opened,d);   // a wait that blocked returned at the slot's opening
             const std::int64_t learned=sl_open_.open(d),open=learned?std::min(learned,opened):opened;
             sl_grid_.display=d;sl_grid_.period=T;sl_grid_.open_off=open-d;sl_grid_.cutoff_pct=slot_cutoff_pct;
@@ -4944,8 +4944,11 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         const auto now=cpu_time_ns();const auto lag=sl_fc_.lag.size()?sl_fc_.gpu_lag():T;
         const XrTime reach=sl_grid_.first_slot(now+lag,sl_posted_slot_);
         XrTime slot=0;
-        if(const XrTime r=rendered_display_times_[0];r>0) {const auto snapped=sl_grid_.snap(r);if(snapped>sl_posted_slot_+T/2 && snapped>=reach-2*T && snapped<=reach+8*T) slot=snapped;
-            for(const auto& g:sl_guess_) if(g.present && g.slot>snapped-T/2 && g.slot<=snapped+T/2) {sl_depth_=static_cast<int>(std::clamp<std::uint64_t>(present_count_-g.present,1,4));break;}}   // how many Presents a located frame takes to come back (the game: 2)   // kept: a late frame shows a slot late, never earlier
+        if(const XrTime r=rendered_display_times_[0];r>0) {const auto snapped=sl_grid_.snap(r);bool booked=false;
+            for(const auto& g:sl_guess_) if(g.present && g.slot>snapped-T/2 && g.slot<=snapped+T/2) {booked=true;sl_depth_=static_cast<int>(std::clamp<std::uint64_t>(present_count_-g.present,1,4));break;}
+            // kept only when slot pacing booked it (headset/lab 2026-12-08: the first frames after a menu were located by the old pacer, several periods
+            // ahead; keeping their time booked them 58 ms out and the next Present waited for them): anything else shows at the first slot it can make
+            if(booked && snapped>sl_posted_slot_+T/2 && snapped>=reach-2*T && snapped<=reach+8*T) slot=snapped;}   // how many Presents a located frame takes to come back (the game: 2)   // kept: a late frame shows a slot late, never earlier
         const bool unres=!slot;if(!slot) {slot=reach;++sl_unreserved_;}
         sl_trace_("R",start,reach,slot,sl_fc_.frame_interval(),unres?1:0);
         const auto z=slot_schedule::present_sleep(sl_fc_,sl_grid_,now,slot);
@@ -5079,7 +5082,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             std::unique_lock<std::mutex> l(sw_job_mutex_);
             ensure_thread_();
             sl_fc_.reset();sl_fc_.guard_pct=slot_guard_pct;sl_open_={};
-            sl_grid_={};sl_grid_.display=frame_.predictedDisplayTime;sl_grid_.period=frame_.predictedDisplayPeriod;sl_grid_.open_off=sw_real_wait_ns_-frame_.predictedDisplayTime;sl_grid_.cutoff_pct=slot_cutoff_pct;
+            sl_grid_={};sl_grid_.display=frame_.predictedDisplayTime;sl_grid_.period=sl_clock_.period>0?sl_clock_.period:pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;sl_grid_.open_off=sw_real_wait_ns_-frame_.predictedDisplayTime;sl_grid_.cutoff_pct=slot_cutoff_pct;
             sl_last_=SlotFrame{};sl_last_.items=std::move(items);sl_last_.blend=end.environmentBlendMode;sl_last_.slot=frame_.predictedDisplayTime;sl_last_on_=true;
             sl_pending_on_=false;sl_held_={};sl_gen_={};sl_last_pool_=-1;sl_play_={};sl_reserved_=0;sl_posted_slot_=frame_.predictedDisplayTime;sl_guess_={};sl_sent_={};sl_prev_start_=0;sl_win_from_=0;sl_win_slots_=sl_win_holes_=0;sl_end_fail_run_=0;sl_blocked_ns_=0;sl_last_end_=cpu_time_ns();sl_depth_=2;sl_win_missed_=0;   // the entering frame was just ended
             if(own_device_active_) {sl_fence_=own_.copy_fence();if(!sl_stamps_ || sl_stamps_->fence.Get()!=sl_fence_.Get()) sl_stamps_=std::make_unique<FenceStamps>(sl_fence_.Get());} else {sl_fence_.Reset();sl_stamps_.reset();}
@@ -5091,10 +5094,15 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     void slot_leave_() noexcept {
         if(!sl_mode_) return;
         try {
-            std::unique_lock<std::mutex> l(sw_job_mutex_);
-            sw_job_cv_.wait_for(l,std::chrono::seconds(2),[&] {return !sl_pending_on_ || !sl_in_loop_ || !sw_thread_alive_;});
+            std::unique_lock<std::mutex> l(sw_job_mutex_);const auto from=cpu_time_ns();
+            // headset v1683: the wheel closed by itself 330 ms after opening. This wait (up to 2 s) held the Present thread, so the pad went
+            // stale (the XInput bridge neutralises it after 250 ms), the game saw the wheel button released and committed. The pending
+            // gameplay frame gets at most three display periods; after that it is dropped (the menu's own frame follows).
+            const auto per=sl_grid_.period>0?sl_grid_.period:11'111'111;
+            sw_job_cv_.wait_for(l,std::chrono::nanoseconds(3*per),[&] {return !sl_pending_on_ || !sl_in_loop_ || !sw_thread_alive_;});
             sl_mode_=false;sw_job_cv_.notify_all();
-            if(!sw_job_cv_.wait_for(l,std::chrono::seconds(2),[&] {return !sl_in_loop_ || !sw_thread_alive_;})) ++spacewarp_stuck;
+            if(!sw_job_cv_.wait_for(l,std::chrono::seconds(2),[&] {return !sl_in_loop_ || !sw_thread_alive_;})) ++spacewarp_stuck;   // the loop's xrWaitFrame/End (<= a throttled frame): two threads must never wait at once
+            sl_leave_us_max_=std::max<std::uint64_t>(sl_leave_us_max_,static_cast<std::uint64_t>(std::max<std::int64_t>(cpu_time_ns()-from,0)/1000));
             sl_pending_on_=false;sl_gen_={};sl_last_pool_=-1;const auto held=sl_held_;sl_held_={};++sl_leaves_;l.unlock();
             slot_release_(held);
             {std::lock_guard<std::mutex> rt(sw_rt_mutex_);slot_release_overlays_(XR_NULL_HANDLE,true);}
@@ -5108,7 +5116,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
          <<",\"free_wait_us\":["<<sl_free_waits_<<','<<sl_free_us_sum_/std::max<std::uint64_t>(1,sl_free_waits_)<<','<<sl_free_us_max_<<"],\"end_us\":["<<sl_end_us_sum_/std::max<std::uint64_t>(1,sl_c_.slots)<<','<<sl_end_us_max_
          <<"],\"end_after_open_us_max\":"<<sl_after_open_us_max_<<",\"guard_ms\":"<<static_cast<double>(sl_fc_.guard(sl_grid_.period))/1e6<<",\"gpu_lag_ms\":"<<static_cast<double>(sl_fc_.gpu_lag())/1e6
-         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
+         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
         return o.str();
     }
     // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it

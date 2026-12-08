@@ -206,9 +206,36 @@ static std::vector<std::array<double,4>> load(const char* path) {
     return tr;
 }
 
+static void refresh_clock_checks() {
+    using d2vr::slot_schedule::RefreshClock;
+    const std::int64_t T=8'333'333;
+    {   // headset v1683, SteamVR 120 Hz: the reported period flips 8.33/16.67 (up to 41.7 ms) while display times stay on the 8.33 lattice
+        RefreshClock c;std::int64_t d=1'000'000'000;std::uint32_t r=7;
+        for(int i=0;i<2000;++i) {r=r*1103515245u+12345u;const int m=1+static_cast<int>((r>>16)%3);d+=m*T+static_cast<std::int64_t>((r>>8)%40000)-20000;
+            c.update(d,(i&1)?2*T:(r>>20)%9==0?5*T:T);}
+        require(std::llabs(c.period-T)<20'000,"refresh clock: throttled periods leave the 120 Hz refresh",c.period/1e6,T/1e6);
+    }
+    {   // the first reports throttled (16.67) then the real 8.33: adopted at once
+        RefreshClock c;c.update(1'000'000'000,2*T);c.update(1'016'666'666,T);
+        require(c.period==T,"refresh clock: a throttled start gives way to the refresh at once",c.period/1e6);
+    }
+    {   // the user switching 120 -> 90 Hz: after 16 frames of 11.11
+        RefreshClock c;std::int64_t d=1'000'000'000;for(int i=0;i<50;++i) c.update(d+=T,T);
+        const std::int64_t N=11'111'111;for(int i=0;i<15;++i) c.update(d+=N,N);
+        require(std::llabs(c.period-T)<50'000,"refresh clock: 15 frames of a new rate are not yet a switch",c.period/1e6);
+        for(int i=0;i<20;++i) c.update(d+=N,N);
+        require(std::llabs(c.period-N)<50'000,"refresh clock: a persistent new rate is taken",c.period/1e6);
+    }
+    {   // a clock 0.1 % slow: followed by the lattice phase lock
+        RefreshClock c;const std::int64_t real=T+8'333;std::int64_t d=1'000'000'000;for(int i=0;i<600;++i) c.update(d+=real*(1+i%2),T);
+        require(std::llabs(c.period-real)<1'500,"refresh clock: the display lattice is tracked",c.period/1e6,real/1e6);
+    }
+}
+
 int main(int argc,char**) {
     const bool verbose=argc>1;
     unit_checks();
+    refresh_clock_checks();
     // 1.5 T: no late frame, steps 2,1,2,1, one generated frame per 2-slot gap
     for(double hz:{72.,90.,120.}) {
         auto c=steady(hz,1.5);const auto r=simulate(c);char n[64];std::snprintf(n,sizeof n,"1.5 T at %.0f Hz",hz);report(n,r);
