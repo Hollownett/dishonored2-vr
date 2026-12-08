@@ -1320,7 +1320,8 @@ public:
     // image; the panel shows only that band (rows menu_band*width), so no black margins.
     double menu_band=9.0/16.0;
     inline static bool slot_space_from_start=true;
-    inline static bool slot_lazy_copies=true;inline static bool slot_far_first=false;   // v1693 build/slot-far-first: generated passes far slot first (before v1693)   // v1689 (build/slot-eager-copies: off): own-device copies queued once the game's fence passed   // v1688 (lab A/B: LAB_OLD_SPACING)
+    inline static bool slot_lazy_copies=true;inline static bool slot_retarget=true;   // v1695 build/slot-no-retarget: real frames as drawn (v1694)
+inline static bool slot_far_first=false;   // v1693 build/slot-far-first: generated passes far slot first (before v1693)   // v1689 (build/slot-eager-copies: off): own-device copies queued once the game's fence passed   // v1688 (lab A/B: LAB_OLD_SPACING)
     bool slot_late_move=true;inline static double slot_late_reach=4.;   // how far (in the lines' own spans) a late or repeated frame is moved on (lab LAB_TRUTH: 4 after SteamVR End stalls)
       // a late real frame moved on to the slot it shows at (lab A/B: LAB_NO_LATE_MOVE)
     std::array<std::uint64_t,8> input_skips{};   // [0] disabled [1] not focused [2] views invalid [3] should_render false [4] continuity other; [5] of them in slot mode; [6] Presents without active input; [7] of them carried (transient)
@@ -2776,7 +2777,7 @@ public:
         if(dv_base_saved_ && pacing==dv_base_pacing_ && replace==dv_base_replace_) return;
         dv_base_saved_=true;dv_base_pacing_=pacing;dv_base_replace_=replace;apply_delivery_();}
     void apply_delivery_() noexcept {   // A as configured, B v1689's pose moves, C no generated frames, D the pinned pacer
-        const int v=delivery_variant;const bool moves=v==1 || dv_base_replace_;
+        const int v=delivery_variant;const bool moves=dv_base_replace_;   // v1695: B = real frames as drawn (v1694), no longer the layer move
         slot_replace=moves;slot_late_move=moves;slot_gen_on=v!=2;slot_pacing=v==3?false:dv_base_pacing_;}
     void set_delivery_variant(int v) noexcept {
         v=((v%4)+4)%4;
@@ -3717,7 +3718,7 @@ public:
         sw_play_=play;sw_hand_off_=off;release_spacewarp_images_();
         return sw_retarget_mask_;
     }
-    unsigned sw_retarget_mask_{};bool sw_pose_only_{};
+    unsigned sw_retarget_mask_{};bool sw_pose_only_{};std::array<ID3D11Texture2D*,2> sw_retarget_into_{},sl_eye_tex_{};std::uint64_t sl_retargeted_{};
     // plan item 4 (knob build/spacewarp-per-slot): the in-between slots 2 and 3 of a pinned k >= 3 get their own extrapolation (one thread; at most 3 distinct frames, then repeats)
     std::array<std::array<XrSwapchain,2>,kPools> gen_chains_{};std::array<std::array<std::vector<XrSwapchainImageD3D11KHR>,2>,kPools> gen_images_;
     std::array<std::array<UINT,2>,kPools> gen_w_{},gen_h_{};DXGI_FORMAT gen_fmt_{};Microsoft::WRL::ComPtr<ID3D11Texture2D> sw_pool_scratch_;   // [q][0] only: one double-wide chain per pool
@@ -3805,7 +3806,7 @@ public:
             // way every real image is predicted ahead of its slot (the locate horizon): measured 2026-11-19 in the sim, a target at
             // `display + period` came before the image's own head time and the generated frame turned back between two real frames.
             const XrTime period=pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;
-            const bool variable=(pacer_.variable || (sl_mode_ && slot_replace)) && !spacewarp_truth && spacewarp_retarget;   // reserved slots: generated frames on the same display-time lines as the re-placed real ones
+            const bool variable=(pacer_.variable || (sl_mode_ && (slot_replace || (slot_retarget && delivery_variant!=1)))) && !spacewarp_truth && spacewarp_retarget;   // reserved slots: generated frames on the same display-time lines as the re-placed real ones
             const XrTime display=frame_.predictedDisplayTime,slot_time=retarget?display:display+slot_j*period;
             const XrTime source_time=rendered_display_times_[0]>0?rendered_display_times_[0]:display,target_time=variable?slot_time:source_time+slot_j*period;
             if(!(display>0) || !(period>0)) return skip("display times");
@@ -4474,7 +4475,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 const XrSwapchain chain=shared?gen_chains_[pool][0]:chains_[eye];
                 auto& chain_images=shared?gen_images_[pool][0]:images_[eye];
                 const bool stored=shared && gen_stores_on_();   // v1694: drawn into the pool's store, no runtime image here
-                if(stored) {}
+                const bool into=retarget && sw_retarget_into_[eye];   // v1695: SteamVR slot mode: the held eye image itself (recopied after)
+                if(stored || into) {}
                 else if(shared && pool_held==chain) index=pool_index;
                 else {
                     if(shared && pool_held) {XrSwapchainImageReleaseInfo r{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};xrReleaseSwapchainImage(pool_held,&r);pool_held=XR_NULL_HANDLE;}
@@ -4485,9 +4487,9 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 bool drawn=false;
                 try {
                     XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};wait.timeout=1'000'000'000;
-                    if(!stored && (!shared || eye==0)) {const auto ready=xrWaitSwapchainImage(chain,&wait);checked(ready,"Wait spacewarp eye");
+                    if(!stored && !into && (!shared || eye==0)) {const auto ready=xrWaitSwapchainImage(chain,&wait);checked(ready,"Wait spacewarp eye");
                         if(ready==XR_TIMEOUT_EXPIRED) throw std::runtime_error("Spacewarp eye wait timed out");}
-                    ID3D11Texture2D* const chain_texture=stored?gen_store_[pool].game.Get():chain_images.at(index).texture;
+                    ID3D11Texture2D* const chain_texture=stored?gen_store_[pool].game.Get():into?sw_retarget_into_[eye]:chain_images.at(index).texture;
                     if(shared) {   // drawn at eye size, then copied into this eye's half
                         D3D11_TEXTURE2D_DESC cd{};chain_texture->GetDesc(&cd);
                         D3D11_TEXTURE2D_DESC have{};if(sw_pool_scratch_) sw_pool_scratch_->GetDesc(&have);
@@ -4527,7 +4529,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                             wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-generated-ui",sw_capture_index_);afw_capture_save_(target,n);}
                     }
                     if(shared && drawn) context_->CopySubresourceRegion(chain_texture,0,eye*width_,0,0,target,0,nullptr);
-                } catch(...) {if(!shared) xrReleaseSwapchainImage(chain,&release);throw;}   // a pool image: the guard releases it (a store: nothing held)
+                } catch(...) {if(!shared && !into) xrReleaseSwapchainImage(chain,&release);throw;}   // a pool image: the guard releases it (a store: nothing held)
                 if(extra>0) {   // its own chain: released after the second eye (its last released image is what its slot shows)
                     if(!stored && (eye==1 || !drawn)) {pool_held=XR_NULL_HANDLE;if(XR_FAILED(xrReleaseSwapchainImage(chain,&release))) {sw_fail_(4337);return;}}
                     if(!drawn) return;
@@ -4536,6 +4538,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     if(eye==1) sw_extra_ok_|=1u<<extra;
                     if(sw_slot_keep_prev_) {if(sw_defer_keep_) sw_keep_args_[eye]={true,S,O,grips_now,cam,view.fov,p.colour_m,p.colour_tan};else keep_spacewarp_prev_(eye,S,O,grips_now,cam,view.fov,p.colour_m,p.colour_tan);}   // v1693: nearest-first passes keep after the far ones   // reserved slots: the first planned frame is the pass's normal run (slot_replace_ reports the real frame)
                     continue;}
+                if(into) {if(drawn) sw_retarget_mask_|=1u<<eye;sw_views_[eye]={XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};sw_views_[eye].pose=sw_to_pose(head*Vimg);sw_views_[eye].fov=image_fov;continue;}   // v1695: not drawn: the image as it was (untouched)
                 if(!drawn && retarget && sw_colour_[eye]) {context_->CopyResource(images_[eye].at(index).texture,sw_colour_[eye].Get());}  // the image as it was: the real layer shows this swapchain image now
                 sw_acquired_[eye]=true;  // released just before the generated frame's xrEndFrame (submit_spacewarp_)
                 if(!drawn && retarget) continue;
@@ -5335,7 +5338,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
          <<",\"free_wait_us\":["<<sl_free_waits_<<','<<sl_free_us_sum_/std::max<std::uint64_t>(1,sl_free_waits_)<<','<<sl_free_us_max_<<"],\"end_us\":["<<sl_end_us_sum_/std::max<std::uint64_t>(1,sl_c_.slots)<<','<<sl_end_us_max_
          <<"],\"end_after_open_us_max\":"<<sl_after_open_us_max_<<",\"guard_ms\":"<<static_cast<double>(sl_fc_.guard(sl_grid_.period))/1e6<<",\"gpu_lag_ms\":"<<static_cast<double>(sl_fc_.gpu_lag())/1e6
-         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"skipped_refreshes\":"<<sl_skips_<<",\"close_ends\":"<<sl_close_ends_<<",\"end_split_us\":["<<(sl_split_n_?sl_pre_us_sum_/sl_split_n_:0)<<','<<(sl_split_n_?sl_call_us_sum_/sl_split_n_:0)<<']'<<",\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"delivery_ab\":{\"variant\":"<<delivery_variant<<",\"switches\":"<<delivery_switches<<",\"replace\":"<<(slot_replace?1:0)<<",\"gen\":"<<(slot_gen_on?1:0)<<",\"pacing\":"<<(slot_pacing?1:0)<<"},\"gen_stores\":"<<(gen_stores_on_()?1:0)<<",\"store_copies\":"<<own_.store_copies()<<",\"gen_out_fail\":"<<gen_out_fail_<<",\"pool_yields\":"<<sl_pool_yields_<<",\"pools\":"<<sl_pools_<<",\"pool_cap\":"<<sl_pool_cap_<<",\"pool_trims\":"<<pool_trims_<<",\"menu_sleeps\":"<<dormant_sleeps_<<",\"pred_drift\":"<<pred_drift_json_()<<",\"end_by_kind\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_kind_end_[k];t+=(k?",[":"[")+std::to_string(c[0])+","+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]"<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
+         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"skipped_refreshes\":"<<sl_skips_<<",\"close_ends\":"<<sl_close_ends_<<",\"end_split_us\":["<<(sl_split_n_?sl_pre_us_sum_/sl_split_n_:0)<<','<<(sl_split_n_?sl_call_us_sum_/sl_split_n_:0)<<']'<<",\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"delivery_ab\":{\"variant\":"<<delivery_variant<<",\"switches\":"<<delivery_switches<<",\"replace\":"<<(slot_replace?1:0)<<",\"gen\":"<<(slot_gen_on?1:0)<<",\"pacing\":"<<(slot_pacing?1:0)<<"},\"retargeted\":"<<sl_retargeted_<<",\"gen_stores\":"<<(gen_stores_on_()?1:0)<<",\"store_copies\":"<<own_.store_copies()<<",\"gen_out_fail\":"<<gen_out_fail_<<",\"pool_yields\":"<<sl_pool_yields_<<",\"pools\":"<<sl_pools_<<",\"pool_cap\":"<<sl_pool_cap_<<",\"pool_trims\":"<<pool_trims_<<",\"menu_sleeps\":"<<dormant_sleeps_<<",\"pred_drift\":"<<pred_drift_json_()<<",\"end_by_kind\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_kind_end_[k];t+=(k?",[":"[")+std::to_string(c[0])+","+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]"<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
         return o.str();
     }
     // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it
@@ -6528,7 +6531,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 if(eye==0 && sw_capture_next_ui_>=0) {  // v1432 `spacewarp capture`: the next real frame as submitted (overlays included)
                     wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-next-ui",sw_capture_next_ui_);afw_capture_save_(images_[eye].at(index).texture,n);sw_capture_next_ui_=-1;}
                 } catch(...) {xrReleaseSwapchainImage(chains_[eye],&release);throw;}
-                if(slot_real) slot_hold_eye_(eye);   // reserved slots: the frame thread releases it before the End that shows it
+                if(slot_real) {sl_eye_tex_[eye]=images_[eye].at(index).texture;slot_hold_eye_(eye);}   // reserved slots: the frame thread releases it before the End that shows it
                 else {SpanClock span(xr_spans,XrSpan::release);checked(xrReleaseSwapchainImage(chains_[eye],&release),"Release game eye");}
             }
             if(mirror_rects[0] || mirror_rects[1]) {mirror_->end(desktop);++mirrored_frames;}
@@ -6624,7 +6627,19 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 for(UINT e=0;e<2;++e) if(redrawn>>e&1u) layers[e].pose=sw_views_[e].pose;
                 if(redrawn) {sw_retargeted_=true;++spacewarp_retargeted;}
             }
-        } else if(slot_real && sw_keep_ && end.layerCount && rendered_camera_frame_[0]==alternate_frame && rendered_camera_frame_[1]==alternate_frame) slot_replace_(layers);   // reserved slots, stage 6
+        } else if(slot_real && sw_keep_ && end.layerCount && rendered_camera_frame_[0]==alternate_frame && rendered_camera_frame_[1]==alternate_frame) {
+            slot_replace_(layers);   // reserved slots, stage 6 (the walk/turn lines and the play history; the layer pose moves only with build/slot-replace)
+            // v1695 (headset v1692-v1694: real frames as drawn beat against the game's clock, 'bad frames at an even period'; moving the layer moved the hands):
+            // Virtual Desktop's path (retarget_real_, release notes v1589 "every frame, real or generated, is placed at the moment it is actually shown")
+            // on the slot grid: the real image redrawn for its slot, the world along the lines, the hands by their own step, drawn into the held eye
+            // image and copied to the runtime again. build/slot-no-retarget: as drawn.
+            if(slot_retarget && delivery_variant!=1 && !slot_replace && spacewarp_retarget && world_scene && sl_eye_tex_[0] && sl_eye_tex_[1]) {
+                sw_retarget_into_=sl_eye_tex_;const unsigned redrawn=retarget_real_(end);sw_retarget_into_={};
+                for(UINT e=0;e<2;++e) if(redrawn>>e&1u) {layers[e].pose=sw_views_[e].pose;if(own_device_active_) own_.recopy(chain_key_(chains_[e]));}
+                if(redrawn) {sw_retargeted_=true;++spacewarp_retargeted;++sl_retargeted_;}
+            }
+            sl_eye_tex_={};
+        }
         else {sw_turn_line_.reset();sw_walk_line_.reset();if(slot_real) sl_play_={};}
         timing.transfer_ns=cpu_time_ns()-stage_start;stage_start=cpu_time_ns();
         xr_spans.end_frame();

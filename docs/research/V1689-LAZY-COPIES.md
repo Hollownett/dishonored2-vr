@@ -100,3 +100,23 @@ User: "amount of frame artifacts same as before".
   - A store is free once that copy's fence passes or its frame is dropped.
   - build/slot-gen-chains = the pool chains.
   - Status: gen_stores, store_copies, gen_out_fail.
+
+## Headset v1694 (2026-12-08 22:10) and v1695
+User: fewer bad frames, but they still appear at a fairly even period.
+- The stores worked: pool_skips 0, gen_out_fail 0, and holes rare in play.
+- A detour: a cadence lock (real frames every k-th slot) was built and dropped. Its premise, "the VD path runs at half rate", came from a broken lab row. Release notes v1589/v1669 say VD runs the game at its own rate. Patch kept outside the repo.
+- The real difference from VD: on VDXR every real frame goes through `retarget_real_` before its End.
+  - The generation pass redraws it for its display time: the world along the walk/turn lines, the hands by their own step.
+  - SteamVR slot mode instead showed real frames as drawn (A: beat against the game's 1/120 s clock) or moved the whole layer pose (old B: hands shook).
+- v1695: in slot mode the retarget pass draws into the held eye image (`sw_retarget_into_`). `XrOwnDevice::recopy` then copies that mirror into the same runtime image again; copies run in order and `last_copy_value` covers it.
+  - The generated frames use the same lines (`variable`).
+  - Knob build/slot-no-retarget; the menu's Frame delivery B = as drawn.
+- Marker lab, LAB_TRUTH, frame-to-frame jump p99:
+
+  | Case | As drawn | v1695 |
+  |---|---|---|
+  | 120 Hz / 13.6 ms | 0.72° | 0.12° |
+  | 120 Hz / 16.6 ms | 0.22° | 0.10° |
+  | 90 Hz / 13.6 ms | 1.44° | 0.56° |
+
+  Real fps unchanged; the slots suite passes.

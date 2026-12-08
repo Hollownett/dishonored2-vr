@@ -263,7 +263,7 @@ Result run(const Case& k) {
     sim::configure(device.Get());sim::control.paced=true;sim::control.period=sim::control.advance=period;ends.clear();shown.clear();rt_hitches.clear();open_off=INT64_MAX;
     steamvr=k.steamvr;end_block=k.end_block;steamvr_t0=0;steamvr_stall_at=0;frame_owner={};owner_violations=ends_close=0;last_end_at=0;end_main.clear();end_real.clear();wait_rets.clear();calls.clear();main_thread=std::this_thread::get_id();
     sim::keep_last_released=(k.steamvr && std::getenv("LAB_ONE_THREAD")) || std::getenv("LAB_TRUTH");   /* truth: a real runtime shows the last RELEASED image */{std::lock_guard<std::mutex> l(ov_mutex);active_calls.clear();overlaps={};}   // step 2: xrEndFrame shows the last released image
-    sim::control.head.position={0,1.65f,0};d2vr::GameXr::slot_space_from_start=std::getenv("LAB_OLD_SPACING")==nullptr;d2vr::GameXr::slot_far_first=std::getenv("LAB_FAR_FIRST")!=nullptr;steamvr_late_ends=0;steamvr_skip=false;steamvr_end_phase.clear();
+    sim::control.head.position={0,1.65f,0};d2vr::GameXr::slot_space_from_start=std::getenv("LAB_OLD_SPACING")==nullptr;d2vr::GameXr::slot_far_first=std::getenv("LAB_FAR_FIRST")!=nullptr;d2vr::GameXr::slot_retarget=std::getenv("LAB_SLOT_NO_RETARGET")==nullptr;steamvr_late_ends=0;steamvr_skip=false;steamvr_end_phase.clear();
     // LAB_HEAD=deg: the head yaws +-deg at 0.7 Hz (headset play: the head is never still); the truth check is head-independent (each frame's
     // marker goes through its own submitted pose), so any error it shows is an image drawn for a pose other than the one it is sent with.
     static double head_amp=0;head_amp=std::getenv("LAB_HEAD")?std::atof(std::getenv("LAB_HEAD"))*3.14159265358979/180:0;

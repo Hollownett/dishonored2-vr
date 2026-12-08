@@ -112,8 +112,14 @@ public:
     void released(std::uintptr_t chain) noexcept {
         const auto at=chains_.find(chain);if(at==chains_.end()) return;
         Chain& c=at->second;if(!c.waited || c.acquired.empty()) return;
-        Image& image=c.images[c.acquired.front()];c.acquired.pop_front();--c.waited;
+        c.last=c.acquired.front();Image& image=c.images[c.acquired.front()];c.acquired.pop_front();--c.waited;
         copy(image);
+    }
+    // v1695: the last released image's mirror was drawn again after its release (the real frame corrected for its slot, SteamVR slot mode): one
+    // more copy into the same runtime image, queued after the first (the own device runs them in order); last_copy_value() then covers it
+    bool recopy(std::uintptr_t chain) noexcept {
+        const auto at=chains_.find(chain);if(at==chains_.end() || at->second.last>=at->second.images.size()) return false;
+        copy(at->second.images[at->second.last]);return true;
     }
     void forget(std::uintptr_t chain) noexcept {try {chains_.erase(chain);chain_count_.store(chains_.size(),std::memory_order_relaxed);} catch(...) {}}
     // v1689 lazy copies (reserved slots; headset v1688: 23 % of the Ends showing a generated frame missed SteamVR's deadline by about one
@@ -185,7 +191,7 @@ public:
 
 private:
     struct Image {Com<ID3D11Texture2D> runtime,game,game_on_own;std::uint64_t last_copy{};};
-    struct Chain {std::vector<Image> images;std::deque<std::uint32_t> acquired;std::size_t waited{};};
+    struct Chain {std::vector<Image> images;std::deque<std::uint32_t> acquired;std::size_t waited{};std::uint32_t last{~0u};};
     bool fail(const char* why) noexcept {try {why_=why;} catch(...) {}reset();return false;}
     static bool shared_fence(ID3D11Device5* owner,ID3D11Device5* other,Com<ID3D11Fence>& fence,Com<ID3D11Fence>& opened) noexcept {
         if(FAILED(owner->CreateFence(0,D3D11_FENCE_FLAG_SHARED,IID_PPV_ARGS(&fence)))) return false;

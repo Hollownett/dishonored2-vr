@@ -75,6 +75,13 @@ int main() {
         draw(images[1],a);draw(images[2],b);own.released(chain);own.released(chain);
         check(runtime_pixel(1)==0xff00ffffu && runtime_pixel(2)==0xffffff00u,"two images held: each copied to its own runtime image");
     }
+    // v1695 recopy: the released image's mirror drawn again (the real frame corrected for its slot) reaches the same runtime image
+    {   const float c1[4]={1,0,0,1},c2[4]={0,1,0,1};
+        own.acquired(chain,2);own.waited(chain);draw(images[2],c1);own.released(chain);
+        draw(images[2],c2);check(own.recopy(chain),"recopy: the last released image is known");
+        check(runtime_pixel(2)==0xff00ff00u,"recopy: the runtime image holds the redrawn mirror (green)");
+        check(!own.recopy(0x4242),"recopy: an unknown chain is refused");
+    }
     // a release with nothing waited does nothing (an abandoned acquire)
     {   const auto before=own.copies();own.acquired(chain,0);own.released(chain);
         check(own.copies()==before,"a release before the wait copies nothing");
