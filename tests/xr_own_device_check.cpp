@@ -138,6 +138,16 @@ int main() {
         check(!own.pending() && runtime_pixel(1)==0xffff0000u,"leaving lazy queues the rest (blue)");
         CloseHandle(ev);
     }
+    // v1694 generated-frame stores: drawn on the game device, copied by the frame thread straight into a runtime image (no mirror chain)
+    {   D3D11_TEXTURE2D_DESC d{};runtime[1]->GetDesc(&d);d.BindFlags|=D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> sg,so;check(own.make_store(d,sg,so) && sg && so,"store: a shared texture on both devices");
+        const float m[4]={1,0,1,1};draw(sg.Get(),m);const auto v=own.mark_game();
+        for(int i=0;i<2000 && !own.game_done(v);++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(own.game_done(v),"store: the game fence passes once its pass is drawn");
+        const auto c=own.copy_store(runtime[1].Get(),so.Get());check(c!=0 && !own.store_done(c+1),"store: copy queued with its own fence value");
+        for(int i=0;i<2000 && !own.store_done(c);++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(own.store_done(c) && runtime_pixel(1)==0xffff00ffu,"store: the runtime image holds the store (magenta)");
+    }
     own.reset();check(!own && own.chains()==0,"reset drops everything");
     // v1457: status texts in JSON strings
     check(d2vr::json_text("plain text (ok)")=="plain text (ok)","json_text: plain text unchanged");

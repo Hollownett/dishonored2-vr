@@ -86,3 +86,17 @@ D very low frame rate; crash dropping a grenade.
   physics world, body pool, motions and each body's owner (0x200 bytes) so the next crash names the pair.
 - Lab note: compiling during a timing run produced a fake 10 deg / 55 gross row; never compile while the lab runs. 120 Hz / 29.6 ms
   rows report gross misses with re-place on and off (marker out of view; lab limit).
+
+## Headset v1693 (2026-12-08 21:42) and v1694
+User: "amount of frame artifacts same as before".
+- Gameplay: holes 4.1 % at both 3 and 4 pools, so the wheel's pool give-way was not the cause.
+- Hole shapes: 'GGH' 3.6 %, 'GH' 1.4 %, 'GGGH' 0.6 %. The next real frame was reserved 4 slots on, yet only 2 frames were generated.
+- Cause: a pass's plan size plus the generated frames still in flight never exceeded 3 (pools - 1).
+  - Every plan was cut by busy pools.
+  - Each generated frame was posted ~77 ms before its slot (SteamVR on Steam Link predicts ~50 ms ahead; End ~50 ms before display).
+  - It held its pool swapchain from its pass until the End after its slot.
+- v1694: generated frames are drawn into 8 shared textures (XrOwnDevice::make_store), which are not swapchains and have no runtime limit.
+  - The frame thread copies a frame into one raw double-wide chain (gen_out_) as it sends it: acquire, copy, release, End.
+  - A store is free once that copy's fence passes or its frame is dropped.
+  - build/slot-gen-chains = the pool chains.
+  - Status: gen_stores, store_copies, gen_out_fail.

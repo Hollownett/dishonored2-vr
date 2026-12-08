@@ -147,7 +147,7 @@ public:
     void reset() noexcept {
         stop_pumper_();
         {std::lock_guard<std::mutex> l(pending_m_);pending_.clear();}queued_.store(0);lazy_.store(false);
-        chains_.clear();chain_count_.store(0,std::memory_order_relaxed);game_fence_.Reset();game_fence_on_own_.Reset();own_fence_.Reset();own_fence_on_game_.Reset();
+        chains_.clear();chain_count_.store(0,std::memory_order_relaxed);store_fence_.Reset();store_value_=0;game_fence_.Reset();game_fence_on_own_.Reset();own_fence_.Reset();own_fence_on_game_.Reset();
         own_ctx4_.Reset();own5_.Reset();own_ctx_.Reset();own_.Reset();game_ctx4_.Reset();game_ctx_.Reset();game5_.Reset();game_.Reset();
         game_value_=own_value_=0;
     }
@@ -158,6 +158,29 @@ public:
     std::size_t chains() const noexcept {return chain_count_.load(std::memory_order_relaxed);}
     // 2026-12-08 (reserved slots): the copy fence and the value of the last copy queued (render thread), so a frame's images can be known finished
     ID3D11Fence* copy_fence() const noexcept {return own_fence_.Get();}
+    // v1694 generated-frame stores (headset v1693: SteamVR's ~16 swapchains held 4 pools; each generated frame sat in its pool ~77 ms, from
+    // its pass to its slot, so plans were cut to the free pools and 4 % of refreshes repeated a frame). A store is a plain texture shared
+    // between the devices (no swapchain, no runtime limit); the frame thread copies it into one runtime image as it sends the frame.
+    bool make_store(const D3D11_TEXTURE2D_DESC& like,Com<ID3D11Texture2D>& game,Com<ID3D11Texture2D>& on_own) noexcept {
+        if(!own_ || !game_) return false;
+        D3D11_TEXTURE2D_DESC d=like;d.MipLevels=1;d.ArraySize=1;d.SampleDesc={1,0};d.Usage=D3D11_USAGE_DEFAULT;d.CPUAccessFlags=0;d.MiscFlags=D3D11_RESOURCE_MISC_SHARED;
+        d.BindFlags=D3D11_BIND_SHADER_RESOURCE|(like.BindFlags&D3D11_BIND_RENDER_TARGET);
+        game.Reset();on_own.Reset();Com<IDXGIResource> r;HANDLE h{};
+        return SUCCEEDED(game_->CreateTexture2D(&d,nullptr,&game)) && SUCCEEDED(game.As(&r)) && SUCCEEDED(r->GetSharedHandle(&h)) && h &&
+               SUCCEEDED(own_->OpenSharedResource(h,IID_PPV_ARGS(&on_own))) && on_own;
+    }
+    // The game device's work so far (render thread): its fence value, and whether the GPU passed it (any thread)
+    std::uint64_t mark_game() noexcept {game_ctx4_->Signal(game_fence_.Get(),++game_value_);game_ctx_->Flush();return game_value_;}
+    bool game_done(std::uint64_t v) const noexcept {return game_fence_ && game_fence_->GetCompletedValue()>=v;}
+    // A store into a runtime image on the own device (the frame thread, before its release); the value store_done() checks
+    std::uint64_t copy_store(ID3D11Texture2D* runtime,ID3D11Texture2D* store_on_own) noexcept {
+        if(!own_ctx_ || !runtime || !store_on_own) return 0;
+        if(!store_fence_ && FAILED(own5_->CreateFence(0,D3D11_FENCE_FLAG_NONE,IID_PPV_ARGS(&store_fence_)))) return 0;
+        own_ctx_->CopyResource(runtime,store_on_own);const auto v=++store_value_;own_ctx4_->Signal(store_fence_.Get(),v);own_ctx_->Flush();
+        store_copies_.fetch_add(1,std::memory_order_relaxed);return v;
+    }
+    bool store_done(std::uint64_t v) const noexcept {return !v || (store_fence_ && store_fence_->GetCompletedValue()>=v);}
+    std::uint64_t store_copies() const noexcept {return store_copies_.load(std::memory_order_relaxed);}
     std::uint64_t last_copy_value() const noexcept {return own_value_;}
 
 private:
@@ -217,7 +240,7 @@ private:
     Com<ID3D11Device> game_;Com<ID3D11Device5> game5_;Com<ID3D11DeviceContext> game_ctx_;Com<ID3D11DeviceContext4> game_ctx4_;
     Com<ID3D11Device> own_;Com<ID3D11Device5> own5_;Com<ID3D11DeviceContext> own_ctx_;Com<ID3D11DeviceContext4> own_ctx4_;
     Com<ID3D11Fence> game_fence_,game_fence_on_own_,own_fence_,own_fence_on_game_;
-    std::uint64_t game_value_{},own_value_{};
+    std::uint64_t game_value_{},own_value_{};Com<ID3D11Fence> store_fence_;std::uint64_t store_value_{};std::atomic<std::uint64_t> store_copies_{};
     int gpu_priority_set_{};
     struct Pending {Com<ID3D11Texture2D> runtime,game_on_own;std::uint64_t a{},b{};};
     // The pumper: queues each copy the moment the game device's fence passes it (an event on the fence, not a poll), at high priority
