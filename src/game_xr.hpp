@@ -2183,7 +2183,6 @@ private:
         controller_input.x=button(FirstButton,0);controller_input.a=button(FirstButton,1);
         controller_input.y=button(SecondButton,0);controller_input.b=button(SecondButton,1);
         controller_input.left_click=button(StickClick,0);controller_input.right_click=button(StickClick,1);
-        delivery_chord_(controller_input.left_click && controller_input.right_click);   // v1690 delivery A/B
         controller_input.menu=button(Menu,0);controller_input.active=active_input_hands!=0;
         {   // Touch never marks a hand active and never throws: an absent, inactive or failing action reads false.
             auto touch=[&](UINT action,UINT side) {
@@ -2699,11 +2698,10 @@ public:
     bool steamvr_queue_half{false};   // 2026-12-06 (SV): queue the real frame also at half rate with variable off (knob build/steamvr-queue-half; lab LAB_QUEUE_HALF=1)
     bool sw_flow_{},sw_pinned_{};   // flow pacing active this frame
     std::uint64_t sw_hold_n_{},sw_hold_ns_sum_{},sw_hold_ns_max_{},sw_direct_n_{};   // 2026-12-06 (SV): real frames that waited >=0.5 ms in the collect/hold (count, sum, max), and the ones that did not (direct)
-    // v1690 delivery A/B (in the headset: both sticks clicked and held 1 s cycles it, haptic pulses = variant + 1; vr-command.txt: slots variant N):
+    // v1690 delivery A/B (VR menu row Frame delivery; vr-command.txt: slots variant N):
     // 0 as configured, 1 no pose re-place (layer pose = render pose: replace, late and hole moves off), 2 = 1 + no generated frames (a missing
     // refresh repeats the last real frame), 3 reserved slots off (the pinned pacer). Status "delivery_ab".
     int delivery_variant{};std::uint64_t delivery_switches{};bool dv_base_saved_{};bool dv_base_replace_{},dv_base_late_{},dv_base_pacing_{};
-    std::int64_t dv_chord_since_{};bool dv_chord_fired_{};int dv_pulses_left_{};std::int64_t dv_next_pulse_{};
     bool slot_gen_on{true};
     // v1690 prediction drift: the head and grips located for a display time, located again one Present later for the SAME display time.
     // The difference is how much the runtime's prediction moved in one frame (noise of a long horizon shows here as hand / image shake).
@@ -2739,14 +2737,8 @@ public:
         v=((v%4)+4)%4;
         if(!dv_base_saved_) {dv_base_saved_=true;dv_base_replace_=slot_replace;dv_base_late_=slot_late_move;dv_base_pacing_=slot_pacing;}
         slot_replace=v==0?dv_base_replace_:false;slot_late_move=v==0?dv_base_late_:false;slot_gen_on=v<2;slot_pacing=v==3?false:dv_base_pacing_;
-        delivery_variant=v;++delivery_switches;dv_pulses_left_=v+1;dv_next_pulse_=0;
+        delivery_variant=v;++delivery_switches;settings_.set_delivery(v);
         try {refresh_log_(("delivery A/B: variant "+std::to_string(v)).c_str());} catch(...) {}
-    }
-    void delivery_chord_(bool both_clicked) noexcept {
-        const auto now=cpu_time_ns();
-        if(both_clicked) {if(!dv_chord_since_) dv_chord_since_=now;if(!dv_chord_fired_ && now-dv_chord_since_>1'000'000'000) {dv_chord_fired_=true;set_delivery_variant(delivery_variant+1);}}
-        else {dv_chord_since_=0;dv_chord_fired_=false;}
-        if(dv_pulses_left_>0 && now>=dv_next_pulse_) {pulse(0,1.f,.08f);pulse(1,1.f,.08f);--dv_pulses_left_;dv_next_pulse_=now+300'000'000;}
     }
     bool slot_pacing{},slot_replace{true},slot_priority{};   /* slot_priority: knob build/slot-high-priority (v1675 default on: heavy sim real frames 83 -> 65 fps with it and the pace change) */int slot_guard_pct{95},slot_cutoff_pct{50};   // slot_replace (stage 6; knob build/slot-no-replace: off): real frames re-placed to their slot by pose   // 2026-12-08 reserved slots (knobs build/slot-pacing, slot-guard, slot-cutoff)
     inline static std::int64_t (*lab_slot_done_ns)(std::int64_t posted)=nullptr;   // lab: when a real frame posted at `posted` is finished (no own device)
@@ -5941,6 +5933,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             // Includes squeeze: holding the calibration pose must not open the native weapon selector.
             if(changes.consume) {controller_input={};settings_consumed=true;}
             if(changes.test_unlock) test_unlock_requested=true;
+            if(changes.delivery) set_delivery_variant(*changes.delivery);   // v1690 frame delivery test (session only)
             if(changes.renderer) {renderer_live_=settings_.renderer_capable()?*changes.renderer:0;afw::runtime().requested=renderer_live_.load()==2;} // Apply: live
             publish_palm_preview(); // the fit page opened, was nudged, confirmed or left
         }

@@ -44,7 +44,7 @@ User: smoother overall, choke did not crash (hand bodies were ON), but image and
   ~1-6 ms before their slot, so most of it is inherent (Steam Link ~50 ms + two engine frames + GPU lag 15 ms + guard). Steam Link's
   reprojection corrects head rotation only: head-position and controller prediction noise reach the image (suspect for the shake).
 - Holes 9.6 %: 293 game stalls (no Present for > 1.5 slots), 198 reserved frames late.
-- v1690: in-headset A/B of the delivery (hold both stick clicks 1 s; pulses = variant + 1): 0 as configured, 1 layer pose = render
+- v1690: in-headset A/B of the delivery (v1691: VR menu row "Frame delivery", A-D): 0 as configured, 1 layer pose = render
   pose (no stage 6 / late / hole moves), 2 = 1 + no generated frames, 3 the pinned pacer. Also `d2vr slots variant N` in
   vr-command.txt. Status slots.delivery_ab and slots.pred_drift {head_mm, head_deg, hand_mm, gap_ms, horizon_ms: [p50,p90]} =
   how far the runtime's prediction for one display time moves in one frame. Own device GPU priority +7 (no-own-gpu-priority).

@@ -47,14 +47,15 @@ int main() {
     struct Shot {const wchar_t* file;unsigned row;int applied,select;bool capable;const char* status;std::optional<d2vr::PanelPointer> pointer;};
     const Shot shots[]={
         {L"artifacts/vr-menu-preview-main.png",0,0,0,true,"",std::nullopt},
-        {L"artifacts/vr-menu-preview-renderer-afw.png",12,2,2,true,"AFW active",d2vr::PanelPointer{.78,(64+26*12+12)/560.}},
+        {L"artifacts/vr-menu-preview-renderer-afw.png",12,2,2,true,"AFW active",d2vr::PanelPointer{.78,(64+25*12+12)/560.}},
         {L"artifacts/vr-menu-preview-renderer-apply.png",12,0,2,true,"",std::nullopt},
         {L"artifacts/vr-menu-preview-renderer-unavailable.png",12,0,1,false,"",std::nullopt},
+        {L"artifacts/vr-menu-preview-delivery.png",13,0,0,true,"",std::nullopt},
     };
     for(const auto& shot:shots) {
         d2vr::VrSettings s;s.initialize(1.2,true,{},d2vr::MirrorMode::right_eye,.5,7,65,true,{},true,true,true,d2vr::CutsceneMode::vr_comfort,0);
         s.dlss_available(true);s.upscaler_generation(5);s.set_renderer(shot.applied);s.renderer_capable(shot.capable);s.afw_status(shot.status);
-        s.open_from_menu();select_row(s,shot.row);while(s.renderer()!=shot.select) s.cycle_renderer(1);
+        s.open_from_menu();select_row(s,shot.row);if(shot.row==13) s.set_delivery(1);while(s.renderer()!=shot.select) s.cycle_renderer(1);
         menu.render(s,1.2,2496,2688,shot.pointer);
         const bool ok=save_png(device.Get(),context.Get(),menu.texture(),shot.file);
         std::wprintf(L"%ls %ls\n",shot.file,ok?L"written":L"FAILED");

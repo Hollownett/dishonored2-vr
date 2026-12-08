@@ -28,7 +28,7 @@ inline std::string menu_utf8(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8,0,w.data(),static_cast<int>(w.size()),s.data(),n,nullptr,nullptr);return s;
 }
 struct VrMenuRow {std::string name,value;double slider{-1};std::string help;};
-// The 14 rows in panel order (mirrors settings_panel_image.hpp).
+// The 15 rows in panel order (mirrors settings_panel_image.hpp).
 inline std::array<VrMenuRow,settings_row_count> vr_menu_rows(const VrSettings& s,double effective,UINT width,UINT height) {
     const auto split=[](std::wstring_view all,double slider,const char* help) { // merge 2026-11-19: temporal_aa_text() returns std::wstring since v1298
         const std::wstring a(all);const auto at=a.find(L": ");
@@ -60,6 +60,7 @@ inline std::array<VrMenuRow,settings_row_count> vr_menu_rows(const VrSettings& s
         split(s.cutscene_mode_text(),-1,"VR comfort limits camera motion; VR full follows the camera exactly; Theater uses a flat screen."),
         {"Calibrate avatar","Recenter view",-1,"Left: measure shoulders, then arm reach. Right: re-align the view to where you face now."},
         {"Renderer",menu_utf8(VrSettings::renderer_name(s.renderer())),-1,renderer_help},
+        {"Frame delivery",menu_utf8(VrSettings::delivery_name(s.delivery())),-1,"Test of how frames reach the headset, live. A standard; B real frames as drawn (no pose re-place); C as B without generated frames; D the old pinned half rate. Not saved."},
         {"Test: unlock all","Back to game menu",-1,"Left: 100 runes for every power, infinite coins and every Black Market item. Right closes this menu."}}};
 }
 
@@ -100,7 +101,7 @@ inline void draw_vr_menu(const VrSettings& s,double effective,UINT width,UINT he
         if(sel) {d->AddRectFilled({16,top-1},{624,bot+1},accent,3);d->AddRect({16,top-1},{624,bot+1},col(240,214,160),3.f,ImDrawFlags_None,1.f);}
         else {d->AddRectFilled({20,top},{620,bot},row_bg,2);d->AddLine({20,top},{620,top},row_edge);}
         const ImU32 ink=sel?accent_dark:text;const float fs=16,ty=cy-fs/2-1;
-        if(i==11 || i==13) { // two actions share the row
+        if(i==11 || i==14) { // two actions share the row
             label(r.name,28,ty,fs,ink);d->AddLine({320,top+5},{320,bot-5},sel?col(120,96,60):col(62,64,78));label(r.value,332,ty,fs,ink);continue;
         }
         label(fit(r.name,fs,236),30,ty,fs,ink);
