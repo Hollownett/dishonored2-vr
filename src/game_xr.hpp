@@ -466,7 +466,7 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     // stage 6: each real frame's play space and clock, for its re-place (the generation pass keeps its own history only when it runs)
     struct SlotPlay {bool valid{};SwRigid O;GameClock clock{};std::uint64_t frame{};};std::array<SlotPlay,2> sl_play_{};std::uint64_t sl_replaced_{};
     std::array<std::int64_t,7> sl_stage_max_{};   // + [5] the longest relock after the spacing sleep, [6] the spacing sleep itself   // End after open, by stage (us): opened late, lock, take-wait, spacing, begin+end
-    std::uint64_t sl_gen_guessed_{},sl_gen_posted_{},sl_gen_shown_{},sl_gen_dropped_{},sl_gen_failed_{},sl_real_dropped_{};
+    std::uint64_t sl_gen_fast_{},sl_gen_guessed_{},sl_gen_posted_{},sl_gen_shown_{},sl_gen_dropped_{},sl_gen_failed_{},sl_real_dropped_{};
     // stage 4: overlay images (HUD, prompts, quads, vignette, wrist) are held like the eyes: copied at the Present's release, given to the runtime only once the
     // copy is finished (an End for an older frame must never wait for a newer overlay's GPU work); by the frame thread at its slots, or by the Present right
     // before it acquires that chain again. A leaf lock: nothing else is taken while it is held.
@@ -4965,7 +4965,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
              for(const auto& g:sl_guess_) if(g.slot>slot+T/2 && (!next || g.slot<next)) next=g.slot;
              if(!next && T>0) {const auto iv=sl_fc_.frame_interval();if(iv>T*5/4) next=slot+std::clamp<std::int64_t>((iv+T/2)/T,2,slot_schedule::kMaxGen+1)*T;++sl_gen_guessed_;}   // the next frame not reserved yet (located after this pass): its slot from the forecast interval
              for(int q=0;q<kPools;++q) busy[static_cast<std::size_t>(q)]=sl_gen_[static_cast<std::size_t>(q)].on || sl_last_pool_==q;}
-            std::int64_t gs[slot_schedule::kMaxGen]{};const int n=next && T>0?slot_schedule::plan(slot,next,T,gs):0;
+            const bool fast=T>0 && sl_fc_.frame_interval()>0 && sl_fc_.frame_interval()<T*9/10;if(fast && next) ++sl_gen_fast_;   // a game faster than the display: its next frame takes the slot between (sim v1675: 98 % of these passes dropped unseen)
+            std::int64_t gs[slot_schedule::kMaxGen]{};const int n=next && T>0 && !fast?slot_schedule::plan(slot,next,T,gs):0;
             if(!n || !sw_keep_ || !width_ || !height_) {slot_note_play_(slot);return;}   // no pass: its history still gets this frame
             if(gen_fmt_!=format_) for(auto& w:gen_w_) w={};   // a new format: rebuilt
             for(std::size_t q=0;q<static_cast<std::size_t>(kPools);++q) for(UINT eye=0;eye<2;++eye) rebuild_overlay_chain(gen_chains_[q][eye],gen_images_[q][eye],gen_w_[q][eye],gen_h_[q][eye],width_,height_,"spacewarp pool "+std::to_string(q)+" eye "+std::to_string(eye));
@@ -5070,7 +5071,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
          <<",\"free_wait_us\":["<<sl_free_waits_<<','<<sl_free_us_sum_/std::max<std::uint64_t>(1,sl_free_waits_)<<','<<sl_free_us_max_<<"],\"end_us\":["<<sl_end_us_sum_/std::max<std::uint64_t>(1,sl_c_.slots)<<','<<sl_end_us_max_
          <<"],\"end_after_open_us_max\":"<<sl_after_open_us_max_<<",\"guard_ms\":"<<static_cast<double>(sl_fc_.guard(sl_grid_.period))/1e6<<",\"gpu_lag_ms\":"<<static_cast<double>(sl_fc_.gpu_lag())/1e6
-         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<"},\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
+         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<"},\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
         return o.str();
     }
     // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it
