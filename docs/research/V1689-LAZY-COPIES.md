@@ -50,3 +50,21 @@ User: smoother overall, choke did not crash (hand bodies were ON), but image and
   how far the runtime's prediction for one display time moves in one frame. Own device GPU priority +7 (no-own-gpu-priority).
 - Open research: a D3D12 session with a high-priority queue (SteamVR's End work on a queue we choose) via tmp tool endcost.cpp;
   needs the headset connected (SteamVR said XR_ERROR_FORM_FACTOR_UNAVAILABLE when idle).
+
+## Headset v1691 (2026-12-08 20:35, SteamVR / Steam Link 120 Hz) and v1692
+User: A, B, C bad frames / misalignment while walking; "D" no bad frames but hands and world shake; weapon wheel broken.
+- The A/B was broken: dxgi_probe copied slot_pacing and slot_replace from the knobs every Present, so B never turned re-place off and
+  D never turned slot pacing off. Effective: A = B (generated frames on, re-place on), C = D (no generated frames, re-place on).
+- Gaps between real frames (slot-trace): generation on R?R single gaps were mostly unfilled overall, but those holes sit in whole
+  seconds with zero generated frames = the VR menu open (sw_keep_ off) while switching; in gameplay seconds holes were 1-10 %.
+  Without generated frames ~46 % of gaps were a repeated frame (game ~70 fps on a 120 Hz grid) = the shake.
+- Prediction drift per frame (slots.pred_drift): head 0.06 mm / 0.00 deg, hands 0.35 mm p50 -> prediction noise is not the shake.
+- Wheel: "Create world UI surface: -10" (XR_ERROR_LIMIT_REACHED) every frame: the 4 generated-frame pools held the swapchains.
+- v1692: default delivery = frames exactly as drawn (layer pose = render pose; no stage 6 re-place, no late / hole moves), as the
+  Virtual Desktop path delivers; build/slot-replace restores v1689. Menu row Frame delivery now holds (set_slot_knobs applies the
+  variant on top of the knobs): A as drawn, B v1689 pose moves, C no generated frames, D pinned pacer. Status delivery_ab
+  {variant, replace, gen, pacing}, pool_yields, pools. A refused optional surface lowers the pool cap; the last idle pool is freed.
+- Lab truth (world marker, smooth turn): re-place ON jump p99 0.1 deg, OFF 0.7-1.0 deg. The lab has no game clock ticks, no hands,
+  no SteamVR reprojection; the headset decides.
+- Not done: generation on demand at the refresh deadline (VD's headset SSW model). generate_spacewarp_ reads the game's live depth
+  and camera records (overwritten during the next frame), so it needs a full input snapshot first. Worth it only if gameplay holes stay.

@@ -1132,7 +1132,11 @@ private:
         observe_xr_event(format_chain_event(create,name,width,height,frame_open_,reinterpret_cast<std::uintptr_t>(chain),utc,local,decision.suppressed_before).c_str());
     }
     void create_overlay_chain(const XrSwapchainCreateInfo& info,XrSwapchain& chain,const char* name) {
-        count_chain_op();checked(api<PFN_xrCreateSwapchain>("xrCreateSwapchain",instance_)(session_,&info,&chain),name);chain_sizes_[chain]={info.width,info.height};chain_generations_[chain]=++chain_generation_counter_;
+        count_chain_op();
+        try {checked(api<PFN_xrCreateSwapchain>("xrCreateSwapchain",instance_)(session_,&info,&chain),name);}
+        catch(const XrOperationError& e) {   // v1692 (headset v1691: the weapon wheel's world UI surface refused, -10, every frame): a generated-frame pool gives way
+            if(e.result==XR_ERROR_LIMIT_REACHED && std::string_view(name).rfind("Create spacewarp",0)!=0 && sl_pools_>2) {sl_pool_cap_=std::min(sl_pool_cap_,sl_pools_-1);++sl_pool_yields_;}
+            throw;}chain_sizes_[chain]={info.width,info.height};chain_generations_[chain]=++chain_generation_counter_;
         log_chain_event_(true,name,info.width,info.height,chain);
     }
     void destroy_overlay_chain(XrSwapchain chain,const char* name) {
@@ -2699,9 +2703,9 @@ public:
     bool sw_flow_{},sw_pinned_{};   // flow pacing active this frame
     std::uint64_t sw_hold_n_{},sw_hold_ns_sum_{},sw_hold_ns_max_{},sw_direct_n_{};   // 2026-12-06 (SV): real frames that waited >=0.5 ms in the collect/hold (count, sum, max), and the ones that did not (direct)
     // v1690 delivery A/B (VR menu row Frame delivery; vr-command.txt: slots variant N):
-    // 0 as configured, 1 no pose re-place (layer pose = render pose: replace, late and hole moves off), 2 = 1 + no generated frames (a missing
+    // 0 as configured (v1692 default: layer pose = render pose, no replace / late / hole moves), 1 v1689's pose moves, 2 no generated frames (a missing
     // refresh repeats the last real frame), 3 reserved slots off (the pinned pacer). Status "delivery_ab".
-    int delivery_variant{};std::uint64_t delivery_switches{};bool dv_base_saved_{};bool dv_base_replace_{},dv_base_late_{},dv_base_pacing_{};
+    int delivery_variant{};std::uint64_t delivery_switches{};bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
     bool slot_gen_on{true};
     // v1690 prediction drift: the head and grips located for a display time, located again one Present later for the SAME display time.
     // The difference is how much the runtime's prediction moved in one frame (noise of a long horizon shows here as hand / image shake).
@@ -2733,11 +2737,18 @@ public:
             if(v.empty()) return std::string("[0,0]");std::sort(v.begin(),v.end());char t[64];std::snprintf(t,sizeof t,"[%.2f,%.2f]",v[v.size()/2],v[std::min(v.size()-1,v.size()*9/10)]);return std::string(t);};
         return "{\"n\":"+std::to_string(pd_n_)+",\"head_mm\":"+pct(0,false)+",\"head_deg\":"+pct(1,false)+",\"hand_mm\":"+pct(2,true)+",\"gap_ms\":"+pct(3,false)+",\"horizon_ms\":"+pct(4,false)+"}";
     }
+    // v1692: the probe hands its knobs in every Present (set_slot_knobs); the variant applies on top of them, so the menu choice holds
+    // (v1691 wrote the members directly and the next Present's knob copy undid B's re-place off and D's pacer).
+    void set_slot_knobs(bool pacing,bool replace) noexcept {
+        if(dv_base_saved_ && pacing==dv_base_pacing_ && replace==dv_base_replace_) return;
+        dv_base_saved_=true;dv_base_pacing_=pacing;dv_base_replace_=replace;apply_delivery_();}
+    void apply_delivery_() noexcept {   // A as configured, B v1689's pose moves, C no generated frames, D the pinned pacer
+        const int v=delivery_variant;const bool moves=v==1 || dv_base_replace_;
+        slot_replace=moves;slot_late_move=moves;slot_gen_on=v!=2;slot_pacing=v==3?false:dv_base_pacing_;}
     void set_delivery_variant(int v) noexcept {
         v=((v%4)+4)%4;
-        if(!dv_base_saved_) {dv_base_saved_=true;dv_base_replace_=slot_replace;dv_base_late_=slot_late_move;dv_base_pacing_=slot_pacing;}
-        slot_replace=v==0?dv_base_replace_:false;slot_late_move=v==0?dv_base_late_:false;slot_gen_on=v<2;slot_pacing=v==3?false:dv_base_pacing_;
-        delivery_variant=v;++delivery_switches;settings_.set_delivery(v);
+        if(!dv_base_saved_) {dv_base_saved_=true;dv_base_replace_=slot_replace;dv_base_pacing_=slot_pacing;}
+        delivery_variant=v;apply_delivery_();++delivery_switches;settings_.set_delivery(v);
         try {refresh_log_(("delivery A/B: variant "+std::to_string(v)).c_str());} catch(...) {}
     }
     bool slot_pacing{},slot_replace{true},slot_priority{};   /* slot_priority: knob build/slot-high-priority (v1675 default on: heavy sim real frames 83 -> 65 fps with it and the pace change) */int slot_guard_pct{95},slot_cutoff_pct{50};   // slot_replace (stage 6; knob build/slot-no-replace: off): real frames re-placed to their slot by pose   // 2026-12-08 reserved slots (knobs build/slot-pacing, slot-guard, slot-cutoff)
@@ -2769,7 +2780,7 @@ public:
     bool spacewarp_truth{};std::uint64_t spacewarp_truth_frames{},spacewarp_truth_saved{},spacewarp_truth_missed{},spacewarp_truth_irregular{};
     std::uint64_t spacewarp_generated{},spacewarp_submitted{},spacewarp_late{},spacewarp_unusable{},spacewarp_failures{},spacewarp_cuts{};
     // which line counted each failure (headset v1680: 650 failures, one per real frame in slot mode, none in the simulator) and the last exception text
-    std::array<std::pair<int,std::uint64_t>,6> sw_fail_sites_{};std::string sw_fail_what_;int sl_gen_fail_run_{};bool sl_gen_broken_{};int sl_pools_{kPools};
+    std::array<std::pair<int,std::uint64_t>,6> sw_fail_sites_{};std::string sw_fail_what_;int sl_gen_fail_run_{};bool sl_gen_broken_{};int sl_pools_{kPools};int sl_pool_cap_{kPools};std::uint64_t sl_pool_yields_{};
     void sw_fail_what(const char* w) noexcept {try {sw_fail_what_=w?w:"?";for(auto& c:sw_fail_what_) if(c=='"' || c=='\\' || c<32) c='_';} catch(...) {}}
     void sw_fail_(int line) noexcept {++spacewarp_failures;for(auto& f:sw_fail_sites_) if(f.first==line || !f.first) {f.first=line;++f.second;return;}}
     std::uint64_t spacewarp_held_far_eyes{};  // v1418: generated eyes that had their previous real frame (the held-far-part rule on)
@@ -5118,6 +5129,10 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             const bool fast=T>0 && sl_fc_.frame_interval()>0 && sl_fc_.frame_interval()<T*9/10;if(fast && next) ++sl_gen_fast_;   // a game faster than the display: its next frame takes the slot between (sim v1675: 98 % of these passes dropped unseen)
             std::int64_t gs[slot_schedule::kMaxGen]{};const int n=next && T>0 && !fast?slot_schedule::plan(slot,next,T,gs):0;
             if(!n || !slot_gen_on || !sw_keep_ || !width_ || !height_) {slot_note_play_(slot);return;}   // no pass: its history still gets this frame
+            if(sl_pool_cap_<sl_pools_ && !busy[static_cast<std::size_t>(sl_pools_-1)]) {   // v1692: the last pool, idle, freed for a refused surface
+                const int q=sl_pools_-1;auto& c=gen_chains_[q][0];
+                if(c) {try {drain_gpu_for_surface();gen_images_[q][0].clear();destroy_overlay_chain(c,"Destroy spacewarp pool (a surface needs it)");} catch(...) {}c=XR_NULL_HANDLE;gen_w_[q][0]=gen_h_[q][0]=0;}
+                sl_pools_=q;}
             if(gen_fmt_!=format_) for(auto& w:gen_w_) w={};   // a new format: rebuilt
             for(int q=0;q<sl_pools_;++q) try {rebuild_overlay_chain(gen_chains_[q][0],gen_images_[q][0],gen_w_[q][0],gen_h_[q][0],2*width_,height_,"spacewarp pool "+std::to_string(q));}   /* one chain per pool, the eyes side by side: headset v1682, SteamVR refused the 20th swapchain (-10 LIMIT_REACHED) */
                 catch(const std::exception& e) {sw_fail_what(e.what());sl_pools_=q;break;}   // a runtime that refuses more swapchains: the pools it gave are used, never asked again
@@ -5235,7 +5250,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
          <<",\"free_wait_us\":["<<sl_free_waits_<<','<<sl_free_us_sum_/std::max<std::uint64_t>(1,sl_free_waits_)<<','<<sl_free_us_max_<<"],\"end_us\":["<<sl_end_us_sum_/std::max<std::uint64_t>(1,sl_c_.slots)<<','<<sl_end_us_max_
          <<"],\"end_after_open_us_max\":"<<sl_after_open_us_max_<<",\"guard_ms\":"<<static_cast<double>(sl_fc_.guard(sl_grid_.period))/1e6<<",\"gpu_lag_ms\":"<<static_cast<double>(sl_fc_.gpu_lag())/1e6
-         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"skipped_refreshes\":"<<sl_skips_<<",\"close_ends\":"<<sl_close_ends_<<",\"end_split_us\":["<<(sl_split_n_?sl_pre_us_sum_/sl_split_n_:0)<<','<<(sl_split_n_?sl_call_us_sum_/sl_split_n_:0)<<']'<<",\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"delivery_ab\":{\"variant\":"<<delivery_variant<<",\"switches\":"<<delivery_switches<<"},\"pred_drift\":"<<pred_drift_json_()<<",\"end_by_kind\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_kind_end_[k];t+=(k?",[":"[")+std::to_string(c[0])+","+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]"<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
+         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"skipped_refreshes\":"<<sl_skips_<<",\"close_ends\":"<<sl_close_ends_<<",\"end_split_us\":["<<(sl_split_n_?sl_pre_us_sum_/sl_split_n_:0)<<','<<(sl_split_n_?sl_call_us_sum_/sl_split_n_:0)<<']'<<",\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"delivery_ab\":{\"variant\":"<<delivery_variant<<",\"switches\":"<<delivery_switches<<",\"replace\":"<<(slot_replace?1:0)<<",\"gen\":"<<(slot_gen_on?1:0)<<",\"pacing\":"<<(slot_pacing?1:0)<<"},\"pool_yields\":"<<sl_pool_yields_<<",\"pools\":"<<sl_pools_<<",\"pred_drift\":"<<pred_drift_json_()<<",\"end_by_kind\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_kind_end_[k];t+=(k?",[":"[")+std::to_string(c[0])+","+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]"<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
         return o.str();
     }
     // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it
