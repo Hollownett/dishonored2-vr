@@ -5404,7 +5404,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         sw_q_mine_=false;sw_q_sent_=false;sw_src_=0;QueueGuard queue_guard{*this};   // 2026-12-05 (step 2): a promise this Present makes is cancelled on every way out
         // 2026-12-05 (step 2, Fable 5.2 design): the queued real frame. Only on SteamVR's one thread, in half-rate variable gameplay with the session focused
         // 2026-12-08 reserved slots: this Present's real frame goes to the frame thread's slot loop; the Present that enters runs the old path and starts it after its End
-        const bool slot_wanted=slot_pacing && sw_full_ && sw_thread_ok_ && spacewarp_enabled && !spacewarp_always && !alternate_enabled && !spacewarp_truth && !sl_off_.load() &&
+        const bool slot_wanted=slot_pacing && spacewarp_thread && spacewarp_enabled && spacewarp_thread_ready_() && sw_full_ && sw_thread_ok_ /* the thread check runs once here too: a game at full rate never generates, so the generation path never made it */ && !spacewarp_always && !alternate_enabled && !spacewarp_truth && !sl_off_.load() &&
             gameplay && !authored_camera && state==XR_SESSION_STATE_FOCUSED && running_ && !exit_requested && !runtime_timing_stalled_ && !resolution_change_ && capture_pending_.empty();
         if(sl_mode_ && !slot_wanted) slot_leave_();
         if(sl_off_.load() && !sl_off_logged_) {sl_off_logged_=true;refresh_log_((std::string("reserved slots: off for this session (")+sl_off_why_+")").c_str());}
