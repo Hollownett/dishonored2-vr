@@ -11,6 +11,16 @@ bool handled_fault() {
     return false;
 }
 int main() {
+    {   // v1697: an unreadable extra range is skipped, never the whole dump (headset v1696: the crash dump was 0 bytes)
+        static char marker[64]="d2vr-dump-range-marker-v1697";
+        void* reserved=VirtualAlloc(nullptr,1<<20,MEM_RESERVE,PAGE_NOACCESS);
+        d2vr::CrashObserver::write_dump_for_test(L"build/crash-observer-ranges.dmp",{{reinterpret_cast<std::uint64_t>(reserved),4096},{0x10,64},{reinterpret_cast<std::uint64_t>(marker),64u}});
+        std::ifstream base("build/crash-observer-ranges.dmp",std::ios::binary);assert(base && std::string((std::istreambuf_iterator<char>(base)),{}).size()>4096);
+        std::ifstream d("build/crash-observer-ranges-physics.dmp",std::ios::binary);std::string bytes((std::istreambuf_iterator<char>(d)),{});
+        std::cout<<"dump bytes "<<bytes.size()<<" marker "<<(bytes.find("d2vr-dump-range-marker-v1697")!=std::string::npos)<<std::endl;
+        assert(bytes.size()>4096 && bytes.find("d2vr-dump-range-marker-v1697")!=std::string::npos);
+        VirtualFree(reserved,0,MEM_RELEASE);
+    }
     d2vr::CrashObserver observer;
     // No module match: an untagged, externally handled fault is ignored.
     observer.install(L"build/crash-observer-check.txt",0x10000,1);

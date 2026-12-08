@@ -82,6 +82,20 @@ int main() {
         check(runtime_pixel(2)==0xff00ff00u,"recopy: the runtime image holds the redrawn mirror (green)");
         check(!own.recopy(0x4242),"recopy: an unknown chain is refused");
     }
+    // v1697 fresh repeats: the last released image's mirror, copied by the frame thread into each half of a double-wide store
+    {   const float blue[4]={0,0,1,1},white[4]={1,1,1,1};
+        own.acquired(chain,0);own.waited(chain);draw(images[0],blue);own.released(chain);ID3D11Texture2D* m0=own.last_mirror(chain);
+        own.acquired(chain,1);own.waited(chain);draw(images[1],white);own.released(chain);ID3D11Texture2D* m1=own.last_mirror(chain);
+        check(m0 && m1 && m0!=m1,"last_mirror: the own device's view of each released image's mirror");
+        D3D11_TEXTURE2D_DESC wide=desc;wide.Width*=2;ComPtr<ID3D11Texture2D> store_game,store_own;
+        check(own.make_store(wide,store_game,store_own),"a double-wide store");
+        check(own.copy_region(store_own.Get(),0,m0)!=0 && own.copy_region(store_own.Get(),desc.Width,m1)!=0,"copy_region into each half");
+        D3D11_TEXTURE2D_DESC d=wide;d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;d.MiscFlags=0;
+        ComPtr<ID3D11Texture2D> staging;own.device()->CreateTexture2D(&d,nullptr,&staging);own_ctx->CopyResource(staging.Get(),store_own.Get());
+        D3D11_MAPPED_SUBRESOURCE m{};std::uint32_t left{},right{};
+        if(SUCCEEDED(own_ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m))) {const auto* row=static_cast<const std::uint8_t*>(m.pData)+m.RowPitch;std::memcpy(&left,row+4,4);std::memcpy(&right,row+(desc.Width+1)*4,4);own_ctx->Unmap(staging.Get(),0);}
+        check(left==0xffff0000u && right==0xffffffffu,"left half = eye 0 (blue), right half = eye 1 (white)");
+    }
     // a release with nothing waited does nothing (an abandoned acquire)
     {   const auto before=own.copies();own.acquired(chain,0);own.released(chain);
         check(own.copies()==before,"a release before the wait copies nothing");

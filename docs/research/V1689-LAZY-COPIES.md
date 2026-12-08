@@ -129,3 +129,30 @@ User: A is smooth, but strange frames with bad alignment to the view appear what
 - v1696:
   - kMaxGen 5 (extra arrays 6); the stores make room for them.
   - Guard percentile 97 (99 was tried; a GPU-bound lab cell lost fps at every guard, within noise).
+
+## Headset v1696 (2026-12-08 ~23:2x) and v1697
+User:
+- Still the same bad frames: "a view from a different angle flashes"; both eyes, very big, several per second or about one per second.
+- Option D (pinned) never shows them.
+- Virtual Desktop (VDXR) is perfect.
+- SteamVR crashed during an execution: 0xd1befd, three hknp workers at once, the same site as v1685.
+
+Findings:
+- v1696 halved plain repeats (9.7 -> 5.1/s), but the user saw no change: plain repeats are not the flash.
+- The marker lab never reproduced it:
+  - with late frames only, it was clean;
+  - with SteamVR's End-stall model, pinned D was the WORST, the opposite of the headset, so that stall model is not evidence.
+- Every truth lab assumes OpenXR's "the last released image is shown" (keep_last_released). That has never been verified on SteamVR.
+- Slot mode is the only mode that submits a layer naming the eye chains while the next real frame's images are acquired and held:
+  - holes and missed slots after a real frame, 2.5-6/s in the v1695/v1696 traces;
+  - pinned D never holds an image across an End.
+  If SteamVR shows the latest acquired image there, the flash is a newer or not-yet-copied image with an older pose.
+- v1697 removes the case without needing to know:
+  - after a real frame's End, the frame thread snapshots its eye mirrors into rep_store_ (XrOwnDevice::copy_region);
+  - a repeat of it is copied into gen_out_ and released before its End (send_store_).
+  - Status slots.fresh_repeats [sent, failed, snapshots]; build/slot-old-repeats; menu Frame delivery B = v1696.
+  - Lab: LAB_SHOW_ACQUIRED shows the last acquired image (the lab's miss rate is too low to show the case).
+- Crash dump v1696 = 0 bytes.
+  - No FATAL line and no detach: the process died while the bigger v1693 dump was being written.
+  - Now the small dump goes first and physics memory into <name>-physics.dmp; ranges are checked for readability.
+  - crash_observer_check covers an unreadable range.

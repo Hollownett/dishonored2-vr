@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <dbghelp.h>
 #include <atomic>
+#include <initializer_list>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -38,8 +39,14 @@ class CrashObserver {
     struct Range {std::uint64_t at{};std::uint32_t size{};};
     inline static std::array<Range,4100> ranges_{};inline static std::atomic<unsigned> range_count_{0},range_next_{0};
     static bool peek_(std::uintptr_t at,void* out,std::size_t n) noexcept {SIZE_T got{};return at && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(at),out,n,&got) && got==n;}
+    // v1697: a range goes in only if its first and last bytes are readable (headset v1696: the crash's stale owner pointers made the whole dump fail, 0 bytes)
+    static bool readable_(std::uint64_t at,std::uint64_t size) noexcept {char b{};return size && peek_(static_cast<std::uintptr_t>(at),&b,1) && peek_(static_cast<std::uintptr_t>(at+size-1),&b,1);}
+    // The extra ranges for a dump (tests): replaces the physics ranges until cleared
+
+    inline static bool test_ranges_=false;
     static void physics_ranges_() noexcept {
-        unsigned n=0;const auto add=[&](std::uint64_t at,std::uint64_t size) {if(at && size && n<ranges_.size()) ranges_[n++]={at,static_cast<std::uint32_t>(std::min<std::uint64_t>(size,64ull<<20))};};
+        if(test_ranges_) return;
+        unsigned n=0;const auto add=[&](std::uint64_t at,std::uint64_t size) {size=std::min<std::uint64_t>(size,64ull<<20);if(at && size && n<ranges_.size() && readable_(at,size)) ranges_[n++]={at,static_cast<std::uint32_t>(size)};};
         const auto base=reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));std::uintptr_t game{},world{},pool{},motions{};std::uint32_t count{};
         if(peek_(base+0x39a5290,&game,8) && peek_(game+0x60410,&world,8) && world) {
             add(world,0x400);
@@ -53,6 +60,9 @@ class CrashObserver {
     static BOOL CALLBACK add_ranges_(PVOID,PMINIDUMP_CALLBACK_INPUT in,PMINIDUMP_CALLBACK_OUTPUT out) {
         if(!in || !out) return TRUE;
         if(in->CallbackType==MemoryCallback) {const auto i=range_next_++;if(i>=range_count_) return FALSE;out->MemoryBase=ranges_[i].at;out->MemorySize=ranges_[i].size;return TRUE;}
+        // v1697: a page that cannot be read is skipped, never the whole dump; no cancelling (headset v1696: unanswered, the dump was 0 bytes)
+        if(in->CallbackType==ReadMemoryFailureCallback) {out->Status=S_OK;return TRUE;}
+        if(in->CallbackType==CancelCallback) {out->Cancel=FALSE;out->CheckCancel=FALSE;return TRUE;}
         if(in->CallbackType==IncludeModuleCallback || in->CallbackType==IncludeThreadCallback || in->CallbackType==ModuleCallback || in->CallbackType==ThreadCallback || in->CallbackType==ThreadExCallback) return TRUE;
         return TRUE;
     }
@@ -61,14 +71,19 @@ class CrashObserver {
         using Write=BOOL (WINAPI*)(HANDLE,DWORD,HANDLE,MINIDUMP_TYPE,PMINIDUMP_EXCEPTION_INFORMATION,PMINIDUMP_USER_STREAM_INFORMATION,PMINIDUMP_CALLBACK_INFORMATION);
         const auto library=LoadLibraryW(L"dbghelp.dll");if(!library) return;
         const auto write=reinterpret_cast<Write>(reinterpret_cast<void*>(GetProcAddress(library,"MiniDumpWriteDump")));
-        const auto file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-        if(write && file!=INVALID_HANDLE_VALUE) {
-            MINIDUMP_EXCEPTION_INFORMATION info{GetCurrentThreadId(),exception,FALSE};
-            physics_ranges_();MINIDUMP_CALLBACK_INFORMATION more{&CrashObserver::add_ranges_,nullptr};range_next_=0;
-            write(GetCurrentProcess(),GetCurrentProcessId(),file,static_cast<MINIDUMP_TYPE>(MiniDumpWithIndirectlyReferencedMemory|
-                MiniDumpWithUnloadedModules|MiniDumpWithThreadInfo|MiniDumpScanMemory),&info,nullptr,&more);
+        // v1697 (headset v1696: the dump was 0 bytes; three physics threads faulted at once and the process died before the bigger v1693 dump
+        // was written): the small dump first (as before v1693), then the physics ranges into <name>-physics.dmp, so a kill keeps the first
+        if(!write) return;
+        MINIDUMP_EXCEPTION_INFORMATION info{GetCurrentThreadId(),exception,FALSE};
+        const auto type=static_cast<MINIDUMP_TYPE>(MiniDumpWithIndirectlyReferencedMemory|MiniDumpWithUnloadedModules|MiniDumpWithThreadInfo|MiniDumpScanMemory);
+        std::wstring physics=path;{const auto dot=physics.rfind(L".dmp");physics=dot==std::wstring::npos?physics+L"-physics":physics.substr(0,dot)+L"-physics.dmp";}
+        for(int pass=0;pass<2;++pass) {
+            const auto file=CreateFileW((pass?physics:path).c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(file==INVALID_HANDLE_VALUE) continue;
+            if(pass) {physics_ranges_();range_next_=0;MINIDUMP_CALLBACK_INFORMATION more{&CrashObserver::add_ranges_,nullptr};write(GetCurrentProcess(),GetCurrentProcessId(),file,type,exception?&info:nullptr,nullptr,&more);}
+            else write(GetCurrentProcess(),GetCurrentProcessId(),file,type,exception?&info:nullptr,nullptr,nullptr);
+            FlushFileBuffers(file);CloseHandle(file);
         }
-        if(file!=INVALID_HANDLE_VALUE) CloseHandle(file);
     }
     // v1041: the LAST distinct faults, kept in a mapped file (the OS writes the dirty pages of a mapped file back when the process dies,
     // so a crash costs no I/O here): 16 fixed-width lines, one per distinct fault address, with count/tick/seq rewritten in place when
@@ -253,6 +268,9 @@ class CrashObserver {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 public:
+    // tests: a dump with these extra ranges (at, size) in place of the physics ones, readable or not
+    static void write_dump_for_test(const std::wstring& path,std::initializer_list<std::pair<std::uint64_t,std::uint32_t>> r) noexcept {
+        unsigned n=0;for(const auto& x:r) if(n<ranges_.size()) ranges_[n++]={x.first,x.second};range_count_=n;test_ranges_=true;write_dump_to(path,nullptr);test_ranges_=false;}
     void observe_native_faults(bool enabled) noexcept {native_faults_=enabled;}
     // v1046: an EMPTY path = diagnostics off. The observer has no duty beyond records (its handler only logs and always continues the search;
     // the unhandled filter only logs, dumps and chains to the game's), so off installs nothing: no handler, no mapped ring, no dump.

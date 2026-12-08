@@ -185,6 +185,15 @@ public:
         own_ctx_->CopyResource(runtime,store_on_own);const auto v=++store_value_;own_ctx4_->Signal(store_fence_.Get(),v);own_ctx_->Flush();
         store_copies_.fetch_add(1,std::memory_order_relaxed);return v;
     }
+    // v1697 fresh repeats: the own device's view of the mirror of `chain`'s last released image (the render thread, right after released())
+    ID3D11Texture2D* last_mirror(std::uintptr_t chain) const noexcept {
+        const auto at=chains_.find(chain);return at==chains_.end() || at->second.last>=at->second.images.size()?nullptr:at->second.images[at->second.last].game_on_own.Get();}
+    // src into dst at (x,0) on the own device (the frame thread); the value store_done() checks
+    std::uint64_t copy_region(ID3D11Texture2D* dst,UINT x,ID3D11Texture2D* src) noexcept {
+        if(!own_ctx_ || !dst || !src) return 0;
+        if(!store_fence_ && FAILED(own5_->CreateFence(0,D3D11_FENCE_FLAG_NONE,IID_PPV_ARGS(&store_fence_)))) return 0;
+        own_ctx_->CopySubresourceRegion(dst,0,x,0,0,src,0,nullptr);const auto v=++store_value_;own_ctx4_->Signal(store_fence_.Get(),v);own_ctx_->Flush();return v;
+    }
     bool store_done(std::uint64_t v) const noexcept {return !v || (store_fence_ && store_fence_->GetCompletedValue()>=v);}
     std::uint64_t store_copies() const noexcept {return store_copies_.load(std::memory_order_relaxed);}
     std::uint64_t last_copy_value() const noexcept {return own_value_;}
