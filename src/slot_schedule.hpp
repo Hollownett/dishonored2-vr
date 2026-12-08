@@ -127,6 +127,7 @@ constexpr bool chain_free(std::uint32_t held_chains,std::uint32_t chain_bits) no
 // A generated frame takes any free pool pair: a game ahead of its slots still holds the last gap's frame in one (replay: fixed pairs per gap index
 // skipped 600 generated frames of 3700 at 120 Hz). -1: none free, the slot repeats (counted).
 constexpr int free_pool(bool held0,bool held1) noexcept {return !held0?0:!held1?1:-1;}
+inline int free_pool(const bool* held,int n) noexcept {for(int i=0;i<n;++i) if(!held[i]) return i;return -1;}   // any count of pools (the game: 3)
 
 // Reservations by frame number, so the Present that submits a frame finds the slot it was located for.
 struct Table {
