@@ -40,6 +40,9 @@ inline void apply_simulated_controller_command(ControllerInput& live,const Contr
 }
 
 class PadComposer {
+public:
+    inline static std::array<std::atomic<std::uint64_t>,4> diag{};   // see the uses (wheel diagnosis, 2026-12-08)
+private:
     MenuTap menu_tap_;
     bool pause_request_was_{},pause_clock_valid_{};
     std::uint64_t pause_until_{},pause_last_tick_{};
@@ -108,6 +111,7 @@ public:
         if(std::abs(stick(in.turn_x))>5000 || std::abs(stick(in.turn_y))>5000) analog|=32;
         // Fresh activation or leaving a menu requires releasing any held input.
         if(!previous_active_ || (gameplay && !previous_gameplay_)) {
+            if(analog&12) ++diag[previous_active_?1:0];   // 2026-12-08 wheel diagnosis: a held grip blocked by [0] fresh activation, [1] leaving a menu
             blocked_buttons_|=buttons;blocked_analog_|=analog;
         }
         if(previous_modifier_ && !in.menu_modifier) blocked_analog_|=analog;
@@ -122,7 +126,7 @@ public:
         for(unsigned side=0;side<2;++side) {
             const unsigned bit=side?8u:4u;
             const bool held=!in.menu_modifier && (analog&bit) && !(blocked_analog_&bit);
-            if(held && !shoulder_held_[side]) {shoulder_since_[side]=now;shoulder_tap_[side]=!gameplay;}
+            if(held && !shoulder_held_[side]) {shoulder_since_[side]=now;shoulder_tap_[side]=!gameplay;++diag[gameplay?3:2];}   // [2] grip down as a menu tap, [3] held
             shoulder_held_[side]=held;
             if(held && (!shoulder_tap_[side] || now-shoulder_since_[side]<menu_shoulder_tap_ms))
                 buttons|=side?XINPUT_GAMEPAD_RIGHT_SHOULDER:XINPUT_GAMEPAD_LEFT_SHOULDER;

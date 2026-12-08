@@ -25,7 +25,7 @@ class IMAGEHLP_LINE64(ctypes.Structure):
 def main():
     dll = str(Path(sys.argv[1]).resolve())
     proc = w.HANDLE(0x1234)
-    dbghelp.SymSetOptions(0x2 | 0x10 | 0x4)  # UNDNAME | LOAD_LINES | DEFERRED_LOADS
+    dbghelp.SymSetOptions(0x2 | 0x10)  # UNDNAME | LOAD_LINES (deferred loads failed to load this PDB, 2026-12-08)
     if not dbghelp.SymInitialize(proc, ctypes.c_char_p(str(Path(dll).parent).encode()), False):
         sys.exit("SymInitialize failed")
     base = 0x180000000
@@ -34,6 +34,9 @@ def main():
     got = dbghelp.SymLoadModuleEx(proc, None, dll.encode(), None, base, 0, None, 0)
     if not got:
         sys.exit("SymLoadModuleEx failed")
+    # Python 3.14 ctypes: without argtypes a 64-bit address is passed as a 32-bit int and every lookup fails (2026-12-08)
+    dbghelp.SymFromAddr.argtypes = [w.HANDLE, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p]
+    dbghelp.SymGetLineFromAddr64.argtypes = [w.HANDLE, ctypes.c_uint64, ctypes.POINTER(w.DWORD), ctypes.c_void_p]
     for off in sys.argv[2:]:
         addr = base + int(off, 16)
         sym = SYMBOL_INFO()

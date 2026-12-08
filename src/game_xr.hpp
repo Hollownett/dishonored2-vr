@@ -448,7 +448,17 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     // only for the frame thread to show its last frame when the game outruns the display. A real frame's slot is reserved when its views are located
     // (locate_display_time_, slot_reserve_) and comes back as rendered_display_times_; its eye images stay waited (copied, not released) until the frame thread
     // releases them right before the End that shows them, once the own device's copies are finished (rule 5). sl_* under sw_job_mutex_.
-    struct SlotFrame {std::vector<SwQItem> items;XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};XrTime slot{},rendered{};std::uint64_t copy{};std::int64_t posted{},ready{};std::array<bool,2> held{};};
+    // Stage 6 at show time (headset v1684: "a normal frame, then the world offset: a double image"): a real frame re-placed for its reserved
+    // slot but shown later (28 % of real frames) kept the world where it was a period or more before, between generated frames placed right.
+    // Per eye: what slot_replace_ applied, so the frame thread moves it on by the real lead (shown slot - reserved slot) as generated frames do.
+    struct SlotLate {bool ok{},have{};SwRigid O,step;double walk_span{},turn_span{},walk_off{},turn_off{};std::array<double,3> c{};XrPosef orig{};};
+    struct SlotFrame {std::vector<SwQItem> items;XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};XrTime slot{},rendered{};std::uint64_t copy{};std::int64_t posted{},ready{};std::array<bool,2> held{};std::array<SlotLate,2> late{};};
+    std::array<SlotLate,2> sl_late_{};std::uint64_t sl_late_moved_{},sl_hole_moved_{};
+    static XrPosef slot_late_pose_(const SlotLate& k,double lead) noexcept {   // the view pose for a frame shown `lead` seconds after its reserved slot
+        const auto share=[](double x,double span) {return span>1e-4?std::clamp(x/span,-2.,2.):0.;};
+        const SwRigid L=sw_turn_split(k.step.power_at(share(k.walk_off+lead,k.walk_span),k.c),k.step.power_at(share(k.turn_off+lead,k.turn_span),k.c),k.c);
+        return sw_to_pose(k.O.inverse()*L.inverse()*k.O*sw_from_pose(k.orig));
+    }
     SlotFrame sl_pending_,sl_last_;bool sl_pending_on_{},sl_last_on_{},sl_mode_{},sl_in_loop_{},sl_off_logged_{};std::array<bool,2> sl_held_{};
     std::atomic<bool> sl_off_{false};const char* sl_off_why_="";
     slot_schedule::Grid sl_grid_;slot_schedule::Forecast sl_fc_;slot_schedule::Counters sl_c_;spacewarp_variable::SlotOpening sl_open_;
@@ -1293,6 +1303,8 @@ public:
     // Native menus and cutscenes are laid out in the 16:9 middle band of the portrait eye
     // image; the panel shows only that band (rows menu_band*width), so no black margins.
     double menu_band=9.0/16.0;
+    bool slot_late_move=true;   // a late real frame moved on to the slot it shows at (lab A/B: LAB_NO_LATE_MOVE)
+    std::array<std::uint64_t,8> input_skips{};   // [0] disabled [1] not focused [2] views invalid [3] should_render false [4] continuity other; [5] of them in slot mode; [6] Presents without active input; [7] of them carried (transient)
     struct MenuView {float width,height;std::int32_t y,rows;double v0,vspan;};
     MenuView menu_view(bool cinematic=false) const {
         const auto rows=menu_band_rows(width_,height_,menu_band);
@@ -2058,12 +2070,35 @@ private:
             }
         } catch(...) {}
     }
+    // 2026-12-08 (headset v1684: the power wheel closed itself; the game saw its held button on 24 of 197 frames, v1659: 1768 of 1768):
+    // one Present without input (views or should-render flickering, an inactive action set) released every held button, and a held
+    // wheel or a masked button never comes back until release. A transient gap now keeps the last good input for up to 100 ms;
+    // a real focus loss or disabled controls clear it at once (Virtual Desktop crashed when we kept syncing out of focus).
+    // The kept copy is the raw sample (taken right after a good one, before the Present's own post-processing of controller_input).
     void sample_input() {
+        sample_input_raw_();
+        const auto now=GetTickCount64();
+        if(controller_input.active) {
+            input_good_tick_=now;
+            input_kept_={controller_input,grip_locations,aim_locations,grip_speeds,grip_velocities,grip_velocity_hands,active_input_hands,grip_tracked_hands,stick_active_hands,grip_pose_tick_};
+            return;}
+        ++input_skips[6];
+        const bool transient=controller_enabled_ && state==XR_SESSION_STATE_FOCUSED;
+        if(transient && input_kept_.in.active && input_good_tick_ && now-input_good_tick_<=100) {
+            const auto& k=input_kept_;
+            controller_input=k.in;grip_locations=k.grip;aim_locations=k.aim;grip_speeds=k.speeds;grip_velocities=k.vel;grip_velocity_hands=k.vel_hands;
+            active_input_hands=k.active;grip_tracked_hands=k.tracked;stick_active_hands=k.stick;grip_pose_tick_=k.pose_tick;++input_skips[7];
+        }
+    }
+    std::uint64_t input_good_tick_{};
+    void sample_input_raw_() {
         grip_pose_tick_=0;controller_input={};grip_locations={};aim_locations={};grip_speeds={};grip_velocities={};grip_velocity_hands=0;
         action_sync_attempted=false;last_action_sync=XR_SESSION_NOT_FOCUSED;active_input_hands=0;grip_tracked_hands=0;stick_active_hands=0;
         // Input only while FOCUSED: Virtual Desktop's runtime crashed (LibOVRRT null deref) right after
         // the session left focus while we kept syncing actions / locating hands.
-        if(!controller_enabled_ || !continuity_.usable() || !views_valid_ || state!=XR_SESSION_STATE_FOCUSED) return;
+        if(!controller_enabled_ || !continuity_.usable() || !views_valid_ || state!=XR_SESSION_STATE_FOCUSED) {   // 2026-12-08 (wheel closed in slot builds): why input was skipped
+            const unsigned why=!controller_enabled_?0u:state!=XR_SESSION_STATE_FOCUSED?1u:!views_valid_?2u:!last_should_render?3u:4u;++input_skips[why];if(sl_mode_) ++input_skips[5];
+            return;}
         XrActiveActionSet active{action_set_,XR_NULL_PATH};
         XrActionsSyncInfo sync{};sync.type=XR_TYPE_ACTIONS_SYNC_INFO;sync.countActiveActionSets=1;sync.activeActionSets=&active;
         const auto synced=xrSyncActions(session_,&sync);last_action_sync=synced;action_sync_attempted=true;++action_sync_calls;
@@ -3093,6 +3128,10 @@ public:
     std::array<float,2> grip_speeds{}; // Metres per second, when the runtime reports velocity.
     unsigned grip_velocity_hands{}; // Missing velocity is not a stationary hand.
     std::array<XrVector3f,2> grip_velocities{}; // Same, as vectors in the local space.
+    // The raw sample kept for a transient input gap (sample_input), taken right after a good sample, before the Present's post-processing.
+    struct InputKept {ControllerInput in;std::array<XrSpaceLocation,2> grip,aim;std::array<float,2> speeds;std::array<XrVector3f,2> vel;
+        unsigned vel_hands{},active{},tracked{},stick{};UINT64 pose_tick{};};
+    InputKept input_kept_{};
     std::array<XrExtent2Di,2> recommended_eye_sizes{},swapchain_eye_sizes{};
     std::array<EyeSize,2> source_eye_sizes{}; // v977: actual game eye size this Present (may exceed the XR eye under internal SSAA)
     UINT64 eye_source_pending{}; // v1021: frames held because the game's output had not reached the just-resized eye yet
@@ -4893,9 +4932,20 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             if(sl_last_end_) {l.unlock();const auto a=cpu_time_ns();sleep_until_(sl_last_end_+T*3/4);const auto b=cpu_time_ns();l.lock();slept=b-a;relock=cpu_time_ns()-b;}
             const auto spaced=cpu_time_ns();   // never two Ends within 3/4 period (one compositor frame): after a late End the next waits a little
             std::vector<SwQItem> items;XrEnvironmentBlendMode blend=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;std::array<bool,2> release{};XrTime shown=0,rendered=0;
-            if(show) {items=sl_pending_.items;blend=sl_pending_.blend;release=sl_pending_.held;shown=sl_pending_.slot;rendered=sl_pending_.rendered;}
+            const auto late_place=[](std::vector<SwQItem>& v,const std::array<SlotLate,2>& late,double lead) {   // a real frame's views re-placed for `lead` s after its slot
+                bool moved=false;for(auto& it:v) if(it.kind==0) for(UINT e=0;e<2;++e) if(late[e].ok) {it.views[e].pose=slot_late_pose_(late[e],lead);moved=true;}
+                return moved;};
+            if(show) {items=sl_pending_.items;blend=sl_pending_.blend;release=sl_pending_.held;shown=sl_pending_.slot;rendered=sl_pending_.rendered;
+                const bool late_move=slot_late_move && d>shown+T/2;   // shown a slot or more late: moved on to the slot it shows at
+                if(late_move && late_place(items,sl_pending_.late,static_cast<double>(d-shown)*1e-9)) ++sl_late_moved_;
+                if(observe_shown && sl_pending_.late[0].have) {   // the lab: the world as shown, at the display time it is shown for
+                    const auto& k=sl_pending_.late[0];const double lead=late_move?static_cast<double>(d-shown)*1e-9:0.;
+                    SwRigid L;if(k.ok) {const auto share=[](double x,double span) {return span>1e-4?std::clamp(x/span,-2.,2.):0.;};
+                        L=sw_turn_split(k.step.power_at(share(k.walk_off+lead,k.walk_span),k.c),k.step.power_at(share(k.turn_off+lead,k.turn_span),k.c),k.c);}
+                    observe_shown(d,L*k.O,false);}}
             else if(gq>=0) {const auto& g=sl_gen_[static_cast<std::size_t>(gq)];items=g.items;blend=g.blend;shown=g.slot;}
-            else if(sl_last_on_) {items=sl_last_.items;blend=sl_last_.blend;}
+            else if(sl_last_on_) {items=sl_last_.items;blend=sl_last_.blend;
+                if(slot_late_move && d>sl_last_.slot+T/2 && late_place(items,sl_last_.late,static_cast<double>(d-sl_last_.slot)*1e-9)) ++sl_hole_moved_;}
             if(drop_real) {release=sl_pending_.held;}   // its eyes go back unseen (this End shows the pool's images)
             l.unlock();
             bool began=false;const SwJob none{};const auto t0=cpu_time_ns();
@@ -4909,7 +4959,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             ++sl_c_.slots;++sl_win_slots_;
             if(drop_real) {sl_held_={};sl_pending_on_=false;++sl_real_dropped_;}
             if(!show && gq>=0) {   // the generated frame for this slot
-                auto& g=sl_gen_[static_cast<std::size_t>(gq)];sl_last_.items=g.items;sl_last_.blend=g.blend;sl_last_.slot=g.slot;sl_last_on_=true;sl_last_pool_=gq;g.on=false;++sl_gen_shown_;if(observe_shown && XR_SUCCEEDED(e)) observe_shown(d,g.shown,true);
+                auto& g=sl_gen_[static_cast<std::size_t>(gq)];sl_last_.items=g.items;sl_last_.blend=g.blend;sl_last_.slot=g.slot;sl_last_.late={};sl_last_on_=true;sl_last_pool_=gq;g.on=false;++sl_gen_shown_;if(observe_shown && XR_SUCCEEDED(e)) observe_shown(d,g.shown,true);
                 for(auto& o:sl_gen_) if(o.on && o.slot<=d+T/2) {o.on=false;++sl_gen_dropped_;}
             }
             if(show) {
@@ -4976,14 +5026,14 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             const SwRigid S=sw_from_world_camera({cam.pose.position.x,cam.pose.position.y,cam.pose.position.z},
                 {{{cam.pose.basis[0].x,cam.pose.basis[0].y,cam.pose.basis[0].z},{cam.pose.basis[1].x,cam.pose.basis[1].y,cam.pose.basis[1].z},{cam.pose.basis[2].x,cam.pose.basis[2].y,cam.pose.basis[2].z}}});
             const SwRigid O=S*sw_from_pose(rendered_views_[eye].pose).inverse();
-            auto& h=sl_play_[eye];SwRigid L;bool ok=false;
+            auto& h=sl_play_[eye];SwRigid L;bool ok=false;sl_late_[eye]=SlotLate{};sl_late_[eye].have=true;sl_late_[eye].O=O;
             if(slot_replace && h.valid && h.frame+1==alternate_frame && cam.clock.valid && h.clock.valid) {
                 const SwRigid step=O*h.O.inverse();
                 if(step.step_at(S.t)<.5 && step.angle()<25*3.14159265358979/180) {
-                    L=sw_turn_split(step.power_at(share(sw_walk_line_.off,cam.clock.game-h.clock.game),S.t),step.power_at(share(sw_turn_line_.off,cam.clock.global-h.clock.global),S.t),S.t);ok=true;}
+                    L=sw_turn_split(step.power_at(share(sw_walk_line_.off,cam.clock.game-h.clock.game),S.t),step.power_at(share(sw_turn_line_.off,cam.clock.global-h.clock.global),S.t),S.t);ok=true;
+                    sl_late_[eye]={true,true,O,step,cam.clock.game-h.clock.game,cam.clock.global-h.clock.global,sw_walk_line_.off,sw_turn_line_.off,S.t,views[eye].pose};}
             }
             h={true,O,cam.clock,alternate_frame};
-            if(eye==0 && observe_shown) observe_shown(frame_.predictedDisplayTime,ok?L*O:O,false);
             if(ok) {views[eye].pose=sw_to_pose(O.inverse()*L.inverse()*O*sw_from_pose(views[eye].pose));if(eye==1) ++sl_replaced_;}
         }
     }
@@ -5068,7 +5118,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             std::unique_lock<std::mutex> l(sw_job_mutex_);
             if(!ok || !sl_mode_ || !sl_in_loop_) {const auto held=sl_held_;sl_held_={};l.unlock();slot_release_(held);if(!ok) ++spacewarp_q_uncopyable;return false;}
             sl_pending_=SlotFrame{};sl_pending_.items=std::move(items);sl_pending_.blend=end.environmentBlendMode;sl_pending_.slot=frame_.predictedDisplayTime;sl_pending_.rendered=rendered;
-            sl_pending_.copy=copy;sl_pending_.posted=start;sl_pending_.held=sl_held_;
+            sl_pending_.copy=copy;sl_pending_.posted=start;sl_pending_.held=sl_held_;sl_pending_.late=sl_late_;sl_late_={};
             sl_pending_.ready=copy?0:lab_slot_done_ns?lab_slot_done_ns(start):cpu_time_ns();
             sl_pending_on_=true;sl_posted_slot_=sl_pending_.slot;
             sl_sent_[sl_sent_n_++%sl_sent_.size()]={sl_pending_.slot,start,sl_pending_.ready,sl_blocked_ns_,copy,false};
@@ -5116,7 +5166,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
          <<",\"free_wait_us\":["<<sl_free_waits_<<','<<sl_free_us_sum_/std::max<std::uint64_t>(1,sl_free_waits_)<<','<<sl_free_us_max_<<"],\"end_us\":["<<sl_end_us_sum_/std::max<std::uint64_t>(1,sl_c_.slots)<<','<<sl_end_us_max_
          <<"],\"end_after_open_us_max\":"<<sl_after_open_us_max_<<",\"guard_ms\":"<<static_cast<double>(sl_fc_.guard(sl_grid_.period))/1e6<<",\"gpu_lag_ms\":"<<static_cast<double>(sl_fc_.gpu_lag())/1e6
-         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
+         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
         return o.str();
     }
     // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it
