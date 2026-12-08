@@ -422,7 +422,7 @@ private:
         // frame's display + k periods; 0: the pre-plan hold). held_late: the generated wait came back at the real slot and became the hold's first wait (the generated frame is dropped)
         int k{};XrTime real_slot{};bool held_late{};
         // plan item 4: the in-between slot j's own frame (j = 2, 3; extra_ok bit j: both eyes drawn), its views (own swapchains) and what it shows
-        std::array<std::array<XrCompositionLayerProjectionView,2>,4> extra_views{};std::array<SwRigid,4> extra_shown{};unsigned extra_ok{};
+        std::array<std::array<XrCompositionLayerProjectionView,2>,6> extra_views{};std::array<SwRigid,6> extra_shown{};unsigned extra_ok{};
     };
     std::mutex sw_job_mutex_;std::condition_variable sw_job_cv_;SwJob sw_job_;std::thread sw_thread_;bool sw_quit_{};
     // v1420: VDXR's xrBeginFrame/xrEndFrame call the game's immediate context (GPU timer queries, a fence Signal). v1422: they run on the
@@ -2785,7 +2785,7 @@ public:
         delivery_variant=v;apply_delivery_();++delivery_switches;settings_.set_delivery(v);
         try {refresh_log_(("delivery A/B: variant "+std::to_string(v)).c_str());} catch(...) {}
     }
-    bool slot_pacing{},slot_replace{true},slot_priority{};   /* slot_priority: knob build/slot-high-priority (v1675 default on: heavy sim real frames 83 -> 65 fps with it and the pace change) */int slot_guard_pct{95},slot_cutoff_pct{50};   // slot_replace (stage 6; knob build/slot-no-replace: off): real frames re-placed to their slot by pose   // 2026-12-08 reserved slots (knobs build/slot-pacing, slot-guard, slot-cutoff)
+    bool slot_pacing{},slot_replace{true},slot_priority{};   /* slot_priority: knob build/slot-high-priority (v1675 default on: heavy sim real frames 83 -> 65 fps with it and the pace change) */int slot_guard_pct{97},slot_cutoff_pct{50};   // slot_replace (stage 6; knob build/slot-no-replace: off): real frames re-placed to their slot by pose   // 2026-12-08 reserved slots (knobs build/slot-pacing, slot-guard, slot-cutoff)
     inline static std::int64_t (*lab_slot_done_ns)(std::int64_t posted)=nullptr;   // lab: when a real frame posted at `posted` is finished (no own device)
     bool steamvr_queued_real{true};   // 2026-12-05 (step 2): knob build/no-steamvr-queued-real turns it off (dxgi_probe.cpp); the lab sets it directly
     std::uint64_t spacewarp_q_queued{},spacewarp_q_same_slot{},spacewarp_q_pdt_miss{},spacewarp_q_backpressure{},spacewarp_q_cancelled{},spacewarp_q_gen_dropped{};
@@ -3722,7 +3722,7 @@ public:
     // plan item 4 (knob build/spacewarp-per-slot): the in-between slots 2 and 3 of a pinned k >= 3 get their own extrapolation (one thread; at most 3 distinct frames, then repeats)
     std::array<std::array<XrSwapchain,2>,kPools> gen_chains_{};std::array<std::array<std::vector<XrSwapchainImageD3D11KHR>,2>,kPools> gen_images_;
     std::array<std::array<UINT,2>,kPools> gen_w_{},gen_h_{};DXGI_FORMAT gen_fmt_{};Microsoft::WRL::ComPtr<ID3D11Texture2D> sw_pool_scratch_;   // [q][0] only: one double-wide chain per pool
-    std::array<std::array<XrCompositionLayerProjectionView,2>,4> sw_extra_views_{};std::array<SwRigid,4> sw_extra_shown_{};unsigned sw_extra_ok_{};
+    std::array<std::array<XrCompositionLayerProjectionView,2>,6> sw_extra_views_{};std::array<SwRigid,6> sw_extra_shown_{};unsigned sw_extra_ok_{};
     std::uint64_t spacewarp_extra_frames{},spacewarp_extra_shown{};
     void generate_extra_slots_(const XrFrameEndInfo& real) noexcept {
         sw_extra_ok_=0;
@@ -5227,7 +5227,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 const bool first=i==0;
                 if(!first && have1) {sw_play_=play;sw_hand_off_=off;}   // a far pass after the nearest starts from what it started from before
                 const int q=slot_schedule::free_pool(busy.data(),sl_pools_);if(q<0) {++sl_c_.pool_skips;continue;}
-                const int m=static_cast<int>((gs[i]-slot+T/2)/T);if(m<1 || m>3) continue;
+                const int m=static_cast<int>((gs[i]-slot+T/2)/T);if(m<1 || m>slot_schedule::kMaxGen) continue;
                 sw_slot_pool_=q;sw_slot_keep_prev_=first;sw_extra_ok_&=~(1u<<m);
                 generate_spacewarp_(end,false,m);
                 sw_slot_pool_=-1;sw_slot_keep_prev_=false;

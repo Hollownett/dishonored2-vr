@@ -120,3 +120,12 @@ User: fewer bad frames, but they still appear at a fairly even period.
   | 90 Hz / 13.6 ms | 1.44° | 0.56° |
 
   Real fps unchanged; the slots suite passes.
+
+## Headset v1695 (23:03) and v1696
+User: A is smooth, but strange frames with bad alignment to the view appear whatever they do, moving or standing.
+- 80 s of play in A: 5.1 % holes (repeats), 2.3 % missed reservations, 1.1 % late real frames. About 8 % of refreshes (10/s at 120 Hz) show an old image.
+- Hole shapes: 'GGGH' 6.9 % of gaps (kMaxGen 3 when the game dips to ~25-30 fps); 'H' 1.9 %.
+- Missed reservations: real frames done 0-14 ms after their slot (mostly 0-6). guard_ms sat at its 1 ms floor (p95 of misses).
+- v1696:
+  - kMaxGen 5 (extra arrays 6); the stores make room for them.
+  - Guard percentile 97 (99 was tried; a GPU-bound lab cell lost fps at every guard, within noise).

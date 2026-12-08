@@ -182,7 +182,7 @@ static void unit_checks() {
     int64_t out[kMaxGen];
     require(plan(ms(100),ms(120),ms(10),out)==1 && out[0]==ms(110),"plan: one in a 2-slot gap");
     require(plan(ms(100),ms(110),ms(10),out)==0,"plan: none in a 1-slot gap");
-    require(plan(ms(100),ms(150),ms(10),out)==3 && out[2]==ms(130),"plan: at most three (headset v1680: 3 slots between at 30 fps / 120 Hz)");
+    require(plan(ms(100),ms(150),ms(10),out)==4 && out[3]==ms(140),"plan: every slot between (4)");require(plan(ms(100),ms(200),ms(10),out)==5 && out[4]==ms(150),"plan: at most five (v1696: dips to ~25 fps at 120 Hz)");
     // pick: latest finished slot not after this one, newer than shown; rank on the same slot
     Posted a[4]{};a[0]={ms(100),1,ms(1),1,1,true};a[1]={ms(110),2,ms(1),2,0,false};a[2]={ms(120),3,0,1,1,true};a[3]={ms(110),4,ms(1),1,2,true};
     require(pick(a,4,ms(110),ms(10),ms(5),ms(100))==3,"pick: same slot, higher rank");
