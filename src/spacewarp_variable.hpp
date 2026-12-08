@@ -46,13 +46,21 @@ struct SlotOpening {
 };
 // The line through the real frames: how long after its content's time (seconds) a frame is usually displayed. off(): this frame's display is that
 // much later than usual (its content is older than the line by it), so a displayed frame must show its world that much further on.
+// 2026-12-08 (headset v1685 "offset frames"; lab LAB_TRUTH, SteamVR End stalls of 10-60 ms): a stall makes the next frames many periods older
+// than usual. The line used to cap off at 1.5 periods and to start again (off 0 for 8 frames) past 3 periods: exactly those frames were shown
+// 8-13 degrees behind in a turn. The usual delay (mean) is now kept through such frames (they do not move it) and off is their whole
+// deviation, up to 8 periods. A delay that stays (6 frames in a row off the line: pacing changed) or a clock break (a second or more: a load,
+// a pause) starts the line again.
 struct Line {
-    double mean{},off{};unsigned n{};
+    double mean{},off{};unsigned n{},outliers{};
     void reset() noexcept {*this={};}
     void add(double content,double display,double period) noexcept {
         const double y=display-content;
-        if(n && std::abs(y-mean)>3*period) reset();
-        ++n;mean+=(y-mean)/std::min(n,64u);off=std::clamp(y-mean,-1.5*period,1.5*period);
+        if(n && std::abs(y-mean)>1.) reset();
+        const bool outlier=n>=8 && std::abs(y-mean)>3*period;
+        if(outlier && ++outliers>=6) reset();
+        if(!outlier || !n) {outliers=0;++n;mean+=(y-mean)/std::min(n,64u);}
+        off=std::clamp(y-mean,-8*period,8*period);
         if(n<8) off=0;   // not enough frames to know the line
     }
 };

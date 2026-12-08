@@ -452,10 +452,16 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     // slot but shown later (28 % of real frames) kept the world where it was a period or more before, between generated frames placed right.
     // Per eye: what slot_replace_ applied, so the frame thread moves it on by the real lead (shown slot - reserved slot) as generated frames do.
     struct SlotLate {bool ok{},have{};SwRigid O,step;double walk_span{},turn_span{},walk_off{},turn_off{};std::array<double,3> c{};XrPosef orig{};};
-    struct SlotFrame {std::vector<SwQItem> items;XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};XrTime slot{},rendered{};std::uint64_t copy{};std::int64_t posted{},ready{};std::array<bool,2> held{};std::array<SlotLate,2> late{};};
+    struct SlotFrame {std::vector<SwQItem> items;XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};XrTime slot{},rendered{};std::uint64_t copy{};std::int64_t posted{},ready{};std::array<bool,2> held{};std::array<SlotLate,2> late{};XrTime base{};};   // base: the slot `late` is measured from (a generated frame's real frame)
     std::array<SlotLate,2> sl_late_{};std::uint64_t sl_late_moved_{},sl_hole_moved_{};
+    // A view already placed `from` seconds after the record's slot, moved on to `to` (a generated frame repeated in a later slot).
+    static XrPosef slot_rel_pose_(const SlotLate& k,double from,double to,const XrPosef& pose) noexcept {
+        const auto share=[](double x,double span) {return span>1e-4?std::clamp(x/span,-slot_late_reach,slot_late_reach):0.;};
+        const auto L=[&](double lead) {return sw_turn_split(k.step.power_at(share(k.walk_off+lead,k.walk_span),k.c),k.step.power_at(share(k.turn_off+lead,k.turn_span),k.c),k.c);};
+        return sw_to_pose(k.O.inverse()*L(to).inverse()*L(from)*k.O*sw_from_pose(pose));
+    }
     static XrPosef slot_late_pose_(const SlotLate& k,double lead) noexcept {   // the view pose for a frame shown `lead` seconds after its reserved slot
-        const auto share=[](double x,double span) {return span>1e-4?std::clamp(x/span,-2.,2.):0.;};
+        const auto share=[](double x,double span) {return span>1e-4?std::clamp(x/span,-slot_late_reach,slot_late_reach):0.;};
         const SwRigid L=sw_turn_split(k.step.power_at(share(k.walk_off+lead,k.walk_span),k.c),k.step.power_at(share(k.turn_off+lead,k.turn_span),k.c),k.c);
         return sw_to_pose(k.O.inverse()*L.inverse()*k.O*sw_from_pose(k.orig));
     }
@@ -470,7 +476,7 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     Microsoft::WRL::ComPtr<ID3D11Fence> sl_fence_;
     // stage 5: a generated frame per planned in-between slot (rule 4), one per pool pair (gen_chains_): busy while posted or while it is the frame last shown
     // (a repeat shows that pool's image again). sw_slot_pool_: the pool the pass draws into; sw_slot_keep_prev_: this pass is the normal run (its history)
-    struct SlotGen {XrTime slot{};SwRigid shown{};std::vector<SwQItem> items;XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};std::uint64_t copy{};std::int64_t ready{};bool on{};};
+    struct SlotGen {XrTime slot{};SwRigid shown{};std::array<SlotLate,2> late{};XrTime base{};int m{},pool{};std::vector<SwQItem> items;XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};std::uint64_t copy{};std::int64_t ready{};bool on{};};
     static constexpr int kPools=4;   // one shown (repeated if the next real frame is late) + up to 3 planned (30 fps at 120 Hz: 3 slots between)
     std::array<SlotGen,kPools> sl_gen_{};
     // Slot trace (with spacewarp_trace, i.e. the diagnostics switch): slot-trace.csv, one row per reservation (R), finished real frame (F) and
@@ -1303,7 +1309,8 @@ public:
     // Native menus and cutscenes are laid out in the 16:9 middle band of the portrait eye
     // image; the panel shows only that band (rows menu_band*width), so no black margins.
     double menu_band=9.0/16.0;
-    bool slot_late_move=true;   // a late real frame moved on to the slot it shows at (lab A/B: LAB_NO_LATE_MOVE)
+    bool slot_late_move=true;inline static double slot_late_reach=4.;   // how far (in the lines' own spans) a late or repeated frame is moved on (lab LAB_TRUTH: 4 after SteamVR End stalls)
+      // a late real frame moved on to the slot it shows at (lab A/B: LAB_NO_LATE_MOVE)
     std::array<std::uint64_t,8> input_skips{};   // [0] disabled [1] not focused [2] views invalid [3] should_render false [4] continuity other; [5] of them in slot mode; [6] Presents without active input; [7] of them carried (transient)
     struct MenuView {float width,height;std::int32_t y,rows;double v0,vspan;};
     MenuView menu_view(bool cinematic=false) const {
@@ -2735,7 +2742,7 @@ public:
     // v1600: SteamVR one thread: present() takes no slot before the game's own GPU work of the frame has finished. Knob build/steamvr-finished-frame, default off.
     bool steamvr_finished_gate{};std::uint64_t ready_waits{},ready_wait_us_sum{},ready_wait_us_max{},ready_timeouts{},repeats_in_gate{};
     inline static bool (*lab_gpu_done)()=nullptr;   // lab: stands in for the fence's GetData
-    inline static std::atomic<bool> lab_real_end{};   // lab: true while the real frame's xrEndFrame runs
+    inline static std::atomic<bool> lab_real_end{};inline static std::atomic<int> lab_slot_kind{};   // lab: slot End shows 1 real, 2 generated, 3 a repeat (hole)   // lab: true while the real frame's xrEndFrame runs
     bool spacewarp_thread{true};  // v1420: submit generated frames from their own thread (build/spacewarp-no-thread: the v1419 path)
     bool wrist_watch_force{};  // v1442: dev command `watch on|off` (sims: the watch held in view, its cluster composed every frame)
     // v1440 (user: "SteamVR - can we fix it?"; the user's v1438 SteamVR session: 17 % of generated frames late): where the runtime refuses
@@ -4931,7 +4938,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             std::int64_t slept=0,relock=0;
             if(sl_last_end_) {l.unlock();const auto a=cpu_time_ns();sleep_until_(sl_last_end_+T*3/4);const auto b=cpu_time_ns();l.lock();slept=b-a;relock=cpu_time_ns()-b;}
             const auto spaced=cpu_time_ns();   // never two Ends within 3/4 period (one compositor frame): after a late End the next waits a little
-            std::vector<SwQItem> items;XrEnvironmentBlendMode blend=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;std::array<bool,2> release{};XrTime shown=0,rendered=0;
+            std::vector<SwQItem> items;XrEnvironmentBlendMode blend=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;std::array<bool,2> release{};XrTime shown=0,rendered=0;int lab_kind=0;
             const auto late_place=[](std::vector<SwQItem>& v,const std::array<SlotLate,2>& late,double lead) {   // a real frame's views re-placed for `lead` s after its slot
                 bool moved=false;for(auto& it:v) if(it.kind==0) for(UINT e=0;e<2;++e) if(late[e].ok) {it.views[e].pose=slot_late_pose_(late[e],lead);moved=true;}
                 return moved;};
@@ -4940,17 +4947,22 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 if(late_move && late_place(items,sl_pending_.late,static_cast<double>(d-shown)*1e-9)) ++sl_late_moved_;
                 if(observe_shown && sl_pending_.late[0].have) {   // the lab: the world as shown, at the display time it is shown for
                     const auto& k=sl_pending_.late[0];const double lead=late_move?static_cast<double>(d-shown)*1e-9:0.;
-                    SwRigid L;if(k.ok) {const auto share=[](double x,double span) {return span>1e-4?std::clamp(x/span,-2.,2.):0.;};
+                    SwRigid L;if(k.ok) {const auto share=[](double x,double span) {return span>1e-4?std::clamp(x/span,-slot_late_reach,slot_late_reach):0.;};
                         L=sw_turn_split(k.step.power_at(share(k.walk_off+lead,k.walk_span),k.c),k.step.power_at(share(k.turn_off+lead,k.turn_span),k.c),k.c);}
                     observe_shown(d,L*k.O,false);}}
             else if(gq>=0) {const auto& g=sl_gen_[static_cast<std::size_t>(gq)];items=g.items;blend=g.blend;shown=g.slot;}
-            else if(sl_last_on_) {items=sl_last_.items;blend=sl_last_.blend;
-                if(slot_late_move && d>sl_last_.slot+T/2 && late_place(items,sl_last_.late,static_cast<double>(d-sl_last_.slot)*1e-9)) ++sl_hole_moved_;}
+            else if(sl_last_on_) {items=sl_last_.items;blend=sl_last_.blend;lab_kind=sl_last_pool_>=0?5:3;
+                if(slot_late_move && d>sl_last_.slot+T/2) {
+                    bool moved=false;
+                    if(sl_last_pool_<0) moved=late_place(items,sl_last_.late,static_cast<double>(d-sl_last_.slot)*1e-9);
+                    else {const double lead_from=static_cast<double>(sl_last_.slot-sl_last_.base)*1e-9,lead_to=static_cast<double>(d-sl_last_.base)*1e-9;   // its image is placed for its own slot
+                        for(auto& it:items) if(it.kind==0) for(UINT e=0;e<2;++e) if(sl_last_.late[e].ok) {it.views[e].pose=slot_rel_pose_(sl_last_.late[e],lead_from,lead_to,it.views[e].pose);moved=true;}}
+                    if(moved) ++sl_hole_moved_;}}
             if(drop_real) {release=sl_pending_.held;}   // its eyes go back unseen (this End shows the pool's images)
             l.unlock();
             bool began=false;const SwJob none{};const auto t0=cpu_time_ns();
             {std::lock_guard<std::mutex> rt(sw_rt_mutex_);slot_release_overlays_(XR_NULL_HANDLE,false);}   // stage 4: finished overlay images, before the End
-            const XrResult e=queue_begin_end_(f,&items,blend,none,began,release);
+            lab_slot_kind.store(show?1:gq>=0?20+sl_gen_[static_cast<std::size_t>(gq)].m*10+sl_gen_[static_cast<std::size_t>(gq)].pool:lab_kind?lab_kind:6);const XrResult e=queue_begin_end_(f,&items,blend,none,began,release);lab_slot_kind.store(0);
             const auto t1=cpu_time_ns();
             l.lock();sl_last_end_=t1;
             {const std::int64_t st[5]{opened-open,locked-opened,waited-locked,spaced-waited,t1-spaced};if(t1-open>T*9/10) {for(int i=0;i<5;++i) sl_stage_max_[static_cast<std::size_t>(i)]=std::max(sl_stage_max_[static_cast<std::size_t>(i)],st[i]/1000);sl_stage_max_[5]=std::max(sl_stage_max_[5],relock/1000);sl_stage_max_[6]=std::max(sl_stage_max_[6],slept/1000);}}
@@ -4959,13 +4971,13 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             ++sl_c_.slots;++sl_win_slots_;
             if(drop_real) {sl_held_={};sl_pending_on_=false;++sl_real_dropped_;}
             if(!show && gq>=0) {   // the generated frame for this slot
-                auto& g=sl_gen_[static_cast<std::size_t>(gq)];sl_last_.items=g.items;sl_last_.blend=g.blend;sl_last_.slot=g.slot;sl_last_.late={};sl_last_on_=true;sl_last_pool_=gq;g.on=false;++sl_gen_shown_;if(observe_shown && XR_SUCCEEDED(e)) observe_shown(d,g.shown,true);
+                auto& g=sl_gen_[static_cast<std::size_t>(gq)];sl_last_.items=g.items;sl_last_.blend=g.blend;sl_last_.slot=g.slot;sl_last_.late=g.late;sl_last_.base=g.base;sl_last_on_=true;sl_last_pool_=gq;g.on=false;++sl_gen_shown_;if(observe_shown && XR_SUCCEEDED(e)) observe_shown(d,g.shown,true);
                 for(auto& o:sl_gen_) if(o.on && o.slot<=d+T/2) {o.on=false;++sl_gen_dropped_;}
             }
             if(show) {
                 sl_held_={};sl_last_pool_=-1;
                 for(auto& o:sl_gen_) if(o.on && o.slot<=shown+T/2) {o.on=false;++sl_gen_dropped_;}
-                if(sl_pending_on_ && sl_pending_.slot==shown) {sl_last_=std::move(sl_pending_);sl_last_on_=true;sl_pending_on_=false;}
+                if(sl_pending_on_ && sl_pending_.slot==shown) {sl_pending_.base=sl_pending_.slot;sl_last_=std::move(sl_pending_);sl_last_on_=true;sl_pending_on_=false;}
                 ++sl_c_.real_shown;if(shown>d-T/2) ++sl_c_.on_time;else ++sl_c_.late;
                 if(XR_SUCCEEDED(e)) {sw_last_real_display_=d;if(observe_real && rendered) observe_real(rendered,d);}
             } else if(gq>=0) {} else {++sl_c_.holes;const auto missed_before=sl_missed_;if(sl_pending_on_ && sl_pending_.slot<=d+T/2) {++sl_missed_;++sl_win_missed_;} else for(const auto& g:sl_guess_) if(g.slot>sl_posted_slot_+T/2 && g.slot>d-T/2 && g.slot<=d+T/2) {++sl_missed_;++sl_win_missed_;break;}
@@ -5061,6 +5073,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             gen_fmt_=format_;
             std::vector<SwQItem> real;if(!copy_layers_(end,real)) return;
             const auto play=sw_play_;const auto off=sw_hand_off_;bool kept=false;
+            std::array<SlotLate,2> late{};{std::lock_guard<std::mutex> l(sw_job_mutex_);if(sl_pending_on_ && sl_pending_.slot==slot) late=sl_pending_.late;}   // the real frame's lines
             for(int i=n-1;i>=0;--i) {   // the far slots first as side passes, the nearest last as the pass's normal run (its history swap takes the kept images: a side pass after it finds none)
                 const bool first=i==0;
                 const int q=slot_schedule::free_pool(busy.data(),sl_pools_);if(q<0) {++sl_c_.pool_skips;continue;}
@@ -5070,7 +5083,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 sw_slot_pool_=-1;sw_slot_keep_prev_=false;
                 if(first) kept=true;else {sw_play_=play;sw_hand_off_=off;}   // side passes change nothing the next pass starts from
                 if(!(sw_extra_ok_>>m&1u)) {++sl_gen_failed_;continue;}
-                SlotGen g;g.slot=gs[i];g.shown=sw_extra_shown_[static_cast<std::size_t>(m)];g.blend=end.environmentBlendMode;g.items=real;
+                SlotGen g;g.slot=gs[i];g.shown=sw_extra_shown_[static_cast<std::size_t>(m)];g.blend=end.environmentBlendMode;g.items=real;g.late=late;g.base=slot;g.m=m;g.pool=q;
                 for(auto& it:g.items) if(it.kind==0) {it.views=sw_extra_views_[static_cast<std::size_t>(m)];break;}   // the real projection's header with the generated views (pool chains)
                 g.copy=own_device_active_?own_.last_copy_value():0;g.ready=g.copy?0:cpu_time_ns();   // the lab: a generated pass costs no modelled GPU time (lab_slot_done_ns is the real frame's queue)
                 if(g.copy && sl_stamps_) sl_stamps_->watch(g.copy);
