@@ -33,3 +33,20 @@ maybe the guard) vs 0x0100001f (static compound, 2 instances) lacks its children
 spheres 0x255f/0x2560); destroyBodies' last argument only selects island bookkeeping. v1684/v1685 crashes are the same
 class (collision-step input changed between count and use). Mod grab log shows no mod write to the guard. Decisive test:
 chokes with `build/no-hand-body`; then a live read of the guard body's filter/shape/flags across choke entry.
+
+## Headset v1689 (2026-12-08 19:15) and v1690
+User: smoother overall, choke did not crash (hand bodies were ON), but image and hands tremble, some bad frames.
+- Skipped refreshes 9.6 % -> 5.3 %. End call by kind (status end_by_kind): real 3.3 ms mean, 36 % over T/2; generated 3.9 ms,
+  28 % over T/2; a repeat (no new image) 0.7 ms. SteamVR does GPU work per NEW image inside xrEndFrame, which waits behind the game
+  on the GPU. Probe (RX 9070 XT): a small own-device copy behind game work p50 2 ms, p90 8.5 ms at any priority; +7 cuts the worst
+  case 37 -> 10 ms. Absolute priorities are refused without privilege.
+- Prediction horizon (display time - locate, xr-frame-timing): p50 118 ms (v1657 flow 120, v1659 pinned 87). Frames finish only
+  ~1-6 ms before their slot, so most of it is inherent (Steam Link ~50 ms + two engine frames + GPU lag 15 ms + guard). Steam Link's
+  reprojection corrects head rotation only: head-position and controller prediction noise reach the image (suspect for the shake).
+- Holes 9.6 %: 293 game stalls (no Present for > 1.5 slots), 198 reserved frames late.
+- v1690: in-headset A/B of the delivery (hold both stick clicks 1 s; pulses = variant + 1): 0 as configured, 1 layer pose = render
+  pose (no stage 6 / late / hole moves), 2 = 1 + no generated frames, 3 the pinned pacer. Also `d2vr slots variant N` in
+  vr-command.txt. Status slots.delivery_ab and slots.pred_drift {head_mm, head_deg, hand_mm, gap_ms, horizon_ms: [p50,p90]} =
+  how far the runtime's prediction for one display time moves in one frame. Own device GPU priority +7 (no-own-gpu-priority).
+- Open research: a D3D12 session with a high-priority queue (SteamVR's End work on a queue we choose) via tmp tool endcost.cpp;
+  needs the headset connected (SteamVR said XR_ERROR_FORM_FACTOR_UNAVAILABLE when idle).

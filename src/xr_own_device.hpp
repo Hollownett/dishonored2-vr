@@ -63,6 +63,7 @@ public:
             if(FAILED(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,flags,&level,1,D3D11_SDK_VERSION,&own_,nullptr,&own_ctx_)))
                 return fail("cannot create the own device");
             if(FAILED(own_.As(&own5_)) || FAILED(own_ctx_.As(&own_ctx4_))) return fail("own device has no D3D11.4 fences");
+            if(gpu_priority) {Com<IDXGIDevice> od;if(SUCCEEDED(own_.As(&od))) {od->SetGPUThreadPriority(7);INT got=0;od->GetGPUThreadPriority(&got);gpu_priority_set_=got;}}   // v1690: its few copies and the runtime's End work ahead of the game's (RX 9070 XT probe: worst wait 37 -> 10 ms)
             Com<ID3D11Multithread> protection;
             if(FAILED(own_ctx_.As(&protection)) || !protection) return fail("own device has no multithread protection");
             protection->SetMultithreadProtected(TRUE);
@@ -72,6 +73,8 @@ public:
             why_.clear();return true;
         } catch(...) {return fail("exception");}
     }
+    inline static bool gpu_priority=true;   // v1690 (build/no-own-gpu-priority: off)
+    int gpu_priority_set() const noexcept {return gpu_priority_set_;}
     explicit operator bool() const noexcept {return static_cast<bool>(own_);}
     ID3D11Device* device() const noexcept {return own_.Get();}
     const std::string& why() const noexcept {return why_;}
@@ -215,6 +218,7 @@ private:
     Com<ID3D11Device> own_;Com<ID3D11Device5> own5_;Com<ID3D11DeviceContext> own_ctx_;Com<ID3D11DeviceContext4> own_ctx4_;
     Com<ID3D11Fence> game_fence_,game_fence_on_own_,own_fence_,own_fence_on_game_;
     std::uint64_t game_value_{},own_value_{};
+    int gpu_priority_set_{};
     struct Pending {Com<ID3D11Texture2D> runtime,game_on_own;std::uint64_t a{},b{};};
     // The pumper: queues each copy the moment the game device's fence passes it (an event on the fence, not a poll), at high priority
     void pumper_loop_() noexcept {

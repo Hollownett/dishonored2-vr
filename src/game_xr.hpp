@@ -2183,6 +2183,7 @@ private:
         controller_input.x=button(FirstButton,0);controller_input.a=button(FirstButton,1);
         controller_input.y=button(SecondButton,0);controller_input.b=button(SecondButton,1);
         controller_input.left_click=button(StickClick,0);controller_input.right_click=button(StickClick,1);
+        delivery_chord_(controller_input.left_click && controller_input.right_click);   // v1690 delivery A/B
         controller_input.menu=button(Menu,0);controller_input.active=active_input_hands!=0;
         {   // Touch never marks a hand active and never throws: an absent, inactive or failing action reads false.
             auto touch=[&](UINT action,UINT side) {
@@ -2603,7 +2604,7 @@ public:
     std::string own_device_json_() const {
         std::ostringstream o;
         o<<"{\"on\":"<<(own_device_active_?"true":"false")<<",\"why\":\""<<json_text(own_device_why_)<<"\",\"copies\":"<<own_.copies()
-         <<",\"failures\":"<<own_.failures()<<",\"chains\":"<<own_.chains()<<",\"lazy\":"<<(own_.lazy()?"true":"false")<<",\"lazy_copies\":"<<own_.lazy_copies()<<",\"timing_stalls\":"<<runtime_timing_stalls
+         <<",\"failures\":"<<own_.failures()<<",\"chains\":"<<own_.chains()<<",\"lazy\":"<<(own_.lazy()?"true":"false")<<",\"lazy_copies\":"<<own_.lazy_copies()<<",\"gpu_priority\":"<<own_.gpu_priority_set()<<",\"timing_stalls\":"<<runtime_timing_stalls
          <<",\"timing_stall_frames\":"<<runtime_timing_stall_frames<<",\"timing_recoveries\":"<<runtime_timing_recoveries
          <<",\"frames\":"<<own_frames_ended_<<",\"strikes\":"<<own_device_strikes<<",\"blocked\":\""<<json_text(own_device_blocked)<<"\"}";
         return o.str();
@@ -2698,6 +2699,55 @@ public:
     bool steamvr_queue_half{false};   // 2026-12-06 (SV): queue the real frame also at half rate with variable off (knob build/steamvr-queue-half; lab LAB_QUEUE_HALF=1)
     bool sw_flow_{},sw_pinned_{};   // flow pacing active this frame
     std::uint64_t sw_hold_n_{},sw_hold_ns_sum_{},sw_hold_ns_max_{},sw_direct_n_{};   // 2026-12-06 (SV): real frames that waited >=0.5 ms in the collect/hold (count, sum, max), and the ones that did not (direct)
+    // v1690 delivery A/B (in the headset: both sticks clicked and held 1 s cycles it, haptic pulses = variant + 1; vr-command.txt: slots variant N):
+    // 0 as configured, 1 no pose re-place (layer pose = render pose: replace, late and hole moves off), 2 = 1 + no generated frames (a missing
+    // refresh repeats the last real frame), 3 reserved slots off (the pinned pacer). Status "delivery_ab".
+    int delivery_variant{};std::uint64_t delivery_switches{};bool dv_base_saved_{};bool dv_base_replace_{},dv_base_late_{},dv_base_pacing_{};
+    std::int64_t dv_chord_since_{};bool dv_chord_fired_{};int dv_pulses_left_{};std::int64_t dv_next_pulse_{};
+    bool slot_gen_on{true};
+    // v1690 prediction drift: the head and grips located for a display time, located again one Present later for the SAME display time.
+    // The difference is how much the runtime's prediction moved in one frame (noise of a long horizon shows here as hand / image shake).
+    XrTime pd_display_{};XrPosef pd_head_{};std::array<XrPosef,2> pd_hand_{};std::array<bool,2> pd_hand_ok_{};std::int64_t pd_located_at_{};
+    std::array<std::array<float,512>,4> pd_ring_{};std::uint64_t pd_n_{};std::array<float,512> pd_horizon_{};
+    static float pd_mm_(const XrPosef& a,const XrPosef& b) noexcept {const float x=a.position.x-b.position.x,y=a.position.y-b.position.y,z=a.position.z-b.position.z;return 1000.f*std::sqrt(x*x+y*y+z*z);}
+    static float pd_deg_(const XrPosef& a,const XrPosef& b) noexcept {const float d=std::fabs(a.orientation.x*b.orientation.x+a.orientation.y*b.orientation.y+a.orientation.z*b.orientation.z+a.orientation.w*b.orientation.w);return 2.f*std::acos(std::min(1.f,d))*57.29578f;}
+    void pred_drift_sample_() noexcept {
+        try {
+            if(!views_valid_ && !(located_view_flags_&XR_VIEW_STATE_POSITION_VALID_BIT)) {pd_display_=0;return;}
+            std::array<XrSpaceLocation,2> hand{};std::array<bool,2> hand_ok{};
+            const auto locate_hands=[&](XrTime t) {for(unsigned side=0;side<2;++side) {hand[side]={XR_TYPE_SPACE_LOCATION};
+                hand_ok[side]=hand_spaces_[0][side]!=XR_NULL_HANDLE && XR_SUCCEEDED(xrLocateSpace(hand_spaces_[0][side],local_,t,&hand[side])) && (hand[side].locationFlags&XR_SPACE_LOCATION_POSITION_TRACKED_BIT);}};
+            if(pd_display_ && locate_display_time_-pd_display_<200'000'000) {   // the previous frame's display time, located again now
+                XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};li.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;li.displayTime=pd_display_;li.space=local_;
+                XrViewState vs{XR_TYPE_VIEW_STATE};std::array<XrView,2> v{{{XR_TYPE_VIEW},{XR_TYPE_VIEW}}};uint32_t c{};
+                if(XR_SUCCEEDED(xrLocateViews(session_,&li,&vs,2,&c,v.data())) && c==2) {
+                    const auto i=static_cast<std::size_t>(pd_n_%512);pd_ring_[0][i]=pd_mm_(v[0].pose,pd_head_);pd_ring_[1][i]=pd_deg_(v[0].pose,pd_head_);
+                    locate_hands(pd_display_);float h=-1;for(unsigned side=0;side<2;++side) if(hand_ok[side] && pd_hand_ok_[side]) h=std::max(h,pd_mm_(hand[side].pose,pd_hand_[side]));
+                    pd_ring_[2][i]=h;pd_ring_[3][i]=static_cast<float>(cpu_time_ns()-pd_located_at_)*1e-6f;pd_horizon_[i]=static_cast<float>(pd_display_-pd_located_at_)*1e-6f;++pd_n_;}
+            }
+            pd_display_=locate_display_time_;pd_head_=views_[0].pose;pd_located_at_=locate_cpu_time_;
+            locate_hands(pd_display_);for(unsigned side=0;side<2;++side) {pd_hand_ok_[side]=hand_ok[side];pd_hand_[side]=hand[side].pose;}
+        } catch(...) {}
+    }
+    std::string pred_drift_json_() const {
+        const std::size_t n=static_cast<std::size_t>(std::min<std::uint64_t>(pd_n_,512));if(!n) return "{\"n\":0}";
+        const auto pct=[&](std::size_t k,bool skip_neg) {std::vector<float> v;for(std::size_t i=0;i<n;++i) {const float x=k<4?pd_ring_[k][i]:pd_horizon_[i];if(!skip_neg || x>=0) v.push_back(x);}
+            if(v.empty()) return std::string("[0,0]");std::sort(v.begin(),v.end());char t[64];std::snprintf(t,sizeof t,"[%.2f,%.2f]",v[v.size()/2],v[std::min(v.size()-1,v.size()*9/10)]);return std::string(t);};
+        return "{\"n\":"+std::to_string(pd_n_)+",\"head_mm\":"+pct(0,false)+",\"head_deg\":"+pct(1,false)+",\"hand_mm\":"+pct(2,true)+",\"gap_ms\":"+pct(3,false)+",\"horizon_ms\":"+pct(4,false)+"}";
+    }
+    void set_delivery_variant(int v) noexcept {
+        v=((v%4)+4)%4;
+        if(!dv_base_saved_) {dv_base_saved_=true;dv_base_replace_=slot_replace;dv_base_late_=slot_late_move;dv_base_pacing_=slot_pacing;}
+        slot_replace=v==0?dv_base_replace_:false;slot_late_move=v==0?dv_base_late_:false;slot_gen_on=v<2;slot_pacing=v==3?false:dv_base_pacing_;
+        delivery_variant=v;++delivery_switches;dv_pulses_left_=v+1;dv_next_pulse_=0;
+        try {refresh_log_(("delivery A/B: variant "+std::to_string(v)).c_str());} catch(...) {}
+    }
+    void delivery_chord_(bool both_clicked) noexcept {
+        const auto now=cpu_time_ns();
+        if(both_clicked) {if(!dv_chord_since_) dv_chord_since_=now;if(!dv_chord_fired_ && now-dv_chord_since_>1'000'000'000) {dv_chord_fired_=true;set_delivery_variant(delivery_variant+1);}}
+        else {dv_chord_since_=0;dv_chord_fired_=false;}
+        if(dv_pulses_left_>0 && now>=dv_next_pulse_) {pulse(0,1.f,.08f);pulse(1,1.f,.08f);--dv_pulses_left_;dv_next_pulse_=now+300'000'000;}
+    }
     bool slot_pacing{},slot_replace{true},slot_priority{};   /* slot_priority: knob build/slot-high-priority (v1675 default on: heavy sim real frames 83 -> 65 fps with it and the pace change) */int slot_guard_pct{95},slot_cutoff_pct{50};   // slot_replace (stage 6; knob build/slot-no-replace: off): real frames re-placed to their slot by pose   // 2026-12-08 reserved slots (knobs build/slot-pacing, slot-guard, slot-cutoff)
     inline static std::int64_t (*lab_slot_done_ns)(std::int64_t posted)=nullptr;   // lab: when a real frame posted at `posted` is finished (no own device)
     bool steamvr_queued_real{true};   // 2026-12-05 (step 2): knob build/no-steamvr-queued-real turns it off (dxgi_probe.cpp); the lab sets it directly
@@ -5075,7 +5125,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
              for(int q=0;q<kPools;++q) busy[static_cast<std::size_t>(q)]=sl_gen_[static_cast<std::size_t>(q)].on || sl_last_pool_==q;}
             const bool fast=T>0 && sl_fc_.frame_interval()>0 && sl_fc_.frame_interval()<T*9/10;if(fast && next) ++sl_gen_fast_;   // a game faster than the display: its next frame takes the slot between (sim v1675: 98 % of these passes dropped unseen)
             std::int64_t gs[slot_schedule::kMaxGen]{};const int n=next && T>0 && !fast?slot_schedule::plan(slot,next,T,gs):0;
-            if(!n || !sw_keep_ || !width_ || !height_) {slot_note_play_(slot);return;}   // no pass: its history still gets this frame
+            if(!n || !slot_gen_on || !sw_keep_ || !width_ || !height_) {slot_note_play_(slot);return;}   // no pass: its history still gets this frame
             if(gen_fmt_!=format_) for(auto& w:gen_w_) w={};   // a new format: rebuilt
             for(int q=0;q<sl_pools_;++q) try {rebuild_overlay_chain(gen_chains_[q][0],gen_images_[q][0],gen_w_[q][0],gen_h_[q][0],2*width_,height_,"spacewarp pool "+std::to_string(q));}   /* one chain per pool, the eyes side by side: headset v1682, SteamVR refused the 20th swapchain (-10 LIMIT_REACHED) */
                 catch(const std::exception& e) {sw_fail_what(e.what());sl_pools_=q;break;}   // a runtime that refuses more swapchains: the pools it gave are used, never asked again
@@ -5193,7 +5243,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
          <<",\"free_wait_us\":["<<sl_free_waits_<<','<<sl_free_us_sum_/std::max<std::uint64_t>(1,sl_free_waits_)<<','<<sl_free_us_max_<<"],\"end_us\":["<<sl_end_us_sum_/std::max<std::uint64_t>(1,sl_c_.slots)<<','<<sl_end_us_max_
          <<"],\"end_after_open_us_max\":"<<sl_after_open_us_max_<<",\"guard_ms\":"<<static_cast<double>(sl_fc_.guard(sl_grid_.period))/1e6<<",\"gpu_lag_ms\":"<<static_cast<double>(sl_fc_.gpu_lag())/1e6
-         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"skipped_refreshes\":"<<sl_skips_<<",\"close_ends\":"<<sl_close_ends_<<",\"end_split_us\":["<<(sl_split_n_?sl_pre_us_sum_/sl_split_n_:0)<<','<<(sl_split_n_?sl_call_us_sum_/sl_split_n_:0)<<']'<<",\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"end_by_kind\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_kind_end_[k];t+=(k?",[":"[")+std::to_string(c[0])+","+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]"<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
+         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"skipped_refreshes\":"<<sl_skips_<<",\"close_ends\":"<<sl_close_ends_<<",\"end_split_us\":["<<(sl_split_n_?sl_pre_us_sum_/sl_split_n_:0)<<','<<(sl_split_n_?sl_call_us_sum_/sl_split_n_:0)<<']'<<",\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"delivery_ab\":{\"variant\":"<<delivery_variant<<",\"switches\":"<<delivery_switches<<"},\"pred_drift\":"<<pred_drift_json_()<<",\"end_by_kind\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_kind_end_[k];t+=(k?",[":"[")+std::to_string(c[0])+","+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]"<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
         return o.str();
     }
     // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it
@@ -5734,6 +5784,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         uint32_t count{};checked(xrLocateViews(session_,&locate,&view_state,2,&count,views_.data()),"Locate game XR views");
         located_view_flags_=view_state.viewStateFlags;
         locate_cpu_time_=cpu_time_ns();
+        pred_drift_sample_();   // v1690
         constexpr XrViewStateFlags valid=XR_VIEW_STATE_ORIENTATION_VALID_BIT|XR_VIEW_STATE_POSITION_VALID_BIT;
         views_valid_=count==2 && (view_state.viewStateFlags&valid)==valid;
         last_should_render=frame_.shouldRender!=XR_FALSE;last_views_valid=views_valid_;
