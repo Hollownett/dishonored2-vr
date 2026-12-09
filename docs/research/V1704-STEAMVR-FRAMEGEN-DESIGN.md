@@ -200,3 +200,20 @@ Max-of-8 saves about 1 point of freezes for 10-15 % more generated passes, which
 model. The default stays p90 (`slot_gen_cover_pct`, lab `LAB_COVER_PCT`). About 6-7 % frozen is this approach's floor
 on the v1702 trace. Further gains need the next real frame sooner, or a mid-frame top-up (section 10). The headset
 session decides whether that is needed.
+
+## 12. Strict vs lenient runtime (plan section "General for every runtime"), v1705, 2 runs each
+
+| | frozen strict / lenient | jump p99 strict / lenient | skipped per 1000 strict / lenient |
+|---|---|---|---|
+| 72 Hz | 6.3 / 6.1 % | 2.15 / 2.35 deg | 13.5 / 13 |
+| 90 Hz | 7.2 / 6.8 % | 2.38 / 2.13 deg | 18.5 / 18.5 |
+| 120 Hz | 8.0 / 8.4 % | 1.67 / 1.90 deg | 25 / 20.5 |
+
+- Behaviour is the same within noise. The design does not depend on SteamVR's late-submit rule.
+- Strict costs late Ends (up to about 147 per run at 120 Hz, none on lenient) and some real frames at 120 Hz (138-150
+  vs 165).
+
+Plan items still open:
+- Paths are still chosen by runtime name: the VDXR versus one-thread split in `spacewarp_thread_ready_`. This is
+  untouched because the plan keeps the Virtual Desktop path as it is.
+- No runtime other than SteamVR has been measured.
