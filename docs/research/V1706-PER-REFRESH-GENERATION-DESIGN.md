@@ -153,3 +153,25 @@ The levers, in order:
    the breakdown and cut it.
 2. Skip the retarget pass for a real frame that is on time.
 3. Choose the cadence by the fill rule above. That is D with a correct cost model, instead of a k that climbs.
+
+## v1707: the Virtual Desktop path's rule on SteamVR
+
+Why Virtual Desktop is smooth (code study, Dec 6 sessions at 90 Hz k=2, Virtual Desktop log Dec 8):
+- There the mod makes at most 1 generated pass per real frame, inline after the real Present.
+- It runs no retarget pass except in variable mode, and makes no cross-device copies.
+- The runtime's reprojection covers every other refresh.
+- SteamVR slot mode made up to 11 passes plus a retarget pass per real frame.
+
+v1707:
+- At most 1 generated pass per real frame (`gen_max_per_real`), in the middle of the gap, on slot mode and on D.
+- The retarget pass is opt-in (`build/slot-retarget`).
+- The GPU budget is off by default.
+
+Lab, serial GPU, game CPU 22 ms + GPU 15 ms:
+
+| | real frames, no pass cost | pass 6.8 ms | pass 4 ms | v1705 rule, 6.8 ms |
+|---|---|---|---|---|
+| 120 Hz | 412 | 323 (78 %), frozen 45 % | 355 (86 %), frozen 41 % | about 100 |
+| 90 Hz | 436 | 333 (76 %), frozen 26 % | 368 (84 %), frozen 18 % | |
+
+"Frozen" counts repeats; SteamVR still reprojects head rotation on them.
