@@ -115,7 +115,7 @@ inline std::int64_t present_sleep(const Forecast& f,const Grid& g,std::int64_t n
 }
 
 // Rule 4: the slots between two reservations get generated frames, at most `max_gen` (then the last one shown repeats). Returns the count written.
-constexpr int kMaxGen=7;   // V1704 (lab v1702 trace: 129 of 132 freezes were slots with no generated frame planned; game frames to 90 ms = 8 slots at 90 Hz): 7 = the 8 stores less the shown one. // headset v1680: 30 fps at 120 Hz leaves 3 slots between real frames; v1696 (headset v1695: 'G G G H' = 7 % of gaps, dips to ~25 fps): 5, with the v1694 stores
+constexpr int kMaxGen=11;   // = kPools-1 (game_xr.hpp). // V1704 (lab v1702 trace: 129 of 132 freezes were slots with no generated frame planned; game frames to 90 ms = 8 slots at 90 Hz): 7 = the 8 stores less the shown one. // headset v1680: 30 fps at 120 Hz leaves 3 slots between real frames; v1696 (headset v1695: 'G G G H' = 7 % of gaps, dips to ~25 fps): 5, with the v1694 stores
 inline int plan(std::int64_t slot,std::int64_t next,std::int64_t period,std::int64_t (&out)[kMaxGen],int max_gen=kMaxGen) noexcept {
     if(period<=0 || next<=slot) return 0;
     const std::int64_t between=(next-slot+period/2)/period-1;int n=0;

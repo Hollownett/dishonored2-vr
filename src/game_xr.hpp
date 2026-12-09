@@ -481,7 +481,7 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     // stage 5: a generated frame per planned in-between slot (rule 4), one per pool pair (gen_chains_): busy while posted or while it is the frame last shown
     // (a repeat shows that pool's image again). sw_slot_pool_: the pool the pass draws into; sw_slot_keep_prev_: this pass is the normal run (its history)
     struct SlotGen {XrTime slot{};SwRigid shown{};std::array<SlotLate,2> late{};XrTime base{};int m{},pool{};std::vector<SwQItem> items;XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};std::uint64_t copy{},game_v{};std::int64_t ready{},posted{};bool on{};};
-    static constexpr int kPools=8,kChainPools=4;   // chain pools (no own device / build/slot-gen-chains): one shown (repeated if the next real frame is late) + up to 3 planned; v1694 stores: 8 (no runtime limit)
+    static constexpr int kPools=12,kChainPools=4;   // V1704 step: 12 own stores (no swapchains) so a slow frame at 120 Hz (90 ms = 11 slots) stays covered   // chain pools (no own device / build/slot-gen-chains): one shown (repeated if the next real frame is late) + up to 3 planned; v1694 stores: 8 (no runtime limit)
     std::array<SlotGen,kPools> sl_gen_{};
     // Slot trace (with spacewarp_trace, i.e. the diagnostics switch): slot-trace.csv, one row per reservation (R), finished real frame (F) and
     // display slot (S), times in ms; tools/slot_trace.py classifies every hole (a frame in flight late, or none in flight: a game stall)
