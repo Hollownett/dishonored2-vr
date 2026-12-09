@@ -162,3 +162,21 @@ period) can cover; it is counted (status slots.submit.stall_misses), not learned
 
 Holes and late frames unchanged (72 Hz 2.4-2.5 % / 1.0-1.1 %, 90 Hz 4.0 % / 1.7 %). Reservations at the slot opening
 (cutoff 0) re-tested with the fix: still worse (72 Hz gross 53, real fps -2 to -8 %, no fewer skips): stays dropped.
+
+### Lab truth scoring fixed: "gross" at slow frame rates was the game's own turn latency
+
+At 28+ ms game frames every frame scored gross (120 Hz 33 ms: 1205 of 1205) in every build, SteamVR model on or off. The
+truth check counted a frame gross when its marker was > 7 deg from where it truly is; the lab game's yaw is sampled
+~2.5 of its frames before display (stick-turn latency the mod by design does not remove: it re-places only frames later
+than usual), and that alone grows with frame time: absolute median 2.9 deg (120 Hz 12 ms), 5.4 (72/22), 6.8 (90/28),
+8.1 (120/33). Gross is now scored against the run's usual lag; the absolute lag is reported as "abs med".
+
+| cell (SteamVR model, stalls on) | v1697 abs med / gross / az p99 / real fps | v1699 abs med / gross / az p99 / real fps |
+|---|---|---|
+| 72 Hz 22 ms | -5.67 / 0 / 1.40 / 44.1 | -5.62 / 0 / 1.59 / 44.1 |
+| 90 Hz 16 ms | -4.04 / 1 / 1.33 / 60.0 | -4.19 / 0 / 1.41 / 59.4 |
+| 90 Hz 28 ms (3 repeats each) | 0 / 1.28-1.32 / 34.2-34.5, 18 skips/1000 | 0 / 1.29-1.32 / 34.2-34.5, 16 skips/1000 |
+| 120 Hz 12 ms | -3.21 / 0 / 1.54 / 75.8 | -3.23 / 0 / 1.77 / 75.1 |
+| 120 Hz 33 ms | -8.39 / 0 / 1.04 / 28.9 | -8.54 / 0 / 0.97 / 28.9 |
+
+Send at open adds no latency the eye can see (+0.05 to +0.15 deg = about 1 ms of turn). Placement equal.

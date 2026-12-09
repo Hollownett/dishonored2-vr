@@ -192,9 +192,18 @@ void truth_capture(XrTime d) {
     std::lock_guard<std::mutex> l(hooks);truth_ends.push_back({d,sim::summary.eyes[0].pose,sim::summary.eyes[0].fov,st,d2vr::GameXr::lab_slot_kind.load(),sim::summary.eyes[1].pose,sim::summary.eyes[1].fov,st1});
 }
 // After the run: per shown frame the angular error (az, el, degrees) of its marker against the truth at its display time.
-struct Truth {std::size_t frames{},found{},gross{},bino_gross{};double bino_p99{};double az_p99{},az_jump_p99{},el_p99{};std::array<double,8> mean{},p99{};std::array<std::size_t,8> n{};};
+struct Truth {double abs_med{};std::size_t frames{},found{},gross{},bino_gross{};double bino_p99{};double az_p99{},az_jump_p99{},el_p99{};std::array<double,8> mean{},p99{};std::array<std::size_t,8> n{};};
 Truth truth_report(std::int64_t steam_t0) {
     Truth t;std::vector<std::tuple<XrTime,double,double,int>> e;constexpr double deg=180/3.14159265358979;
+    // v1699: the marker nearest a shown direction (az, el), against the truth at d - lag (lag: the run's usual turn latency, seconds)
+    const auto nearest=[&](double az,double el,XrTime d,double lag,double& bd,double& baz,double& bel) {
+        const double real=static_cast<double>(steam_t0+(d-1'000'000'000)-truth_t0)*1e-9-lag,yaw=turn_rate*real/deg,cs=std::cos(yaw),sn=std::sin(yaw);
+        const double px=truth_far+truth_walk*real,py=truth_far*.4;bd=1e9;baz=0;bel=0;
+        for(int k=0;k<24;++k) {const auto W=truth_marker(k);const double ddx=W.x-px,ddy=W.y-py,lx=cs*ddx+sn*ddy,ly=-sn*ddx+cs*ddy;
+            const double tpx=-ly,tpy=W.z-1.65,tpz=-lx,paz=std::atan2(tpx,-tpz)*deg,pel=std::atan2(tpy,std::hypot(tpx,tpz))*deg;
+            double daz=az-paz;while(daz>180) daz-=360;while(daz<-180) daz+=360;const double dd=std::hypot(daz,el-pel);if(dd<bd) {bd=dd;baz=daz;bel=el-pel;}}
+    };
+    double m_az=0,m_el=0;
     // One eye's shown image: the marker nearest the centre, as a play-space direction, against the truth at d (bd: degrees to the nearest).
     const auto measure=[&](ComPtr<ID3D11Texture2D>& img,const XrPosef& pose,const XrFovf& fov,XrTime d,double& bd,double& baz,double& bel,std::vector<double>& v,unsigned& w,unsigned& h) {
 ComPtr<ID3D11Device> dev;img->GetDevice(&dev);ComPtr<ID3D11DeviceContext> cx;dev->GetImmediateContext(&cx);
@@ -217,27 +226,28 @@ ComPtr<ID3D11Device> dev;img->GetDevice(&dev);ComPtr<ID3D11DeviceContext> cx;dev
         const double ix=q.w*vx+q.y*vz-q.z*vy,iy=q.w*vy+q.z*vx-q.x*vz,iz=q.w*vz+q.x*vy-q.y*vx,iw=-q.x*vx-q.y*vy-q.z*vz;
         const double dx=ix*q.w+iw*-q.x+iy*-q.z-iz*-q.y,dy=iy*q.w+iw*-q.y+iz*-q.x-ix*-q.z,dz=iz*q.w+iw*-q.z+ix*-q.y-iy*-q.x;
         const double az=std::atan2(dx,-dz)*deg,el=std::atan2(dy,std::hypot(dx,dz))*deg;
-        const double real=static_cast<double>(steam_t0+(d-1'000'000'000)-truth_t0)*1e-9,yaw=turn_rate*real/deg,cs=std::cos(yaw),sn=std::sin(yaw);
-        const double px=truth_far+truth_walk*real,py=truth_far*.4;bd=1e9;baz=0;bel=0;
-        for(int k=0;k<24;++k) {const auto W=truth_marker(k);const double ddx=W.x-px,ddy=W.y-py,lx=cs*ddx+sn*ddy,ly=-sn*ddx+cs*ddy;
-            const double tpx=-ly,tpy=W.z-1.65,tpz=-lx,paz=std::atan2(tpx,-tpz)*deg,pel=std::atan2(tpy,std::hypot(tpx,tpz))*deg;
-            double daz=az-paz;while(daz>180) daz-=360;while(daz<-180) daz+=360;const double dd=std::hypot(daz,el-pel);if(dd<bd) {bd=dd;baz=daz;bel=el-pel;}}
+        m_az=az;m_el=el;nearest(az,el,d,0,bd,baz,bel);
         return true;};
-    std::vector<double> bino;std::size_t bino_gross=0;
+    std::vector<double> bino,all_az;std::size_t bino_gross=0;struct Rec {XrTime d;int kind;double az,el;};std::vector<Rec> recs;
     for(auto& f:truth_ends) {
         ++t.frames;std::vector<double> v;unsigned w=0,h=0;double bd=1e9,baz=0,bel=0;
-        const bool ok0=f.img && measure(f.img,f.pose,f.fov,f.d,bd,baz,bel,v,w,h);
+        const bool ok0=f.img && measure(f.img,f.pose,f.fov,f.d,bd,baz,bel,v,w,h);const double az0=m_az,el0=m_el;
         if(f.img1) {std::vector<double> v1;unsigned w1=0,h1=0;double bd1=1e9,baz1=0,bel1=0;
             if(measure(f.img1,f.pose1,f.fov1,f.d,bd1,baz1,bel1,v1,w1,h1) && ok0 && bd1<7 && bd<7) {
                 const double dd=std::hypot(baz1-baz,bel1-bel);bino.push_back(dd);if(dd>1.) {++bino_gross;if(std::getenv("LAB_TRUTH_LIST")) std::printf("   truth EYES kind %d d %.4f s left %+.2f right %+.2f%c",f.kind,static_cast<double>(f.d)*1e-9,baz,baz1,10);}}
             else if(ok0 && std::getenv("LAB_TRUTH_LIST")) std::printf("   truth EYE-MISS kind %d d %.4f s right nearest %.1f%c",f.kind,static_cast<double>(f.d)*1e-9,bd1,10);}
-        if(!ok0) continue;
+        if(!ok0) continue;all_az.push_back(baz);recs.push_back({f.d,f.kind,az0,el0});   /* v1699: every shown frame's absolute error, gross ones too (the game's own turn latency is in it) */
         if(bd>7 && std::getenv("LAB_TRUTH_DUMP")) {static int dumped=0;if(dumped<6) {   // the shown image as a PGM, for a look
             char name[260];std::snprintf(name,sizeof name,"%s/gross-%d-kind%d.pgm",std::getenv("LAB_TRUTH_DUMP"),dumped++,f.kind);
             if(FILE* o=std::fopen(name,"wb")) {std::fprintf(o,"P5 %u %u 255%c",w,h,10);for(const double x:v) std::fputc(static_cast<int>(x),o);std::fclose(o);}}}
-        if(bd>7) {++t.gross;if(std::getenv("LAB_TRUTH_LIST")) std::printf("   truth GROSS kind %d d %.4f s nearest %.1f deg (az %+.1f el %+.1f)%c",f.kind,static_cast<double>(f.d)*1e-9,bd,baz,bel,10);continue;}
-        ++t.found;e.emplace_back(f.d,baz,bel,f.kind);
+        /* v1699: scored after the loop, against the run's usual lag */
     }
+    if(!all_az.empty()) {std::sort(all_az.begin(),all_az.end());t.abs_med=all_az[all_az.size()/2];}
+    // v1699: gross = more than 7 deg off the run's usual lag (the game's own turn latency, ~2.5 of its frames, is not the mod's to remove: at 28+ ms
+    // frames it alone passed 7 deg and every frame counted as gross). The absolute lag is reported as abs med.
+    {const double lag=-t.abs_med/turn_rate;for(const auto& r:recs) {double bd=1e9,baz=0,bel=0;nearest(r.az,r.el,r.d,lag,bd,baz,bel);
+        if(bd>7) {++t.gross;if(std::getenv("LAB_TRUTH_LIST")) std::printf("   truth GROSS kind %d d %.4f s nearest %.1f deg (az %+.1f el %+.1f)%c",r.kind,static_cast<double>(r.d)*1e-9,bd,baz,bel,10);continue;}
+        ++t.found;e.emplace_back(r.d,baz,bel,r.kind);}}
     truth_ends.clear();if(!bino.empty()) {std::sort(bino.begin(),bino.end());t.bino_p99=bino[bino.size()*99/100];t.bino_gross=bino_gross;}
     if(e.size()<30) return t;
     std::vector<double> a;for(const auto& x:e) a.push_back(std::get<1>(x));std::sort(a.begin(),a.end());const double med=a[a.size()/2];
@@ -467,8 +477,8 @@ Result run(const Case& k) {
     d2vr::GameXr::observe_shown=nullptr;d2vr::GameXr::observe_real=nullptr;
     truth_on=false;
     if(std::getenv("LAB_TRUTH")) {const auto t=truth_report(steamvr_t0);
-        std::printf("truth %-16s frames %zu found %zu gross %zu | az err p99 %.2f jump p99 %.2f deg | el p99 %.2f | real %+.2f p99 %.2f (%zu) gen %+.2f p99 %.2f (%zu) repeat %+.2f p99 %.2f (%zu) deg | eyes >1deg %zu p99 %.2f | late Ends %llu%c",
-            k.name,t.frames,t.found,t.gross,t.az_p99,t.az_jump_p99,t.el_p99,t.mean[1],t.p99[1],t.n[1],t.mean[2],t.p99[2],t.n[2],t.mean[3],t.p99[3],t.n[3],t.bino_gross,t.bino_p99,static_cast<unsigned long long>(steamvr_late_ends),10);{auto v=steamvr_end_phase;std::sort(v.begin(),v.end());if(!v.empty()) std::printf("   End after its slot opened (periods): p10 %.2f p50 %.2f p90 %.2f p99 %.2f; late %llu of %zu%c",v[v.size()/10],v[v.size()/2],v[v.size()*9/10],v[v.size()*99/100],static_cast<unsigned long long>(steamvr_late_ends),v.size(),10);}}
+        std::printf("truth %-16s abs med %+.2f frames %zu found %zu gross %zu | az err p99 %.2f jump p99 %.2f deg | el p99 %.2f | real %+.2f p99 %.2f (%zu) gen %+.2f p99 %.2f (%zu) repeat %+.2f p99 %.2f (%zu) deg | eyes >1deg %zu p99 %.2f | late Ends %llu%c",
+            k.name,t.abs_med,t.frames,t.found,t.gross,t.az_p99,t.az_jump_p99,t.el_p99,t.mean[1],t.p99[1],t.n[1],t.mean[2],t.p99[2],t.n[2],t.mean[3],t.p99[3],t.n[3],t.bino_gross,t.bino_p99,static_cast<unsigned long long>(steamvr_late_ends),10);{auto v=steamvr_end_phase;std::sort(v.begin(),v.end());if(!v.empty()) std::printf("   End after its slot opened (periods): p10 %.2f p50 %.2f p90 %.2f p99 %.2f; late %llu of %zu%c",v[v.size()/10],v[v.size()/2],v[v.size()*9/10],v[v.size()*99/100],static_cast<unsigned long long>(steamvr_late_ends),v.size(),10);}}
     return out;
 }
 void print(const Case& k,const Result& r) {
