@@ -98,3 +98,28 @@ labs and collects numbers. Only the main session touches the game, SteamVR, sims
 - VDXR's handling of a late frame is assumed (shown one refresh later), not measured.
 - Whether SteamVR shows the last released or the last acquired image is unverified.
 - Generated frames: VDXR has no per-frame logs to compare. "Perfect" is the user's verdict, which is the bar.
+
+## 7. Step 0 findings (2026-12-09, lab on the replayed v1702 trace, 90 Hz)
+
+- **The lab had not tested the shipped slot path since v1692.** It turned on `slot_replace` (layer-pose shifts) unless
+  `LAB_SLOT_NO_REPLACE` was set. The product has it off unless build/slot-replace exists, and redraws real frames instead.
+  Every slot run since then measured a path the headset did not run. All slot labs must now set `LAB_SLOT_NO_REPLACE=1`.
+- **The lab never runs the own device**, so its generated frames live in 4 chain pools (1 shown + 3 planned) instead of
+  the product's 8 stores (`gen_stores_on_()` needs `own_device_active_`). Its frozen-frame share is an overestimate.
+- **The lag-then-snap mechanism is frozen frames, not only real-frame timing.**
+  - Frames repeated (the previous image shown again while the head turns): 36-45 % of refreshes in the lab.
+  - On the v1702 headset session, slot codes hole 551 + missed 433 = 16.5 % of 5,968 refreshes, plus 250 late real frames.
+  - The image stands still, falls behind the head, and the next real frame snaps it forward.
+  - The status "holes" figure does not count repeats of a generated frame.
+- **Late binding (rules 1+3, `slot_late_bind`)** cut content age p50 from 148 to 127-138 ms and raised shown real fps
+  from 18 to 21. It did not fix the frozen frames or the jump.
+- **Planning generated frames through the p90 interval (`slot_gen_cover`)** changed frozen refreshes only from 356 to 333.
+  In the lab the limit is the pools; on the headset it is unmeasured.
+
+Revised order:
+1. The lab runs the own-device store path.
+2. Frozen frames are counted as such: status and lab, per kind, including runs.
+3. Generation covers every slot until the next real frame arrives (on demand, as on VDXR).
+4. Late binding.
+
+Both switches stay off by default.

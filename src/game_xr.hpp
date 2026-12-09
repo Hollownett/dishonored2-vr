@@ -1325,7 +1325,7 @@ public:
     // image; the panel shows only that band (rows menu_band*width), so no black margins.
     double menu_band=9.0/16.0;
     inline static bool slot_space_from_start=true;
-    inline static bool slot_lazy_copies=true;inline static bool slot_retarget=true;   // v1695 build/slot-no-retarget: real frames as drawn (v1694)
+    inline static bool slot_lazy_copies=true;inline static bool slot_retarget=true;inline static bool slot_late_bind=false;inline static bool slot_gen_cover=false;std::uint64_t sl_gen_covered_{};   /* V1704 design step 1: a finished real frame shows in the first open slot, not held for its reservation */   // v1695 build/slot-no-retarget: real frames as drawn (v1694)
     inline static bool slot_legacy_send=false;   // v1698: knob, the pre-v1698 in-slot wait + spacing sleep
     inline static bool slot_fresh_repeats=true;   // v1697 build/slot-old-repeats: a repeated real frame names its held eye chains again (v1696)
 inline static bool slot_far_first=false;   // v1693 build/slot-far-first: generated passes far slot first (before v1693)   // v1689 (build/slot-eager-copies: off): own-device copies queued once the game's fence passed   // v1688 (lab A/B: LAB_OLD_SPACING)
@@ -5090,7 +5090,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             if(sl_staged_q_>=0 && !sl_gen_[static_cast<std::size_t>(sl_staged_q_)].on) sl_staged_q_=-1;   // v1698 staged store: its slot passed unshown   // its slot is gone: dropped (its image goes back once finished; no End shows it)
             const auto reserved_here=[&] {if(sl_pending_on_) return false;for(const auto& g:sl_guess_) if(g.slot>sl_posted_slot_+T/2 && g.slot>d-T/2 && g.slot<=d+T/2) return true;return false;};
             while(((mine() && !slot_finished_(sl_pending_)) || reserved_here() || (gen_here(false)>=0 && !(mine() && slot_finished_(sl_pending_)))) && cpu_time_ns()<cutoff && sl_mode_ && !sw_quit_) {l.unlock();nap_(std::min<std::int64_t>(250'000,cutoff-cpu_time_ns()));l.lock();}   // fences and clocks never notify: a timed poll (a cv wait_for rounds to the system timer, up to 15.6 ms)
-            bool show=mine() && slot_finished_(sl_pending_);int gq=gen_here(true);
+            bool show=(mine() || (slot_late_bind && sl_pending_on_)) && slot_finished_(sl_pending_);int gq=gen_here(true);
             if(!show && gq<0 && slot_open_send() && sl_last_on_ && sl_last_pool_>=0 && sl_staged_q_>=0 && sl_gen_[static_cast<std::size_t>(sl_staged_q_)].on && sl_gen_[static_cast<std::size_t>(sl_staged_q_)].slot==sl_staged_slot_) gq=sl_staged_q_;   // v1698 staged store: gen_out_ now shows the staged frame, so a hole shows it (a slot early) rather than the older generated frame
             bool drop_real=false;if(show && gq>=0 && sl_pending_.slot<=d-T/2) {show=false;drop_real=true;}   // a late real frame against the frame generated for this slot: the newer one
             const auto waited=cpu_time_ns();
@@ -5195,7 +5195,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             for(const auto& g:sl_guess_) if(g.present && g.slot>snapped-T/2 && g.slot<=snapped+T/2) {booked=true;sl_depth_=static_cast<int>(std::clamp<std::uint64_t>(present_count_-g.present,1,4));break;}
             // kept only when slot pacing booked it (headset/lab 2026-12-08: the first frames after a menu were located by the old pacer, several periods
             // ahead; keeping their time booked them 58 ms out and the next Present waited for them): anything else shows at the first slot it can make
-            if(booked && snapped>sl_posted_slot_+T/2 && snapped>=reach-2*T && snapped<=reach+8*T) slot=snapped;}   // how many Presents a located frame takes to come back (the game: 2)   // kept: a late frame shows a slot late, never earlier
+            if(booked && !slot_late_bind && snapped>sl_posted_slot_+T/2 && snapped>=reach-2*T && snapped<=reach+8*T) slot=snapped;}   /* late bind: the first slot it can make at its Present (reach), redrawn for it */   // how many Presents a located frame takes to come back (the game: 2)   // kept: a late frame shows a slot late, never earlier
         const bool unres=!slot;if(!slot) {slot=reach;++sl_unreserved_;}
         sl_trace_("R",start,reach,slot,sl_fc_.frame_interval(),unres?1:0);
         const auto z=slot_schedule::present_sleep(sl_fc_,sl_grid_,now,slot);
@@ -5247,6 +5247,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             {std::lock_guard<std::mutex> l(sw_job_mutex_);T=sl_grid_.period;
              for(const auto& g:sl_guess_) if(g.slot>slot+T/2 && (!next || g.slot<next)) next=g.slot;
              if(!next && T>0) {const auto iv=sl_fc_.frame_interval();if(iv>T*5/4) next=slot+std::clamp<std::int64_t>((iv+T/2)/T,2,slot_schedule::kMaxGen+1)*T;++sl_gen_guessed_;}   // the next frame not reserved yet (located after this pass): its slot from the forecast interval
+             if(slot_gen_cover && T>0 && sl_fc_.interval.size()>=4) {const auto iv=sl_fc_.interval.pct(90);const XrTime cover=slot+std::clamp<std::int64_t>((iv+T-1)/T,1,slot_schedule::kMaxGen+1)*T;if(cover>next) {next=cover;++sl_gen_covered_;}}   /* V1704: plan through the slow frames (p90 interval), not the median: past the plan the image froze until the next real frame (lab trace: 45 % of refreshes) */
              for(int q=0;q<kPools;++q) busy[static_cast<std::size_t>(q)]=sl_gen_[static_cast<std::size_t>(q)].on || (gen_stores_on_()?!own_.store_done(gen_store_[static_cast<std::size_t>(q)].copied):sl_last_pool_==q);}
             const bool fast=T>0 && sl_fc_.frame_interval()>0 && sl_fc_.frame_interval()<T*9/10;if(fast && next) ++sl_gen_fast_;   // a game faster than the display: its next frame takes the slot between (sim v1675: 98 % of these passes dropped unseen)
             std::int64_t gs[slot_schedule::kMaxGen]{};const int n=next && T>0 && !fast?slot_schedule::plan(slot,next,T,gs):0;
