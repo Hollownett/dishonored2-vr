@@ -1,0 +1,106 @@
+# v1698 overnight results (2026-12-09)
+
+Plan: V1698-OVERNIGHT-PLAN.md. This file holds what was measured and decided, phase by phase.
+
+## Phase 1: SteamVR's own record (gate: PASSED, skipped frames are the main fault)
+
+Source: artifacts/claude/steamvr-logs-2026-12-09 (Steam Link vrlink_aftm CSV, vrlink_pa JSON). Times in microseconds.
+
+**The deadline rule.** P(frame skipped | submit delay = App Submit - WGP Release), v1697 session (8290 rows, 120 Hz, period 8.33 ms):
+
+| delay | 0-7 ms | 7-8 ms | 8-9 ms | 9-12 ms | >= 12 ms |
+|---|---|---|---|---|---|
+| skipped | 1 of ~5900 | 9 of 488 (2 %) | 381 of 484 (79 %) | 100 % | 100 % |
+
+A submit later than about one refresh period after SteamVR opens the frame (xrWaitFrame returns) is shown a refresh late, and
+the next frame's display time jumps two periods. Same threshold in the v1694 session (22-10-19 CSV).
+
+| fault | v1697 rate | cause |
+|---|---|---|
+| skipped refresh (flag bit 6 = 0x40, with bit 16 in 95 %) | 252 per 1000 frames in play (86 per 1000 over the whole session, menus included) | submit > 1 period after open; JSON: 96 % of DegateSkipped are AppSlow |
+| bits 4+5 (0x30) | 15 per 1000 | very late submit (median 32 ms), 3.5x more often right after a skip |
+| bit 22 (0x400000) | 202 per 1000 | no fault association (skip rate below base) |
+| NotReceived / NotDisplayed (JSON) | 20 / 3.8 per 1000 | network/decoder side; not in the CSV |
+
+Submit delay, v1697: p50 4.2 ms, p90 10.9, p99 30. Before a skip: p50 10.5 ms. Prediction lead (display - open): 55.6 ms.
+
+**No pinned-pacer baseline exists**: Steam's logs keep only the last 10 sessions (2026-12-08 17:42 onward, v1688-v1697);
+nothing older survives anywhere on the PC. The v1692 session where option D (pinned) was tried has no per-frame CSV.
+Phase 3 is judged against v1697 itself and the absolute gate.
+
+## Phase 2: the lab tells SteamVR's truth (gate: PASSED with one stand-in knob)
+
+tests/spacewarp_variable_xr_check.cpp:
+- `LAB_SUBMIT_RULE=x`: an End returning more than x periods after its xrWaitFrame returned is shown a refresh late and the
+  next display time jumps (the Phase 1 rule; x = 1.0). The End's return is taken as SteamVR's "App Submit".
+- `steamvr-metric:` line per `slots` cell: submit delay p50/p90/p99/p99.5/max and skipped refreshes per 1000 Ends (SteamVR's
+  own definition: display step >= 1.5 periods).
+- `LAB_PRE_END_MS=m`: exponential delay (mean m) before the End: a stand-in for time the lab does not produce by itself.
+- `LAB_LEGACY_SEND=1`: the v1697 send thread (for A/B in one binary).
+
+Calibration (v1697 code, `slots 120 33`, LAB_STEAM_COST=1 LAB_STEAM_END_MS=3 LAB_SUBMIT_RULE=1.0):
+
+| LAB_PRE_END_MS | real fps | submit p50/p90/p99 ms | skipped per 1000 |
+|---|---|---|---|
+| 0 | 28.5 | 3.1 / 3.7 / 34.9 | 18 |
+| 2 | 28.3 | 4.8 / 8.5 / 29.7 | 107 |
+| 3 | 27.3 | 5.8 / 11.3 / 34.3 | 230 |
+| headset v1697 | ~30 | 4.2 / 10.9 / 30 | 252 (play window) |
+
+What the stand-in stands for, from the headset v1697 status (xr-live-status.json, read only): mod work between Begin and
+End is 52 us mean, SteamVR's End call 3.5 ms mean for a real frame (53 % over half a refresh), 2.4 ms generated, 1.6 ms
+repeat; in late slots the in-slot wait reached 4.75 ms and the spacing sleep 2.77 ms (late_end_stage_us). The lab's own
+game finishes its frames on forecast, so v1697's in-slot wait and spacing sleep never get long there by themselves.
+
+## Phase 3: the send thread
+
+Built (src/game_xr.hpp, menu Frame delivery A = new, B = v1697; knob build/slot-legacy-send = v1697 everywhere):
+1. **No in-slot wait**: what is finished when xrWaitFrame returns is shown; a later frame goes to a later slot.
+2. **No spacing sleep**: SteamVR's xrWaitFrame paces the thread.
+3. **No fresh repeats** (v1697's copy in front of the End; no measured effect on the headset).
+4. **Staged store**: a generated frame stored in the mod's texture is copied into SteamVR's image before the slot's
+   xrWaitFrame, not between the wait and the End. A frame finished too late for that is copied in the slot as before
+   (counted as a miss), so gen_out_ always ends on the image shown. Not covered by the lab (no own-device stores there).
+5. **Status** slots.submit: submit delay histogram (p50/p99/p99.5/max, over 3 ms), skips per 1000, mean stage times
+   [wait return -> lock, lock -> Begin, Begin -> End call, End call -> return], staged [n, used, miss].
+
+Tried and NOT taken: reservations aimed at the slot opening (grid cutoff 0) instead of the middle. Lab 72 Hz truth
+marker: real and generated frames 8 deg off for seconds at a time during turns (gross 423-520 of 710 frames vs 72-82
+for v1697; reproduced 3x; bisect: the grid alone causes it, the wait and the sleep do not), and real fps -4 %. The same
+8 deg signature appears in v1697 for 0.5 s at slot-mode entry. Cause not found tonight.
+
+### Correction found in review: the in-slot wait is bounded, not removed
+
+Game sim (simulated runtime, own device, slot-walk-turn script, 90 Hz, 1600x1728; saves backed up and restored identical):
+
+| build | real frames shown a slot late | holes | skipped refreshes | staged [n, used, miss] |
+|---|---|---|---|---|
+| v1697 (control) | 0.06 % | 2.50 % | - | - |
+| v1698, no in-slot wait at all | **12.1 %** | 2.50 % | 0 | [4, 4, 2] |
+| v1698, wait bounded by the learned End cost (final) | 0.11 % | 2.31 % | 0 | [0, 0, 0] |
+
+A game faster than the display finishes frames just after their slot opens; with no wait they went a slot late, shown as
+drawn: an old image, the very fault being chased. Final rule (general, nothing tuned to SteamVR): wait in the slot for a
+frame reserved there only while `opening + T - p90(End call cost, last 64) - T/8` has not passed (and never past the old
+mid-slot cutoff). The End cost is learned per runtime: a cheap End leaves most of the slot, SteamVR's ~3.5-6 ms leaves
+1-3 ms. The spacing sleep stays removed. The submit delay is measured as SteamVR counts it: End return minus the
+slot's (learned) opening, so a thread that reached its wait late counts too (the lab rule was corrected the same way).
+
+Lab, final code vs v1697 (LAB_STEAM_COST=1 LAB_STEAM_END_MS=3 LAB_SUBMIT_RULE=1.0; same binary, LAB_LEGACY_SEND=1 = v1697):
+
+| row | v1697 skipped/1000 | v1698 skipped/1000 | v1697 real fps | v1698 real fps | turn p99 deg v1697 / v1698 |
+|---|---|---|---|---|---|
+| 120 Hz 33 ms, pre-End 3 | 235 | 205 | 27.5 | 27.1 | 4.59 / 3.98 |
+| 90 Hz 16 ms, pre-End 3 | 102 | 92 | 50.6 | 49.9 | 2.46 / 2.03 |
+| 120 Hz 12 ms (truth) | 19 | 20 | 74.0 | 74.2 | 3.59 / 2.90 |
+| 72 Hz 22 ms (truth) | 10 | 10 | 43.9 | 43.7 | 0.75 / 1.73 (az p99 0.87 / 0.74; gross 75 / 109) |
+
+**Phase 3 gate: NOT MET in the lab** (skipped < 5 per 1000 and submit p99.5 < 3 ms). In the lab the remaining skips come
+from SteamVR's own End cost and its 2 % End stalls (modelled from headset data), which no send-thread change removes;
+v1698 is 5-15 % better there, never worse on real fps by more than 1.5 %. The lab cannot say how much of the headset's
+10 ms late submit is the mod's wait/sleep (removed or bounded now) and how much is SteamVR's End: the headset status
+`slots.submit.stages_us` = [came late to the wait, wait return -> Begin, Begin -> End call, End call] answers it in the
+next session. Per the plan, nothing else was stacked on top.
+
+Other runtimes: not tested (SteamVR lab model and the simulated runtime only). Virtual Desktop path untouched (slot mode
+is never taken there). Phase 2b (SteamVR null driver) not run: it needed an explicit OK to edit steamvr.vrsettings.

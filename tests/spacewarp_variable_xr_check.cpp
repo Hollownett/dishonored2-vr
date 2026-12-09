@@ -79,6 +79,7 @@ XrResult XRAPI_CALL image_wait_hook(XrSwapchain c,const XrSwapchainImageWaitInfo
 XrResult XRAPI_CALL release_hook(XrSwapchain c,const XrSwapchainImageReleaseInfo* i) {Track t(6);return real_release(c,i);}
 XrResult XRAPI_CALL begin_hook(XrSession s,const XrFrameBeginInfo* i) {Track t(1);steamvr_rules(false);return sim::begin_frame(s,i);}
 void truth_capture(XrTime d);
+std::map<XrTime,std::int64_t> wait_ret_at;std::vector<double> end_sub_ms;std::string steamvr_metric_line;   // LAB_SUBMIT_RULE: wait return per display time; per End: submit delay (ms)
 bool steamvr_last_late=false,steamvr_skip=false;std::uint64_t steamvr_late_ends=0;std::vector<double> steamvr_end_phase;
 std::int64_t steamvr_t0=0;
 XrResult XRAPI_CALL end_hook(XrSession s,const XrFrameEndInfo* i) {
@@ -88,12 +89,19 @@ XrResult XRAPI_CALL end_hook(XrSession s,const XrFrameEndInfo* i) {
     if(steamvr && std::getenv("LAB_STEAM_COST")) {static std::mt19937 rng(5);std::uniform_real_distribution<double> u(0.,1.);double ms;{std::lock_guard<std::mutex> l(hooks);ms=u(rng)<.02?10+50*u(rng):(std::getenv("LAB_STEAM_END_MS")?std::atof(std::getenv("LAB_STEAM_END_MS"))*(.75+.5*u(rng)):1+u(rng));}   // LAB_STEAM_END_MS: the mean (headset v1687: 3.6 ms)
         const auto from=now_ns(),until=from+static_cast<std::int64_t>(ms*1e6);while(now_ns()<until) {if(until-now_ns()>2'000'000) Sleep(1);else YieldProcessor();}
         if(ms>=10) {std::lock_guard<std::mutex> l(hooks);rt_hitches.push_back({from,until});}}
+    // LAB_PRE_END_MS=m: an exponentially distributed delay (mean m ms) before the End, standing in for what the lab lacks (the headset's own-device copies / GPU waits before xrEndFrame)
+    if(steamvr && std::getenv("LAB_PRE_END_MS")) {static std::mt19937 rng(9);std::uniform_real_distribution<double> u(1e-6,1.);double ms;{std::lock_guard<std::mutex> l(hooks);ms=-std::log(u(rng))*std::atof(std::getenv("LAB_PRE_END_MS"));}
+        const auto until=now_ns()+static_cast<std::int64_t>(ms*1e6);while(now_ns()<until) {if(until-now_ns()>2'000'000) Sleep(1);else YieldProcessor();}}
     if(end_block>0) {static std::mt19937 rng(21);std::uniform_real_distribution<double> u(0.,1.);if(u(rng)<end_block) {const auto until=now_ns()+static_cast<std::int64_t>((5+7*u(rng))*1e6);while(now_ns()<until) YieldProcessor();}}
     steamvr_last_late=false;
     if(steamvr && i && steamvr_t0) {const auto per=sim::control.period;const double ph=static_cast<double>(now_ns()-(steamvr_t0+(i->displayTime-1'000'000'000)))/static_cast<double>(per);
         {std::lock_guard<std::mutex> l(hooks);steamvr_end_phase.push_back(ph);}
         if(std::getenv("LAB_DEADLINE") && ph>std::atof(std::getenv("LAB_DEADLINE"))) {steamvr_last_late=true;steamvr_skip=true;++steamvr_late_ends;}}
-    const auto r=sim::end_frame(s,i);if(XR_SUCCEEDED(r) && i && std::getenv("LAB_TRUTH")) truth_capture(i->displayTime+(steamvr_last_late?sim::control.period:0));if(XR_SUCCEEDED(r) && i) {std::lock_guard<std::mutex> l(hooks);ends.push_back({i->displayTime,now_ns()});end_main.push_back(std::this_thread::get_id()==main_thread);end_real.push_back(d2vr::GameXr::lab_real_end.load()?1:0);}return r;}
+    const auto r=sim::end_frame(s,i);
+    // SteamVR's "App Submit" is taken as the xrEndFrame RETURN time (SteamVR's own End cost is inside the delay). submit delay = return - the slot's opening (steamvr_wait's grid; equal to the wait's return unless the caller came late).
+    double sub_ms=-1;if(steamvr && i) {const auto ret=now_ns();std::lock_guard<std::mutex> l(hooks);const auto w=wait_ret_at.find(i->displayTime);if(w!=wait_ret_at.end()) {sub_ms=static_cast<double>(ret-w->second)*1e-6;
+        if(std::getenv("LAB_SUBMIT_RULE") && sub_ms*1e6>std::atof(std::getenv("LAB_SUBMIT_RULE"))*static_cast<double>(sim::control.period)) {steamvr_last_late=true;steamvr_skip=true;++steamvr_late_ends;}}}
+    if(XR_SUCCEEDED(r) && i && std::getenv("LAB_TRUTH")) truth_capture(i->displayTime+(steamvr_last_late?sim::control.period:0));if(XR_SUCCEEDED(r) && i) {std::lock_guard<std::mutex> l(hooks);ends.push_back({i->displayTime,now_ns()});end_sub_ms.push_back(sub_ms);end_main.push_back(std::this_thread::get_id()==main_thread);end_real.push_back(d2vr::GameXr::lab_real_end.load()?1:0);}return r;}
 // LAB_DEADLINE=f (v1688, headset v1687 slot trace: an End completing later than ~47 ms before its display time is shown a refresh later and the
 // next wait skips that refresh, 25 % of Ends): an End completing more than f periods after its slot opened is late.
 constexpr double open_for=.68;std::int64_t steamvr_stall_at=0;std::uint64_t steamvr_late=0;
@@ -116,7 +124,7 @@ XrResult XRAPI_CALL steamvr_wait(XrSession,const XrFrameWaitInfo*,XrFrameState* 
 }
 XrResult XRAPI_CALL wait_hook(XrSession s,const XrFrameWaitInfo* i,XrFrameState* f) {
     Track t(0);
-    if(steamvr) {steamvr_rules(false);const auto from=now_ns();const auto w=steamvr_wait(s,i,f);{std::lock_guard<std::mutex> l(hooks);wait_rets.push_back(now_ns()-(open_off+f->predictedDisplayTime));
+    if(steamvr) {steamvr_rules(false);const auto from=now_ns();const auto w=steamvr_wait(s,i,f);{std::lock_guard<std::mutex> l(hooks);wait_ret_at[f->predictedDisplayTime]=f->predictedDisplayTime-1'000'000'000+steamvr_t0;   /* SteamVR times the submit from when IT opened the frame (WGP release), not from when a late caller's wait returned */if(wait_ret_at.size()>64) wait_ret_at.erase(wait_ret_at.begin());wait_rets.push_back(now_ns()-(open_off+f->predictedDisplayTime));
         if(calls.size()<4000) {calls.push_back({'w',from,f->predictedDisplayTime,std::this_thread::get_id()==main_thread});calls.push_back({'W',now_ns(),f->predictedDisplayTime,std::this_thread::get_id()==main_thread});}}return w;}
     static std::mt19937 rng(3);static std::uniform_real_distribution<double> late(0.,.4);double ms;{std::lock_guard<std::mutex> l(hooks);ms=late(rng);}
     const auto r=sim::wait_frame(s,i,f);if(XR_FAILED(r)) return r;
@@ -261,9 +269,9 @@ Result run(const Case& k) {
     sim::chains.clear();sim::spaces.clear();sim::instantiated=sim::session_created=false;
     if(std::getenv("LAB_GPU_TAIL")) gpu_tail_ms=std::atof(std::getenv("LAB_GPU_TAIL"));gpu_done_at=0;
     sim::configure(device.Get());sim::control.paced=true;sim::control.period=sim::control.advance=period;ends.clear();shown.clear();rt_hitches.clear();open_off=INT64_MAX;
-    steamvr=k.steamvr;end_block=k.end_block;steamvr_t0=0;steamvr_stall_at=0;frame_owner={};owner_violations=ends_close=0;last_end_at=0;end_main.clear();end_real.clear();wait_rets.clear();calls.clear();main_thread=std::this_thread::get_id();
+    steamvr=k.steamvr;end_block=k.end_block;steamvr_t0=0;steamvr_stall_at=0;frame_owner={};owner_violations=ends_close=0;last_end_at=0;end_main.clear();end_real.clear();end_sub_ms.clear();wait_ret_at.clear();steamvr_metric_line.clear();wait_rets.clear();calls.clear();main_thread=std::this_thread::get_id();
     sim::keep_last_released=((k.steamvr && std::getenv("LAB_ONE_THREAD")) || std::getenv("LAB_TRUTH")) && !std::getenv("LAB_SHOW_ACQUIRED");   /* LAB_SHOW_ACQUIRED: a runtime that shows the last ACQUIRED image (SteamVR unverified, 2026-12-08) */   /* truth: a real runtime shows the last RELEASED image */{std::lock_guard<std::mutex> l(ov_mutex);active_calls.clear();overlaps={};}   // step 2: xrEndFrame shows the last released image
-    sim::control.head.position={0,1.65f,0};d2vr::GameXr::slot_space_from_start=std::getenv("LAB_OLD_SPACING")==nullptr;d2vr::GameXr::slot_far_first=std::getenv("LAB_FAR_FIRST")!=nullptr;d2vr::GameXr::slot_retarget=std::getenv("LAB_SLOT_NO_RETARGET")==nullptr;steamvr_late_ends=0;steamvr_skip=false;steamvr_end_phase.clear();
+    sim::control.head.position={0,1.65f,0};d2vr::GameXr::slot_space_from_start=std::getenv("LAB_OLD_SPACING")==nullptr;d2vr::GameXr::slot_far_first=std::getenv("LAB_FAR_FIRST")!=nullptr;d2vr::GameXr::slot_retarget=std::getenv("LAB_SLOT_NO_RETARGET")==nullptr;d2vr::GameXr::slot_legacy_send=std::getenv("LAB_LEGACY_SEND")!=nullptr;   /* v1698: the v1697 send thread (in-slot wait + spacing sleep + fresh repeats) */steamvr_late_ends=0;steamvr_skip=false;steamvr_end_phase.clear();
     // LAB_HEAD=deg: the head yaws +-deg at 0.7 Hz (headset play: the head is never still); the truth check is head-independent (each frame's
     // marker goes through its own submitted pose), so any error it shows is an image drawn for a pose other than the one it is sent with.
     static double head_amp=0;head_amp=std::getenv("LAB_HEAD")?std::atof(std::getenv("LAB_HEAD"))*3.14159265358979/180:0;
@@ -371,7 +379,10 @@ Result run(const Case& k) {
         }
         const double s=static_cast<double>(now_ns()-start)/1e9;std::lock_guard<std::mutex> l(hooks);
         out.real_fps=static_cast<double>(reals)/s;out.generated=xr.spacewarp_generated-g0;out.submitted=xr.spacewarp_submitted-s0;out.claimed=xr.spacewarp_claimed-c0;out.late=xr.spacewarp_late-l0;
-        out.errors=sim::summary.protocol_errors-e0;out.owner_violations=owner_violations;out.ends_close=ends_close;out.ends_close_counted=ends_close-ends_close0;out.failures=xr.spacewarp_failures;out.skip=xr.spacewarp_skip;out.stuck=xr.spacewarp_stuck;{const auto b=xr.spacewarp_brief_json();const auto i=b.find("\"slots\":");if(i!=std::string::npos) {int depth=0;std::size_t z=i+8;for(;z<b.size();++z) {if(b[z]=='{') ++depth;else if(b[z]=='}' && --depth==0) break;}out.slots=b.substr(i+8,z-i-7);}}
+        out.errors=sim::summary.protocol_errors-e0;
+        if(k.steamvr) {std::vector<double> v;std::size_t skipped=0;for(std::size_t j=ends0;j<ends.size() && j<end_sub_ms.size();++j) {if(end_sub_ms[j]>=0) v.push_back(end_sub_ms[j]);if(j>ends0 && ends[j].first-ends[j-1].first>=sim::control.period*3/2) ++skipped;}
+            std::sort(v.begin(),v.end());const auto q=[&](double f) {return v.empty()?0.:v[std::min(v.size()-1,static_cast<std::size_t>(f*static_cast<double>(v.size())))];};const std::size_t n=ends.size()>ends0?ends.size()-ends0:0;
+            char b[300];std::snprintf(b,sizeof b,"steamvr-metric: n %zu submit_ms p50 %.1f p90 %.1f p99 %.1f p995 %.1f max %.1f | skipped_per_k %.0f",n,q(.5),q(.9),q(.99),q(.995),v.empty()?0.:v.back(),n>1?1000.*static_cast<double>(skipped)/static_cast<double>(n-1):0.);steamvr_metric_line=b;}out.owner_violations=owner_violations;out.ends_close=ends_close;out.ends_close_counted=ends_close-ends_close0;out.failures=xr.spacewarp_failures;out.skip=xr.spacewarp_skip;out.stuck=xr.spacewarp_stuck;{const auto b=xr.spacewarp_brief_json();const auto i=b.find("\"slots\":");if(i!=std::string::npos) {int depth=0;std::size_t z=i+8;for(;z<b.size();++z) {if(b[z]=='{') ++depth;else if(b[z]=='}' && --depth==0) break;}out.slots=b.substr(i+8,z-i-7);}}
         for(std::size_t i=0;i<6;++i) out.block[i]=xr.spacewarp_block_hist[i]-block0[i];
         for(std::size_t i=0;i<5;++i) {out.src[i]=xr.spacewarp_slot_src[i]-src0[i];out.q_wait[i]=xr.spacewarp_q_wait_hist[i]-qw0[i];}
         out.q_queued=xr.spacewarp_q_queued-q0;out.q_cancel=xr.spacewarp_q_cancelled-qc0;out.q_press=xr.spacewarp_q_backpressure-qp0;out.q_pdt=xr.spacewarp_q_pdt_miss-qd0;out.q_same=xr.spacewarp_q_same_slot-qs0;
@@ -560,7 +571,7 @@ int lab(int argc,char** argv) {
         const auto num=[](const std::string& j,const char* key) {const auto at=j.find(std::string("\"")+key+"\":");if(at==std::string::npos) return -1.;return std::atof(j.c_str()+at+std::strlen(key)+3);};
         const auto cell=[&](double hz,double ms,double gpu_tail,const char* what) {
             gpu_tail_ms=gpu_tail;Case c;c.name=what;c.steamvr=true;c.always=false;c.hz=hz;c.work=std::max(1.,ms-.4);c.gen=0;c.jitter=.5;c.walk=2;c.deadline=1.;c.seconds=10;c.warm_s=5.5;   /* the mode enters about 4.3 s in; its first 8 real frames, drawn for the old pacer, wait for the display-time line (a one-time entry blip, not steady state) */
-            const auto r=run(c);print(c,r);std::printf("   slots %s%c",r.slots.c_str(),10);safe(c,r);
+            const auto r=run(c);print(c,r);std::printf("   slots %s%c",r.slots.c_str(),10);std::printf("%s%c",steamvr_metric_line.c_str(),10);safe(c,r);
             const std::string n=std::string("slots ")+std::to_string(static_cast<int>(hz))+" Hz "+std::to_string(ms)+" ms "+what+": ";
             const double T=1000./hz,slots=num(r.slots,"slots"),real=num(r.slots,"real"),on_time=num(r.slots,"on_time");
             const double gen_per_real=real>0?num(r.slots,"shown")/real:0;   // generated frames shown per real one ("generated":{.."shown"}; the first "shown" key in slots{})

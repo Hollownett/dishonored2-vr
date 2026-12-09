@@ -60,7 +60,7 @@ inline std::array<VrMenuRow,settings_row_count> vr_menu_rows(const VrSettings& s
         split(s.cutscene_mode_text(),-1,"VR comfort limits camera motion; VR full follows the camera exactly; Theater uses a flat screen."),
         {"Calibrate avatar","Recenter view",-1,"Left: measure shoulders, then arm reach. Right: re-align the view to where you face now."},
         {"Renderer",menu_utf8(VrSettings::renderer_name(s.renderer())),-1,renderer_help},
-        {"Frame delivery",menu_utf8(VrSettings::delivery_name(s.delivery())),-1,"How frames reach the headset, live. A: a repeated frame goes to SteamVR as a fresh image (default). B: v1696, a repeat names the eye images again. C: A without generated frames. D: the pinned pacer. Not saved."},
+        {"Frame delivery",menu_utf8(VrSettings::delivery_name(s.delivery())),-1,"How frames reach the headset, live. A: v1698, each frame sent the moment SteamVR opens its slot (default). B: v1697 as it was. C: A without generated frames. D: the pinned pacer. Not saved."},
         {"Test: unlock all","Back to game menu",-1,"Left: 100 runes for every power, infinite coins and every Black Market item. Right closes this menu."}}};
 }
 
