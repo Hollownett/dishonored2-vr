@@ -2810,7 +2810,7 @@ std::int64_t sw_prev_ret_{};
     std::mutex sw_gt_mutex_;std::atomic<std::uint64_t> gt_ends_{},gt_begins_{},gt_discarded_{},gt_order_errors_{},gt_short_waits_{},gt_ends_close_{},gt_gen_dropped_{};
     std::atomic<std::int64_t> gt_last_end_ns_{};std::atomic<bool> gt_drop_gen_{},gt_logged_{};std::uint64_t gt_short_run_{};std::uint32_t gt_slow_run_{};   /* v1717: consecutive game-thread calls over one period */
     bool gt_enabled_() const noexcept {return steamvr_game_thread_end || delivery_variant==4;}
-    bool gt_active_() const noexcept {return gt_enabled_() && !gt_tripped_.load();}
+    bool gt_active_() const noexcept {return gt_enabled_();}   /* v1718 (user): pure E, no latch; trips are only recorded (tripped/trip_reason) */
     void gt_trip_(const char* why) noexcept {
         if(gt_tripped_.exchange(true)) return;
         gt_trip_reason_.store(why);try {refresh_log_((std::string("steamvr game-thread submit: tripped, back to the frame thread (")+why+")").c_str());} catch(...) {}
