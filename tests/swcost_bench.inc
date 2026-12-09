@@ -56,7 +56,7 @@ int main() {
     std::wprintf(L"adapter: %ls, shader v%d\n",best_desc.Description,SWV);
     ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;
     if(FAILED(D3D11CreateDevice(best.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context))) {std::puts("no device");return 1;}
-    const unsigned W=2016,H=2224;
+    const unsigned W=2268,H=2432;
     const auto tx=[&](unsigned x) {return -1+2*(x+.5)/W;};const auto ty=[&](unsigned y) {return 1-2*(y+.5)/H;};
     // SWCOST_OVERLAP=1: the worst case for the skeleton fill, hand 1 in front of hand 0 on screen (reference files get the suffix -overlap)
     const bool overlap=std::getenv("SWCOST_OVERLAP") && std::getenv("SWCOST_OVERLAP")[0]=='1';
@@ -197,6 +197,7 @@ int main() {
     };
     ident("allon",with(true,true,true,true),vin);
     ident("alloff",with(false,false,false,false),in);
+    {auto q=with(true,true,true,true);q.hand[0].t={.06,0,0};q.hand[1].t={-.04,.04,0};ident("fast",q,vin);}
     profile("stages, all new off",with(false,false,false,false),in);
     profile("stages, all on",with(true,true,true,true),vin);
     {   // the vote switched on with a glass texture that holds no glass texel: what its tile list and Resolve's THROUGH check cost

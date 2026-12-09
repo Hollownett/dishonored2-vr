@@ -130,8 +130,8 @@ public:
 // Tags: pass begin/end, stage begin, a stage group's end (first eye's SpacewarpV2::run marks), copy begin/end (summed per call).
 class SwGenGpuTimer {
 public:
-    enum Tag : unsigned char {pass_begin=0,pass_end,stage_begin,stage0,stage1,stage2,stage3,stage4,copy_begin,copy_end};
-    static constexpr unsigned ring=8,max_ts=40,groups=5;
+    enum Tag : unsigned char {pass_begin=0,pass_end,stage_begin,stage0,stage1,stage2,stage3,stage4,copy_begin,copy_end,overlay_begin,overlay_end};
+    static constexpr unsigned ring=8,max_ts=64,groups=5;
     static const char* group_name(unsigned g) noexcept {static const char* const n[groups]{"inputs_classify_edge","splat","crack_fill","glass_hole_pull_push","resolve"};return n[g<groups?g:0];}
     // the SpacewarpV2::run mark names -> group (the glass vote sits with the hand hole and pull-push: its own group in the plan)
     static Tag tag_of(const char* name) noexcept {
@@ -142,7 +142,7 @@ public:
         if(is("resolve")) return stage4;
         return stage3;
     }
-    slot_schedule::Ring<64> pass_us,stage_us[groups],copy_us;std::uint64_t n{},disjoint{},dropped{};
+    slot_schedule::Ring<64> pass_us,stage_us[groups],copy_us,overlay_us,other_us;std::uint64_t n{},disjoint{},dropped{};
     bool open() const noexcept {return cur_>=0;}
     // false: nothing recorded (already open, or queries unavailable): the caller must not call end()
     bool begin(ID3D11DeviceContext* c) noexcept {
@@ -171,7 +171,7 @@ public:
         const auto ms=[](const slot_schedule::Ring<64>& r,int p) {return static_cast<double>(r.pct(p))/1e3;};
         std::ostringstream o;o<<"{\"n\":"<<n<<",\"pass_ms\":["<<ms(pass_us,50)<<','<<ms(pass_us,90)<<"],\"stages_ms\":{";
         for(unsigned g=0;g<groups;++g) o<<(g?",":"")<<'"'<<group_name(g)<<"\":"<<ms(stage_us[g],50);
-        o<<"},\"copies_ms\":"<<ms(copy_us,50)<<",\"disjoint\":"<<disjoint<<",\"dropped\":"<<dropped<<'}';return o.str();
+        o<<"},\"copies_ms\":"<<ms(copy_us,50)<<",\"overlays_ms\":"<<ms(overlay_us,50)<<",\"other_ms\":"<<ms(other_us,50)<<",\"disjoint\":"<<disjoint<<",\"dropped\":"<<dropped<<'}';return o.str();
     }
 private:
     template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
@@ -201,19 +201,25 @@ private:
             if(!ready) continue;
             r.pending=false;
             const auto us=[&](UINT64 a,UINT64 b) {return b>=a?static_cast<std::int64_t>((b-a)*1000000ull/clock.Frequency):0;};
-            UINT64 begin=0,endt=0,prev=0,cb=0;std::int64_t stage[groups]{},copy=0;bool staged=false;
+            UINT64 begin=0,endt=0,prev=0,cb=0,ob=0;std::int64_t stage[groups]{},copy=0,overlay=0;bool staged=false;
             for(unsigned i=0;i<r.n;++i) {
                 const unsigned t=r.tag[i];
                 if(t==pass_begin) begin=ts[i];else if(t==pass_end) endt=ts[i];else if(t==stage_begin) prev=ts[i];
                 else if(t>=stage0 && t<=stage4) {if(prev) stage[t-stage0]+=us(prev,ts[i]);prev=ts[i];staged=true;}
                 else if(t==copy_begin) cb=ts[i];else if(t==copy_end && cb) {copy+=us(cb,ts[i]);cb=0;}
+                else if(t==overlay_begin) ob=ts[i];else if(t==overlay_end && ob) {overlay+=us(ob,ts[i]);ob=0;}
             }
             if(!staged) continue;   // no pass ran (a skipped call): nothing to time
-            ++n;pass_us.add(us(begin,endt));for(unsigned g=0;g<groups;++g) stage_us[g].add(stage[g]);copy_us.add(copy);
+            ++n;pass_us.add(us(begin,endt));for(unsigned g=0;g<groups;++g) stage_us[g].add(stage[g]);copy_us.add(copy);overlay_us.add(overlay);{std::int64_t o=us(begin,endt)-copy-overlay;for(unsigned g=0;g<groups;++g) o-=stage[g];other_us.add(o>0?o:0);}
         }
     }
 };
 // Scoped copy bracket inside an open SwGenGpuTimer record; a no-op while none is open.
+struct SwGenOverlayScope {
+    SwGenGpuTimer& t;explicit SwGenOverlayScope(SwGenGpuTimer& timer) noexcept : t(timer) {t.stamp(SwGenGpuTimer::overlay_begin);}
+    ~SwGenOverlayScope() {t.stamp(SwGenGpuTimer::overlay_end);}
+    SwGenOverlayScope(const SwGenOverlayScope&)=delete;SwGenOverlayScope& operator=(const SwGenOverlayScope&)=delete;
+};
 struct SwGenCopyScope {
     SwGenGpuTimer& t;explicit SwGenCopyScope(SwGenGpuTimer& timer) noexcept : t(timer) {t.stamp(SwGenGpuTimer::copy_begin);}
     ~SwGenCopyScope() {t.stamp(SwGenGpuTimer::copy_end);}

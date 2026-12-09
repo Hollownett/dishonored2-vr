@@ -4488,7 +4488,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                         if(q.held_glass_vote) for(unsigned side=0;side<2;++side) if((cam.hand_bits&prev.hand_bits)>>side&1u) {const SwRigid dh=prev.S.inverse()*prev.grips[side]*grips_now[side].inverse()*S;if(dh.step()<.15 && dh.angle()<.6) {q.prev_hand[side]=to_pass(dh);q.prev_hand_on[side]=true;}}   // 2026-12-05 (review E3): the drawn-step sanity bound (3660), a glitched grip never reaches PH
                     }
                     const SpacewarpV2Inputs v{in.colour,in.depth,in.motion,rig_mask.Get(),in.width,in.height,glass.Get(),held_side.Get(),prev_colour.Get()};
-                    {const bool stamp=eye==0 && sw_gen_gpu_.open(),flush=slot_gen_flush && sw_slot_pool_>=0;   /* V1710 measurement: stage timestamps of the first eye's run; v1712: a slot pass flushes the game's context at each stage mark, so the runtime's GPU work waits at most one stage */
+                    {const bool stamp=sw_gen_gpu_.open(),flush=slot_gen_flush && sw_slot_pool_>=0;   /* V1710 measurement: stage timestamps of both eyes' runs (summed); v1712: a slot pass flushes the game's context at each stage mark, so the runtime's GPU work waits at most one stage */
                      if(stamp || flush) {sw_mark_ctx_={&sw_gen_gpu_,context_.Get(),stamp,flush};
                         sw_v2_->mark=[](void* c,const char* name) {auto* m=static_cast<GenMarkCtx*>(c);if(m->stamp) m->t->stamp(SwGenGpuTimer::tag_of(name));if(m->flush) m->c->Flush();};sw_v2_->mark_ctx=&sw_mark_ctx_;if(stamp) sw_gen_gpu_.stamp(SwGenGpuTimer::stage_begin);}}
                     const bool v2_ran=sw_v2_->run(context_.Get(),v,q,target_view,width_,height_);sw_v2_->mark=nullptr;sw_v2_->mark_ctx=nullptr;
@@ -4629,7 +4629,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     if(drawn && spacewarp_overlays && !sw_overlays_[eye].empty()) {  // v1432: the real frame's overlays at this frame's pose
                         XrView gv{XR_TYPE_VIEW};gv.pose=sw_to_pose(head*Vimg);gv.fov=image_fov;
                         SwSteps steps;steps.world=O.inverse()*locomotion.inverse()*O;steps.head=head;steps.hand=grip_step;
-                        for(auto& draw:sw_overlays_[eye]) {try {if(draw(target,gv,steps)) ++spacewarp_overlay_draws;} catch(...) {++spacewarp_overlay_failures;}}
+                        {SwGenOverlayScope overlay_scope(sw_gen_gpu_);for(auto& draw:sw_overlays_[eye]) {try {if(draw(target,gv,steps)) ++spacewarp_overlay_draws;} catch(...) {++spacewarp_overlay_failures;}}}
                         if(eye==0 && sw_capture_pending_ && sw_capture_frame_==alternate_frame) {
                             wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-generated-ui",sw_capture_index_);afw_capture_save_(target,n);}
                     }

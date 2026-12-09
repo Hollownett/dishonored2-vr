@@ -289,7 +289,7 @@ private:
     struct Grid {Ptr<ID3D11Texture2D> t;Ptr<ID3D11UnorderedAccessView> u;Ptr<ID3D11ShaderResourceView> s;};
     bool grids_(unsigned w,unsigned h);
     Ptr<ID3D11Device> device_;
-    Ptr<ID3D11ComputeShader> merge_,merge_vote_,classify_,edge_,vote_,clear_,splat_depth_,splat_index_,crack_,coarse_pass_,fill_,hole_,pull0_,pull_,push_;Ptr<ID3D11VertexShader> vs_;Ptr<ID3D11PixelShader> resolve_;
+    Ptr<ID3D11ComputeShader> merge_,merge_vote_,classify_,edge_,vote_,tile_list_,splat_depth_,splat_index_,crack_,coarse_pass_,fill_,hole_,pull0_,pull_,push_;Ptr<ID3D11VertexShader> vs_;Ptr<ID3D11PixelShader> resolve_;
     Ptr<ID3D11Buffer> constants_;Ptr<ID3D11SamplerState> linear_;
     std::array<Grid,2> depth_,index_,word_;Grid merged_,coarse_,tint_;   // tint_ (v1603): RGBA16F per 16x16 tile, rgb the glass's tint, a 1 valid
     
@@ -687,8 +687,8 @@ uint EndClass(int2 p,int2 d) {
     }
     return 0u;
 }
-[numthreads(8,8,1)] void Fill(uint3 id : SV_DispatchThreadID) {
-    const int2 p=int2(id.xy); if(any(p>=int2(grid.xy))) return;
+void FillCell(int2 p) {
+    if(any(p>=int2(grid.xy))) return;
     uint bd=depthIn[p],bi=indexIn[p];
     if(bi==EMPTY) {
         uint fd=0,fi=EMPTY,fr=0; const int s=int(step.x);
@@ -726,6 +726,17 @@ uint EndClass(int2 p,int2 d) {
         if(fi!=EMPTY) {bd=fd;bi=fi|FILLED;}
     }
     depthOut[p]=bd; indexOut[p]=bi;
+}
+// 2026-12-09: Fill only changes EMPTY cells, so it runs over the 16x16 tiles that still hold one after Crack/HandHole (TileList's list; both ping-pong sides agree everywhere else)
+[numthreads(16,16,1)] void FillList(uint3 gtid : SV_GroupThreadID,uint3 gid : SV_GroupID) {
+    const uint tile=voteList.Load(16+gid.x*4),tx=(uint(grid.x)+15u)/16u; FillCell(int2(uint2(tile%tx,tile/tx))*16+int2(gtid.xy));
+}
+groupshared uint tileHole;
+[numthreads(16,16,1)] void TileList(uint3 id : SV_DispatchThreadID,uint gi : SV_GroupIndex,uint3 gid : SV_GroupID) {   // side 1 (Crack's, HandHole's result) -> side 0, and the tiles with an EMPTY cell
+    if(gi==0u) tileHole=0u; GroupMemoryBarrierWithGroupSync();
+    if(all(id.xy<uint2(grid.xy))) {const uint d=depthIn[id.xy],i=indexIn[id.xy]; depthOut[id.xy]=d; indexOut[id.xy]=i; if(i==EMPTY) InterlockedOr(tileHole,1u);}
+    GroupMemoryBarrierWithGroupSync();
+    [branch] if(gi==0u && tileHole!=0u) {uint slot; voteBuf.InterlockedAdd(0,1u,slot); voteBuf.Store(16+slot*4,gid.y*((uint(grid.x)+15u)/16u)+gid.x);}
 }
 )HLSL"
 R"HLSL(  // (split: MSVC caps one string literal at 16 KB)
@@ -1203,7 +1214,7 @@ float4 Resolve(Vertex v) : SV_TARGET {
 inline void SpacewarpV2::warm_cache() noexcept {   // v1602: the constructor's entries and flags (a missing one just compiles in the constructor)
     static std::once_flag once;
     try {std::call_once(once,[] {
-        static const char* const cs[]={"Merge","MergeVote","GlassVote","Pull0","Pull","Push","Classify","Edge","Clear","SplatDepth","SplatIndex","Crack","Coarse","Fill","HandHole"};
+        static const char* const cs[]={"Merge","MergeVote","GlassVote","Pull0","Pull","Push","Classify","Edge","SplatDepth","SplatIndex","Crack","Coarse","FillList","TileList","HandHole"};
         const auto one=[](const char* entry,const char* target) {Ptr<ID3DBlob> blob,errors;(void)shader_cache::compile(shader_source(),"spacewarp_v2",entry,target,D3DCOMPILE_OPTIMIZATION_LEVEL3,&blob,&errors);};
         std::thread r;   // Resolve (~30 s) beside Fill (~55 s): the two long ones in parallel
         try {r=std::thread([&] {SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);one("Resolve","ps_5_0");});} catch(...) {one("Resolve","ps_5_0");}
@@ -1225,7 +1236,7 @@ inline SpacewarpV2::SpacewarpV2(ID3D11Device* device):device_(device) {
         const auto b=compile(entry,"cs_5_0");
         if(FAILED(device_->CreateComputeShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&out))) throw std::runtime_error(std::string("spacewarp v2 CS ")+entry);
     };
-    cs("Merge",merge_);cs("MergeVote",merge_vote_);cs("GlassVote",vote_);cs("Pull0",pull0_);cs("Pull",pull_);cs("Push",push_);cs("Classify",classify_);cs("Edge",edge_);cs("Clear",clear_);cs("SplatDepth",splat_depth_);cs("SplatIndex",splat_index_);cs("Crack",crack_);cs("Coarse",coarse_pass_);cs("Fill",fill_);cs("HandHole",hole_);
+    cs("Merge",merge_);cs("MergeVote",merge_vote_);cs("GlassVote",vote_);cs("Pull0",pull0_);cs("Pull",pull_);cs("Push",push_);cs("Classify",classify_);cs("Edge",edge_);cs("SplatDepth",splat_depth_);cs("SplatIndex",splat_index_);cs("Crack",crack_);cs("Coarse",coarse_pass_);cs("FillList",fill_);cs("TileList",tile_list_);cs("HandHole",hole_);
     {const auto b=compile("FullVS","vs_5_0");if(FAILED(device_->CreateVertexShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&vs_))) throw std::runtime_error("spacewarp v2 VS");}
     {const auto b=compile("Resolve","ps_5_0");if(FAILED(device_->CreatePixelShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&resolve_))) throw std::runtime_error("spacewarp v2 PS");}
     D3D11_BUFFER_DESC cb{};cb.ByteWidth=sizeof(SpacewarpV2Constants);cb.Usage=D3D11_USAGE_DYNAMIC;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;cb.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
@@ -1317,7 +1328,7 @@ inline bool SpacewarpV2::run(ID3D11DeviceContext* c,const SpacewarpV2Inputs& in,
     }
     bind_in(-1);bind_out(0);
     {ID3D11ShaderResourceView* none17[1]{};c->CSSetShaderResources(17,1,none17);ID3D11UnorderedAccessView* u7[1]{coarse_.u.Get()};c->CSSetUnorderedAccessViews(7,1,u7,nullptr);}
-    c->CSSetShader(clear_.Get(),nullptr,0);c->Dispatch(gx,gy,1);if(mark) mark(mark_ctx,"clear");
+    {const UINT zero[4]{},empty[4]{0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu};c->ClearUnorderedAccessViewUint(depth_[0].u.Get(),zero);c->ClearUnorderedAccessViewUint(index_[0].u.Get(),empty);if(mark) mark(mark_ctx,"clear");}   /* the Clear dispatch, as a constant clear */
     c->CSSetShader(splat_depth_.Get(),nullptr,0);c->Dispatch(gx,gy,1);
     c->CSSetShader(splat_index_.Get(),nullptr,0);c->Dispatch(gx,gy,1);
     c->CSSetShader(coarse_pass_.Get(),nullptr,0);c->Dispatch((gx+3)/4,(gy+3)/4,1);if(mark) mark(mark_ctx,"splat");
@@ -1327,10 +1338,17 @@ inline bool SpacewarpV2::run(ID3D11DeviceContext* c,const SpacewarpV2Inputs& in,
     if(int r[4];sw2_hole_rect(k,in.width,in.height,r)) {   // 2026-12-05 HandHole (in place on the post-Crack grid, side 1): only where the two hands' boxes meet (see sw2_hole_rect; the constants already carry the rect origin)
         bind_out(-1);bind_in(-1);bind_out(1);c->CSSetShader(hole_.Get(),nullptr,0);c->Dispatch((r[2]-r[0]+7)/8,(r[3]-r[1]+7)/8,1);bind_out(-1);if(mark) mark(mark_ctx,"hole");++holes;
     }
+    {   /* the tiles still holding an EMPTY cell (side 1 is the grid now): side 0 := side 1, so both sides agree outside the list */
+        const D3D11_BOX b{0,0,0,12,1,1};c->CopySubresourceRegion(vote_buf_.Get(),0,0,0,0,vote_args_.Get(),0,&b);
+        ID3D11ShaderResourceView* no18[1]{};c->CSSetShaderResources(18,1,no18);
+        bind_out(-1);bind_in(1);bind_out(0);ID3D11UnorderedAccessView* u7[1]{vote_u_.Get()},*n7[1]{};c->CSSetUnorderedAccessViews(7,1,u7,nullptr);
+        c->CSSetShader(tile_list_.Get(),nullptr,0);c->Dispatch((in.width+15)/16,(in.height+15)/16,1);c->CSSetUnorderedAccessViews(7,1,n7,nullptr);bind_out(-1);bind_in(-1);
+        c->CSSetShaderResources(18,1,vote_s_.GetAddressOf());if(mark) mark(mark_ctx,"fill list");
+    }
     c->CSSetShader(fill_.Get(),nullptr,0);
     for(std::uint32_t s=1;s<=sw2_fill_max;s*=2) {
         if(!upload(s)) return false;
-        bind_out(-1);bind_in(side);bind_out(1-side);c->Dispatch(gx,gy,1);bind_out(-1);bind_in(-1);side=1-side;
+        bind_out(-1);bind_in(side);bind_out(1-side);c->DispatchIndirect(vote_buf_.Get(),0);bind_out(-1);bind_in(-1);side=1-side;
         if(mark) mark(mark_ctx,s==1?"fill 1":s==2?"fill 2":s==4?"fill 4":s==8?"fill 8":s==16?"fill 16":s==32?"fill 32":"fill 64");
     }
     last_side_=side;
