@@ -180,3 +180,26 @@ than usual), and that alone grows with frame time: absolute median 2.9 deg (120 
 | 120 Hz 33 ms | -8.39 / 0 / 1.04 / 28.9 | -8.54 / 0 / 0.97 / 28.9 |
 
 Send at open adds no latency the eye can see (+0.05 to +0.15 deg = about 1 ms of turn). Placement equal.
+
+## v1700: SteamVR's 3/4-period End spacing restored (v1698 and v1699 broke it)
+
+v1698 dropped the whole spacing sleep. The lab's protocol check (SteamVR rule, from v1453 breaking the session and the
+2026-11-21 headset session with 5,186 refused views: never two End calls within 3/4 period) failed in every cell: 43-70
+pairs per 10 s run, v1697 4. Cause: the bounded in-slot wait can make an End late in its slot, and the next slot's End
+then goes out at the next opening. Missed earlier because the runs were read through field filters that dropped FAIL
+lines. v1700 keeps the 3/4-period minimum from the last End call in send-at-open mode (v1697's extra T/4 after the last
+completion stays v1697-only); the counted-run check passes in every cell. The "every End within 0.9 T of its opening"
+check fails at random in both builds (repeats flip it), pre-existing.
+
+| cell (stalls on) | v1697 skips/1000 / real fps / az p99 | v1700 skips/1000 / real fps / az p99 |
+|---|---|---|
+| 72 Hz 22 ms | 13 / 44.2 / 1.52 | 11 / 44.0 / 1.52 |
+| 90 Hz 16 ms | 20 / 59.7 / 1.38 | 17 / 59.6 / 1.41 |
+| 120 Hz 12 ms | 23 / 75.9 / 1.45 | 19 / 75.5 / 1.74 |
+| 120 Hz 33 ms, 3 ms pre-End | 238 / 27.0 / 3.24 | 207 / 27.0 / 1.44 |
+
+Status adds slots.end_by_overlays: per kind (real, generated, repeat) [Ends with no overlay image released, their mean
+End us, Ends with one or more, their mean]: does SteamVR's End cost follow the images released (headset v1697: real 3.5,
+generated 2.4, repeat 1.6 ms)? For the next headset session.
+
+Do not use the v1698 or v1699 packages; v1700 replaces them.
