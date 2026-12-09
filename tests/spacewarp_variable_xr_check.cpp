@@ -380,7 +380,7 @@ Result run(const Case& k) {
                 }
             }
             {static const double gen_ms=std::getenv("LAB_GEN_MS")?std::atof(std::getenv("LAB_GEN_MS")):0;static std::uint64_t pp=0;   /* LAB_GEN_MS: one GPU queue; each generated pass the Present queued behind the real frame costs this much and delays the next real frame (the wait below) */
-                if(gen_ms>0 && std::getenv("LAB_SLOTS") && gpu_tail_ms>0) {const auto pn=xr.spacewarp_generated+xr.spacewarp_retargeted;const auto d=pn-pp;pp=pn;if(d>0) {slot_gpu_done=std::max<std::int64_t>(slot_gpu_done.load(),now_ns())+static_cast<std::int64_t>(gen_ms*1e6*static_cast<double>(d));if(counting) gm_total+=gen_ms*static_cast<double>(d);}}
+                if(gen_ms>0 && std::getenv("LAB_SLOTS") && gpu_tail_ms>0) {const auto pn=xr.spacewarp_extra_frames;   /* one per posted slot pass (spacewarp_generated undercounts them) */const auto d=pn-pp;pp=pn;if(d>0) {slot_gpu_done=std::max<std::int64_t>(slot_gpu_done.load(),now_ns())+static_cast<std::int64_t>(gen_ms*1e6*static_cast<double>(d));if(counting) gm_total+=gen_ms*static_cast<double>(d);}}
                 if(gen_ms>0 && counting) {gm_delay+=std::max(0.,static_cast<double>(slot_gpu_done.load()-now_ns())*1e-6);++gm_n;}}
             if(std::getenv("LAB_SLOTS") && gpu_tail_ms>0) while(now_ns()<slot_gpu_done.load()) YieldProcessor();   // one frame in flight (gpu_queue_limit's fence)
             const auto p0=now_ns();gpu_done_at=std::max<std::int64_t>(p0+static_cast<std::int64_t>(gpu_tail_ms*1e6),ours_anchor_ms>0?ours_done_at.load():0);const bool lab_menu=std::getenv("LAB_MENU") && (now_ns()-t0)%2'000'000'000>1'600'000'000;   /* a menu (the wheel) 0.4 s in every 2 s: slot mode leaves and comes back (headset v1683: the leave held the Present > 250 ms) */
@@ -403,7 +403,7 @@ Result run(const Case& k) {
         const double s=static_cast<double>(now_ns()-start)/1e9;std::lock_guard<std::mutex> l(hooks);
         out.real_fps=static_cast<double>(reals)/s;out.generated=xr.spacewarp_generated-g0;out.submitted=xr.spacewarp_submitted-s0;out.claimed=xr.spacewarp_claimed-c0;out.late=xr.spacewarp_late-l0;
         out.errors=sim::summary.protocol_errors-e0;
-        if(std::getenv("LAB_GEN_MS")) std::printf("   gpu_model: gen_ms %s total_gen_gpu_ms %.0f mean_real_gpu_done_delay_ms %.2f real_fps %.1f%c",std::getenv("LAB_GEN_MS"),gm_total,gm_n?gm_delay/static_cast<double>(gm_n):0.,out.real_fps,10);
+        if(std::getenv("LAB_GEN_MS")) std::printf("   gpu_model: gen_ms %s total_gen_gpu_ms %.0f mean_real_gpu_done_delay_ms %.2f real_fps %.1f passes_per_real %.2f%c",std::getenv("LAB_GEN_MS"),gm_total,gm_n?gm_delay/static_cast<double>(gm_n):0.,out.real_fps,gm_total/std::atof(std::getenv("LAB_GEN_MS"))/std::max<double>(1,static_cast<double>(reals)),10);
         if(std::getenv("LAB_OWN_DEVICE")) {const auto b=xr.spacewarp_brief_json();const auto i=b.find("\"own_device\"");std::printf("   %s%c",i==std::string::npos?"own_device ?":b.substr(i,160).c_str(),10);}
         if(k.steamvr) {std::vector<double> v;std::size_t skipped=0;for(std::size_t j=ends0;j<ends.size() && j<end_sub_ms.size();++j) {if(end_sub_ms[j]>=0) v.push_back(end_sub_ms[j]);if(j>ends0 && ends[j].first-ends[j-1].first>=sim::control.period*3/2) ++skipped;}
             std::sort(v.begin(),v.end());const auto q=[&](double f) {return v.empty()?0.:v[std::min(v.size()-1,static_cast<std::size_t>(f*static_cast<double>(v.size())))];};const std::size_t n=ends.size()>ends0?ends.size()-ends0:0;
