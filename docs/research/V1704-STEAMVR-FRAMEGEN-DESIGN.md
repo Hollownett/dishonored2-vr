@@ -1,0 +1,100 @@
+# SteamVR frame generation at Virtual Desktop quality: design (2026-12-09)
+
+Goal (user): on SteamVR the mod's frame generation runs as well as it already runs on Virtual Desktop's runtime (VDXR).
+Inputs: the code (feat/slot-pacing, v1703), the headset sessions of 2026-12-09 (V1698-RESULTS.md), and an independent
+read-only review by Fable 5.2. This replaces patching one symptom per session with one model of the problem.
+
+## 1. Why VDXR works and SteamVR does not
+
+| | VDXR path (works) | SteamVR reserved slots (v1698-v1702) |
+|---|---|---|
+| Frame calls | A waiting thread only calls xrWaitFrame; the game's render thread calls Begin/End at its next safe point (game_xr.hpp:395-401, 4607-4623). | One frame thread makes every call, on the mod's own D3D11 device (4621); the game's images are copied across. |
+| When a real frame gets its display slot | When it is finished: the Present takes the slot the waiting thread has open, or the next one. The display time is the runtime's real answer. | When its poses are located, about two frames (~40 ms) before it exists: `reserve()` forecasts the finish time plus a guard (slot_schedule.hpp:106). |
+| Placement | Every real frame is redrawn for the moment it is actually shown (`retarget_real_`, 6666). | Redrawn for the reserved slot (a forecast), or shown as drawn (default since v1692). |
+| Game rate | Free. | Free. |
+
+Real frames land on uneven refreshes in both. VDXR hides the uneven rhythm because each frame is redrawn for its true
+display time. SteamVR's slots cannot hide it: the time they redraw for is a guess made 40 ms early, and the guess misses
+by whole refreshes. Too pessimistic, and a finished frame waits (lag). Too optimistic, and it is shown late, then the
+next on-time frame jumps ahead (snap). Headset v1702, 70 s at 90 Hz: 13 % of real frames late, 16 % holes, real frames
+1-6+ refreshes apart. Tuning the guard only trades lag for lateness (guard 85 vs 97: late 0.08 -> 3.3 %, holes the same).
+**The fault is binding the slot early. It is design, not tuning.**
+
+## 2. What SteamVR really forbids (fixed constraints)
+
+- All frame calls from one thread for the session's life (two threads broke the session in v1453). So: one frame
+  thread, the own device, copies and fences, and a budget of about 16-19 swapchains.
+- An End later than about one refresh after the slot opens skips a refresh. End itself costs 2.5-4.7 ms, and 2 % of Ends
+  stall 10-60 ms (SteamVR's, not ours).
+- predictedDisplayPeriod is a throttle value, not the refresh (use RefreshClock / pacer_.base).
+
+Not forbidden: deciding a frame's slot late. The frame thread always knows the slot it has open (it returned from
+xrWaitFrame and has not yet ended it) and the grid after it. So at the moment a frame finishes, its display time can be
+known to within one refresh, from facts rather than a forecast. That is what VDXR does with two threads, and it does not
+need two threads.
+
+## 3. The design: late-bound slots (VDXR semantics on one thread)
+
+1. **Bind at finish, not at locate.** When the game's Present has a finished frame, the frame takes the earliest slot
+   whose deadline it can still make. That is the open slot if the copy and End fit before about one refresh after its
+   opening, else the next slot on the grid. The forecast shrinks from ~40 ms (two frame intervals plus GPU lag plus
+   guard) to a few ms (copy and End cost, measured per session). No reservation, no guard.
+2. **Redraw every real frame for its bound slot** with `retarget_real_`, as VDXR does. Poses located earlier are an
+   estimate; the redraw moves the world along the turn/walk lines and the hands by their own step to the bound display
+   time. This is the step that makes uneven rhythm invisible on VDXR.
+3. **A finished frame is never held back** (drop v1690's "in its slot or later, never earlier").
+4. **Generated frames fill every slot no real frame took.** They are planned from the last real frame. If a real frame
+   binds to a slot that had a generated frame planned, the real frame wins and the generated one is dropped (VDXR's
+   claim rule).
+5. **The frame thread's job each slot:** wait, then send the newest bound real frame for this slot, else the generated
+   frame for it, else the last image again (a hole). Rules that stay: End spacing of at least 3/4 refresh (v1700), lazy
+   copies (v1689), generated frames in own textures (v1694), RefreshClock (v1683).
+
+What it removes: the reservation forecast, the guard, the missed-slot accounting and its safety net, and the sleep that
+held the game when it ran ahead. Those were all workarounds for binding early.
+
+Risks:
+- The redraw costs about 3.5 ms of GPU per real frame.
+- Hands: v1695 showed that moving the layer moved the hands. The redraw moves hands by their own step, as on VDXR, but
+  this is unverified on SteamVR at its ~118 ms prediction horizon.
+- A wrong bind still costs one refresh. It should be rare, since the bind is made at finish time.
+
+## 4. Order of work, each step gated in the lab before the next
+
+**Step 0: make the lab honest (no product code).** Every slot change passed the lab and failed the headset, because
+the lab's game finishes frames exactly on time. Two changes:
+- Drive the lab game's frame times from recorded headset traces (xr-frame-timing.csv of v1700/v1702), with GPU-lag
+  jitter.
+- Add the missing metric: content age at display (display time minus the content's time). Report p50, p99, and the
+  frame-to-frame age step p99, which is the lag-then-snap measured directly.
+
+Gate: on the replayed traces, v1702 slots must reproduce the headset (about 13 % late, large age steps) and pinned must
+stay flat. If it does not, the lab is not fit to judge this and the work stops there.
+
+**Step 1: late binding (rules 1, 3, 4)** behind a delivery option (menu A). Gate on the replayed traces:
+- age step p99 under half a refresh;
+- under 2 % of real frames late;
+- turn p99 (truth marker) no worse than pinned;
+- real fps at least 0.95 of free-running;
+- no new failures in the lab's protocol checks.
+
+**Step 2: redraw every bound real frame (rule 2).** Same gate plus hands (hand marker).
+
+**Step 3: headset A/B** against pinned (menu D, the default until A beats it).
+
+**Model split:** Opus writes the specs and reviews. Sonnet implements each step from a written spec. Haiku runs the
+labs and collects numbers. Only the main session touches the game, SteamVR, sims and build knobs.
+
+## 5. Alternatives, ranked below the design
+
+- **Pinned with uneven fixed patterns** (2,3,2,3 for 36 fps at 90 Hz; 1,2 for 60 fps). Lowest risk, but still a cap on
+  the game. The fallback if step 1 fails its gate. It fixes v1700's 45 -> 30 fps cliff.
+- **Generating at the deadline on the own device.** Needs a full snapshot of the inputs and relies on undocumented GPU
+  preemption. Only if late binding leaves holes.
+- **A D3D12 session with a high-priority queue** to cut SteamVR's End cost. Side research; needs the headset.
+
+## 6. Open facts to settle
+
+- VDXR's handling of a late frame is assumed (shown one refresh later), not measured.
+- Whether SteamVR shows the last released or the last acquired image is unverified.
+- Generated frames: VDXR has no per-frame logs to compare. "Perfect" is the user's verdict, which is the bar.
