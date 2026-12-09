@@ -58,6 +58,7 @@ std::atomic<std::int64_t> gpu_done_at{0};double gpu_tail_ms=0;
 double ours_anchor_ms=0;std::atomic<std::int64_t> ours_done_at{0};d2vr::GameXr* lab_xr=nullptr;
 std::int64_t lab_ours_done() {if(!lab_xr) return 0;const auto t=lab_xr->sw_prev_ret_+static_cast<std::int64_t>(std::max(lab_xr->pacer().k,1)-1)*lab_xr->pacer().base+static_cast<std::int64_t>(ours_anchor_ms*1e6);ours_done_at=t;return t;}
 bool lab_gpu_done() {return now_ns()>=gpu_done_at.load();}
+double gm_total=0,gm_delay=0;std::uint64_t gm_n=0;   // LAB_GEN_MS report
 std::atomic<std::int64_t> slot_gpu_done{0};std::atomic<std::int64_t> lab_period_ns{11'111'111};   // slots rows: the last real frame's GPU done (a serial GPU queue; the game waits for it before its next Present: one frame in flight)
 void wait_gpu() {if(d2vr::GameXr::lab_real_end.load()) while(!lab_gpu_done()) YieldProcessor();}
 // 2026-12-05 (step 2): which runtime calls overlap in time on different threads (SteamVR runs only; the v1421/v1583 invariant: the frame thread is idle
@@ -378,6 +379,9 @@ Result run(const Case& k) {
                     xr.record_rendered_camera(eye,c,frame);xr.stale_eye_depth(eye,eye?dr.Get():dl.Get(),size,size,frame);
                 }
             }
+            {static const double gen_ms=std::getenv("LAB_GEN_MS")?std::atof(std::getenv("LAB_GEN_MS")):0;static std::uint64_t pp=0;   /* LAB_GEN_MS: one GPU queue; each generated pass the Present queued behind the real frame costs this much and delays the next real frame (the wait below) */
+                if(gen_ms>0 && std::getenv("LAB_SLOTS") && gpu_tail_ms>0) {const auto pn=xr.spacewarp_generated+xr.spacewarp_retargeted;const auto d=pn-pp;pp=pn;if(d>0) {slot_gpu_done=std::max<std::int64_t>(slot_gpu_done.load(),now_ns())+static_cast<std::int64_t>(gen_ms*1e6*static_cast<double>(d));if(counting) gm_total+=gen_ms*static_cast<double>(d);}}
+                if(gen_ms>0 && counting) {gm_delay+=std::max(0.,static_cast<double>(slot_gpu_done.load()-now_ns())*1e-6);++gm_n;}}
             if(std::getenv("LAB_SLOTS") && gpu_tail_ms>0) while(now_ns()<slot_gpu_done.load()) YieldProcessor();   // one frame in flight (gpu_queue_limit's fence)
             const auto p0=now_ns();gpu_done_at=std::max<std::int64_t>(p0+static_cast<std::int64_t>(gpu_tail_ms*1e6),ours_anchor_ms>0?ours_done_at.load():0);const bool lab_menu=std::getenv("LAB_MENU") && (now_ns()-t0)%2'000'000'000>1'600'000'000;   /* a menu (the wheel) 0.4 s in every 2 s: slot mode leaves and comes back (headset v1683: the leave held the Present > 250 ms) */
             xr.present(left.Get(),right.Get(),1.6f,1.6f,!lab_menu,authored,true);++reals;if(ours_anchor_ms>0) lab_ours_done();   /* the anchor holds with or without the second mark */
@@ -391,7 +395,7 @@ Result run(const Case& k) {
             if(!counting && (k.warm_s>0?frame>=120 && now_ns()-t0>=static_cast<std::int64_t>(k.warm_s*1e9):frame>=(k.always?300u:900u))) {  // auto leaves half rate 5 s after a lock
                 require(warm_generated>0,"the warm-up generated frames");
                 std::lock_guard<std::mutex> l(hooks);
-                counting=true;truth_on=std::getenv("LAB_TRUTH")!=nullptr;ends_close0=ends_close;pin_changes0=xr.pacer().pin_changes;if(!k.steamvr) open_off=INT64_MAX;if(k.steamvr && k.stalls) steamvr_stall_at=now_ns()+1'000'000'000;start=now_ns();reals=0;ends0=ends.size();g0=xr.spacewarp_generated;s0=xr.spacewarp_submitted;c0=xr.spacewarp_claimed;l0=xr.spacewarp_late;e0=sim::summary.protocol_errors;
+                counting=true;truth_on=std::getenv("LAB_TRUTH")!=nullptr;ends_close0=ends_close;pin_changes0=xr.pacer().pin_changes;if(!k.steamvr) open_off=INT64_MAX;if(k.steamvr && k.stalls) steamvr_stall_at=now_ns()+1'000'000'000;gm_total=gm_delay=0;gm_n=0;start=now_ns();reals=0;ends0=ends.size();g0=xr.spacewarp_generated;s0=xr.spacewarp_submitted;c0=xr.spacewarp_claimed;l0=xr.spacewarp_late;e0=sim::summary.protocol_errors;
                 real_rd.clear();xr.sw_hold_n_=xr.sw_hold_ns_sum_=xr.sw_hold_ns_max_=xr.sw_direct_n_=0;block0=xr.spacewarp_block_hist;src0=xr.spacewarp_slot_src;qw0=xr.spacewarp_q_wait_hist;q0=xr.spacewarp_q_queued;qc0=xr.spacewarp_q_cancelled;qp0=xr.spacewarp_q_backpressure;qd0=xr.spacewarp_q_pdt_miss;qs0=xr.spacewarp_q_same_slot;pass0=xr.spacewarp_generated+xr.spacewarp_retargeted;
                 {std::lock_guard<std::mutex> ol(ov_mutex);overlaps={};}
             }
@@ -399,6 +403,7 @@ Result run(const Case& k) {
         const double s=static_cast<double>(now_ns()-start)/1e9;std::lock_guard<std::mutex> l(hooks);
         out.real_fps=static_cast<double>(reals)/s;out.generated=xr.spacewarp_generated-g0;out.submitted=xr.spacewarp_submitted-s0;out.claimed=xr.spacewarp_claimed-c0;out.late=xr.spacewarp_late-l0;
         out.errors=sim::summary.protocol_errors-e0;
+        if(std::getenv("LAB_GEN_MS")) std::printf("   gpu_model: gen_ms %s total_gen_gpu_ms %.0f mean_real_gpu_done_delay_ms %.2f real_fps %.1f%c",std::getenv("LAB_GEN_MS"),gm_total,gm_n?gm_delay/static_cast<double>(gm_n):0.,out.real_fps,10);
         if(std::getenv("LAB_OWN_DEVICE")) {const auto b=xr.spacewarp_brief_json();const auto i=b.find("\"own_device\"");std::printf("   %s%c",i==std::string::npos?"own_device ?":b.substr(i,160).c_str(),10);}
         if(k.steamvr) {std::vector<double> v;std::size_t skipped=0;for(std::size_t j=ends0;j<ends.size() && j<end_sub_ms.size();++j) {if(end_sub_ms[j]>=0) v.push_back(end_sub_ms[j]);if(j>ends0 && ends[j].first-ends[j-1].first>=sim::control.period*3/2) ++skipped;}
             std::sort(v.begin(),v.end());const auto q=[&](double f) {return v.empty()?0.:v[std::min(v.size()-1,static_cast<std::size_t>(f*static_cast<double>(v.size())))];};const std::size_t n=ends.size()>ends0?ends.size()-ends0:0;

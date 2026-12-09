@@ -62,3 +62,22 @@
 3. Per-refresh generation, one slot ahead. Gate: frozen share, jump p99 and real fps against v1705 and D under the
    contention model.
 4. Headset A/B against D. Then delete batch planning and the pinned pacer.
+
+## Stage 0 result: lab contention model (LAB_GEN_MS, opt-in)
+
+Each queued pass adds LAB_GEN_MS of GPU time ahead of the next real frame. The game is modelled with a fixed 22 ms of
+work and LAB_GPU_TAIL 12 or 18 ms, 1 run each:
+
+| | real fps unset / 3.5 ms | gpu_lag unset / 3.5 ms |
+|---|---|---|
+| 90 Hz, tail 12 | 43.2 / 37.8 | 2.3 / 3.7 |
+| 120 Hz, tail 12 | 38.7 / 35.8 | 5.4 / 4.1 |
+| 120 Hz, tail 18 | 39.0 / 35.4 | 4.1 / 4.9 |
+
+- A pass cost removes 7-12 % of real fps.
+- The model does not reproduce the headset collapse: GPU lag stays under 5 ms against the headset's 49 ms, and fps
+  does not swing. The lab's one-frame-in-flight gate bounds it.
+- The batched-generation hypothesis is therefore not confirmed. The headset swings (11-51 fps) may have another cause:
+  the GPU queue depth, the room, or the own-device copies.
+- The design's stage order stands, but stage 0 now needs the real figure from the headset: a GPU timestamp span around
+  the generated passes and the game's own GPU frame time in the status file.
