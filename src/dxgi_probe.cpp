@@ -311,7 +311,7 @@ struct CpuSpan {
 static UINT64 xr_timing_samples{},present_timing_samples{};
 static UINT64 xr_timing_rotations{};
 static std::atomic<int> temporal_live_mode{2};
-static constexpr const char* xr_timing_header="present,start_cpu_ns,end_cpu_ns,engine_cpu_gap_ns,previous_desktop_present_ns,pre_xr_cpu_ns,wait_cpu_ns,begin_cpu_ns,locate_input_cpu_ns,transfer_cpu_ns,submit_cpu_ns,display_time_ns,display_period_ns,rendered_display_left_ns,rendered_display_right_ns,rendered_locate_left_cpu_ns,rendered_locate_right_cpu_ns,state,epoch,should_render,submitted,tracked_pair,gameplay,authored_camera,settings,width,height,sync_interval,present_flags,smaa_enabled,capture_readback,temporal_aa,render_fraction_permille,desktop_sync_interval,fsr_render_left_width,fsr_render_left_height,fsr_render_right_width,fsr_render_right_height,fsr_gpu_left_ns,fsr_gpu_right_ns,fsr_gpu_left_samples,fsr_gpu_right_samples,fsr_cpu_left_ns,fsr_cpu_right_ns,fsr_upscaled,fsr_failures,native_gpu_frames,native_gpu_lists,native_gpu_sequence,native_gpu_list_sum_ns,native_gpu_elapsed_ns,native_gpu_last_lists,native_gpu_dropped_lists,native_gpu_epoch,taa_viewport_left_width,taa_viewport_left_height,taa_viewport_right_width,taa_viewport_right_height\n";
+static constexpr const char* xr_timing_header="present,start_cpu_ns,end_cpu_ns,engine_cpu_gap_ns,previous_desktop_present_ns,pre_xr_cpu_ns,wait_cpu_ns,begin_cpu_ns,locate_input_cpu_ns,transfer_cpu_ns,submit_cpu_ns,display_time_ns,display_period_ns,rendered_display_left_ns,rendered_display_right_ns,rendered_locate_left_cpu_ns,rendered_locate_right_cpu_ns,state,epoch,should_render,submitted,tracked_pair,gameplay,authored_camera,settings,width,height,sync_interval,present_flags,smaa_enabled,capture_readback,temporal_aa,render_fraction_permille,desktop_sync_interval,fsr_render_left_width,fsr_render_left_height,fsr_render_right_width,fsr_render_right_height,fsr_gpu_left_ns,fsr_gpu_right_ns,fsr_gpu_left_samples,fsr_gpu_right_samples,fsr_cpu_left_ns,fsr_cpu_right_ns,fsr_upscaled,fsr_failures,native_gpu_frames,native_gpu_lists,native_gpu_sequence,native_gpu_list_sum_ns,native_gpu_elapsed_ns,native_gpu_last_lists,native_gpu_dropped_lists,native_gpu_epoch,taa_viewport_left_width,taa_viewport_left_height,taa_viewport_right_width,taa_viewport_right_height,vram_usage_mb,vram_budget_mb\n";
 static std::atomic<std::int64_t> previous_present_end_ns{},previous_desktop_present_ns{};
 
 static ResizeBuffersFn original_resize{};
@@ -429,6 +429,22 @@ d2vr::VramState vram_snapshot(ID3D11Device* device) noexcept {
             out={info.CurrentUsage,info.Budget,info.Budget!=0};
     } catch(...) {}
     return out;
+}
+/* Cached VRAM usage for the frame CSV and live status: refreshed at most every 30 frames by vram_cache_update. */
+static std::atomic<std::uint64_t> vram_cache_usage{0},vram_cache_budget{0},vram_cache_peak{0},vram_cache_over{0};
+static void vram_cache_update(ID3D11Device* device) noexcept {
+    static unsigned tick=0;
+    if(tick++%30!=0) return;
+    const auto v=vram_snapshot(device);
+    if(!v.valid) return;
+    vram_cache_usage.store(v.usage);vram_cache_budget.store(v.budget);
+    if(v.usage>vram_cache_peak.load()) vram_cache_peak.store(v.usage);
+    if(v.usage>v.budget) vram_cache_over.fetch_add(1);
+}
+static std::string vram_status_json() {
+    const auto mb=[](std::uint64_t b){return b/(1024*1024);};
+    return "{\"usage_mb\":"+std::to_string(mb(vram_cache_usage.load()))+",\"budget_mb\":"+std::to_string(mb(vram_cache_budget.load()))+
+        ",\"peak_usage_mb\":"+std::to_string(mb(vram_cache_peak.load()))+",\"over_budget_frames\":"+std::to_string(vram_cache_over.load())+'}';
 }
 std::string callback_error_snapshot() {
     std::lock_guard<std::mutex> lock(callback_error_mutex);return callback_error;
@@ -15357,7 +15373,7 @@ static std::string frame_split_status_json() {
     adapter_text=frame_split_adapter_json.empty()?std::string("null"):frame_split_adapter_json;
     if(frame_split_trace_on.load()) trace_text=frame_split_trace.drain();}
     if(!trace_text.empty() && frame_split_trace_file.is_open()) {frame_split_trace_file<<trace_text;frame_split_trace_file.flush();}
-    return "{\"adapter\":"+adapter_text+",\"split\":"+snapshot.json()+'}';
+    return "{\"adapter\":"+adapter_text+",\"vram\":"+vram_status_json()+",\"split\":"+snapshot.json()+'}';
 }
 // v993: the ExecuteCommandList replay window (TaaDispatchHook::execute_original), next to ps_state in both status writers.
 static std::string ecl_replay_json() {
@@ -17225,6 +17241,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
     const bool measure_present=capturing.load() && xr_requested && !(flags&DXGI_PRESENT_TEST); // v1046: the previous_* present stamps are always measured; only the CSV record is diagnostics
     const auto discovery_before_ns=logic_discovery_cpu_ns;
     d2vr::FrameTimingRecord frame_timing_record{};
+    vram_cache_update(device_for_log(chain));
     std::int64_t frame_xr_end_ns{},lean_cpu_ns{},grab_control_cpu_ns{},takedown_crouch_cpu_ns{},controls_cpu_ns{},post_xr_housekeeping_cpu_ns{},gpu_hook_maintenance_cpu_ns{};
     std::uint64_t timing_epoch{},timing_present{};bool timing_gameplay=false;
     bool split_pending=false;std::int64_t split_prev_enter_ns=0;std::uint64_t split_gpu_ns=0,split_span_ns=0; // frame split: fed after the desktop Present
@@ -18573,7 +18590,9 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     static_cast<std::int64_t>(taa_viewport_width[0].load()),
                                     static_cast<std::int64_t>(taa_viewport_height[0].load()),
                                     static_cast<std::int64_t>(taa_viewport_width[1].load()),
-                                    static_cast<std::int64_t>(taa_viewport_height[1].load())};
+                                    static_cast<std::int64_t>(taa_viewport_height[1].load()),
+                                    static_cast<std::int64_t>(vram_cache_usage.load()/(1024*1024)),
+                                    static_cast<std::int64_t>(vram_cache_budget.load()/(1024*1024))};
                             }
                             if(!render_world_scene() || !game_xr->tracking_views() ||
                                game_xr->state!=XR_SESSION_STATE_FOCUSED || game_xr->pose_epoch()!=head_pose_epoch)

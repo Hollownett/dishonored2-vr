@@ -8,7 +8,7 @@
 
 namespace d2vr {
 struct FrameTimingRecord {
-    std::array<std::int64_t,58> xr{};
+    std::array<std::int64_t,60> xr{};
     std::array<std::int64_t,18> present{};
     bool has_xr{};
 };
