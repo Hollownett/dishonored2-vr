@@ -103,4 +103,26 @@ v1698 is 5-15 % better there, never worse on real fps by more than 1.5 %. The la
 next session. Per the plan, nothing else was stacked on top.
 
 Other runtimes: not tested (SteamVR lab model and the simulated runtime only). Virtual Desktop path untouched (slot mode
-is never taken there). Phase 2b (SteamVR null driver) not run: it needed an explicit OK to edit steamvr.vrsettings.
+is never taken there). Phase 2b (SteamVR null driver, no headset): attempted, BLOCKED. Running the game on SteamVR without touching the
+machine-wide OpenXR runtime (Virtual Desktop's) needs (1) the null driver forced in Steam\config\steamvr.vrsettings,
+(2) a steam_appid.txt in the game folder so the game can start directly and inherit XR_RUNTIME_JSON, and (3) a
+real-runtime variant of tools/vr_selftest.py (it always passes --simulated-vr). Step (1) was refused by this session's
+permission guard; steamvr.vrsettings is unchanged (sha256 e5a7d036... = the backup in the job folder). Reader: no tool
+needed, `vrcmd --stats/--statsLoop` (SteamVRin\win64) prints the compositor's cumulative frame stats. To run it, the
+user would allow the settings edit (backup + restore) or start SteamVR with the null driver themselves. Note the null
+driver has no Steam Link encoder, whose deadline is where the measured skips happen, so it would test SteamVR's
+compositor pacing only.
+
+## Model split as run
+
+| work | model | result |
+|---|---|---|
+| Problem Flags, per-session tables | Haiku | done (tmp phase1.md); verified by hand: P(skip given delay) |
+| pinned (option D) baseline search | Haiku | none exists (Steam keeps 10 sessions) |
+| lab rule + metric | Sonnet | done, calibrated in 7 attempts; Opus corrected the timing origin (slot opening, not the wait's return) |
+| S1 send at open, S2 staged store | Sonnet | both built first time, reviewed; Opus changed the staged miss to copy in the slot (no empty frame) |
+| bounded in-slot wait (sim regression fix) | Opus | written directly: a 5-line review correction, not a failed Sonnet gate |
+| morning log script | Haiku | tools/steamvr_session_report.py, checked against the hand numbers |
+| lab runs, builds, packaging, sims | Opus (main) | one timing lab at a time; 3 game sims, one each, no loop |
+
+No Sonnet change failed its gate twice, so the hand-over rule was never triggered.
