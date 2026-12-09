@@ -142,3 +142,24 @@ Both switches stay off by default.
 
 Next: generation timing. Make each generated frame finish before its own slot, nearest first, as close to its slot as
 possible: per-slot generation (VDXR's on-demand model) instead of one batch per real frame.
+
+## 9. v1704, verified (corrects section 8 and the v1704 commit message)
+
+My first v1704 lab checks were partly wrong: a baseline build overwrote the new lab exe with the old code. Redone on a
+verified exe, 3 runs each, v1702 trace, product path:
+
+| | old (v1703 + counters) frozen / jump p99 | v1704 |
+|---|---|---|
+| 90 Hz | 20.1 % / 2.32 deg | **9.4 %** / 2.40 deg |
+| 120 Hz | 35.7 % / 2.37 deg | **19.5 %** / 2.21 deg |
+
+- Frozen refreshes are halved: this is real.
+- The jump p99 is unchanged within run-to-run spread. The earlier 2.43 -> 2.00 deg was a single run.
+- Default suite (two full runs of v1704 and one of the old build): each run fails a different one or two rows. The
+  light row failed once and passed alone and in the second full run. No consistent regression.
+- Remaining freezes are mostly slots past the plan: 181 of 220 at 120 Hz, where a 90 ms game frame spans 11 refreshes.
+
+Next: top-up generation, as Fable section 4 step 3. When the frame thread sees a slot coming with no generated frame,
+the render thread makes one pass at a safe point. This needs the last real frame's inputs kept until then. A written
+spec comes first, then Sonnet implements it. The real-frame jump (about 2.3 deg p99) is a separate problem: real frames
+shown after the slot they were redrawn for.
