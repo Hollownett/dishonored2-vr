@@ -264,6 +264,19 @@ ComPtr<ID3D11Device> dev;img->GetDevice(&dev);ComPtr<ID3D11DeviceContext> cx;dev
         const auto kk=static_cast<std::size_t>(std::clamp(kind>=20?2:kind,0,7));t.mean[kk]+=az-med;++t.n[kk];byk[kk].push_back(std::abs(az-med));
         if(i && d-std::get<0>(e[i-1])<period*3/2) jump.push_back(std::abs(az-std::get<1>(e[i-1])));
         if(std::getenv("LAB_TRUTH_ALL") || (std::getenv("LAB_TRUTH_LIST") && std::abs(az-med)>1.5)) std::printf("   truth kind %d d %.4f s az err %+.2f el %+.2f%c",kind,static_cast<double>(d)*1e-9,az-med,elv-emed,10);}
+    if(std::getenv("LAB_TRUTH") && recs.size()>2) {   // v1707 holds: what each slot showed (kind 1 real, 2 generated, 3/5 repeat of a real/generated frame), runs of repeats, late reals
+        std::map<XrTime,double> err;for(std::size_t i=0;i<e.size();++i) err[std::get<0>(e[i])]=std::abs(std::get<1>(e[i])-med);
+        std::vector<XrTime> late;{std::lock_guard<std::mutex> l(hooks);for(const auto& [rd,dp]:real_rd) if(dp-rd>period/2) late.push_back(dp);}std::sort(late.begin(),late.end());
+        const auto is_late=[&](XrTime d) {const auto it=std::lower_bound(late.begin(),late.end(),d-1'000'000);return it!=late.end() && *it<=d+1'000'000;};
+        const double secs=static_cast<double>(recs.back().d-recs.front().d)*1e-9;std::size_t kn[5]{};std::size_t runs[4]{},late_n=0,late_after=0,real_n=0;std::vector<double> perr[3];
+        for(std::size_t i=0;i<recs.size();++i) {const int kd=recs[i].kind,rep=(kd==3||kd==5);++kn[kd==1?0:kd>=20||kd==2?2:rep?3:4];
+            if(kd==1) {++real_n;if(is_late(recs[i].d)) {++late_n;if(i && (recs[i-1].kind==3||recs[i-1].kind==5)) ++late_after;}else ++kn[1];}
+            if(rep && (!i || !(recs[i-1].kind==3||recs[i-1].kind==5))) {std::size_t n=0;while(i+n<recs.size() && (recs[i+n].kind==3||recs[i+n].kind==5)) {const auto it=err.find(recs[i+n].d);if(it!=err.end()) perr[std::min<std::size_t>(n,2)].push_back(it->second);++n;}++runs[std::min<std::size_t>(n,4)-1];}}
+        const auto mean=[](const std::vector<double>& v) {double s=0;for(double x:v) s+=x;return v.empty()?0.:s/static_cast<double>(v.size());};
+        const auto pp=[](std::vector<double> v) {if(v.empty()) return 0.;std::sort(v.begin(),v.end());return v[v.size()*99/100];};
+        std::printf("holds per s: real on time %.1f late %.1f generated %.1f repeat %.1f | runs 1:%.2f 2:%.2f 3:%.2f 4+:%.2f 2+:%.2f /s | late reals %zu, %.0f%% right after a repeat | repeat err mean/p99 deg by run position: 1st %.2f/%.2f (%zu) 2nd %.2f/%.2f (%zu) 3rd+ %.2f/%.2f (%zu) | span %.1f s%c",
+            static_cast<double>(kn[1])/secs,static_cast<double>(late_n)/secs,static_cast<double>(kn[2])/secs,static_cast<double>(kn[3])/secs,runs[0]/secs,runs[1]/secs,runs[2]/secs,runs[3]/secs,(runs[1]+runs[2]+runs[3])/secs,late_n,late_n?100.*static_cast<double>(late_after)/static_cast<double>(late_n):0.,
+            mean(perr[0]),pp(perr[0]),perr[0].size(),mean(perr[1]),pp(perr[1]),perr[1].size(),mean(perr[2]),pp(perr[2]),perr[2].size(),secs,10);}
     const auto p99=[](std::vector<double> v) {if(v.empty()) return 0.;std::sort(v.begin(),v.end());return v[v.size()*99/100];};
     t.az_p99=p99(dev);t.az_jump_p99=p99(jump);t.el_p99=p99(el);for(std::size_t kk=0;kk<8;++kk) {if(t.n[kk]) t.mean[kk]/=static_cast<double>(t.n[kk]);t.p99[kk]=p99(byk[kk]);}
     return t;
