@@ -28,7 +28,7 @@
 using Microsoft::WRL::ComPtr;
 namespace sim=d2vr::simxr;
 namespace {
-constexpr double turn_rate=120;   // degrees a second
+const double turn_rate=std::getenv("LAB_TURN_RATE")?std::atof(std::getenv("LAB_TURN_RATE")):120;   // degrees a second (LAB_TURN_RATE: slower for low-fps traces; markers are 15 deg apart, so ages past 7.5/rate s alias)
 std::int64_t now_ns() {return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 int failures=0;
 void require(bool ok,const std::string& what) {if(!ok) {std::printf("FAIL %s\n",what.c_str());++failures;}}
@@ -192,7 +192,7 @@ void truth_capture(XrTime d) {
     std::lock_guard<std::mutex> l(hooks);truth_ends.push_back({d,sim::summary.eyes[0].pose,sim::summary.eyes[0].fov,st,d2vr::GameXr::lab_slot_kind.load(),sim::summary.eyes[1].pose,sim::summary.eyes[1].fov,st1});
 }
 // After the run: per shown frame the angular error (az, el, degrees) of its marker against the truth at its display time.
-struct Truth {double abs_med{};std::size_t frames{},found{},gross{},bino_gross{};double bino_p99{};double az_p99{},az_jump_p99{},el_p99{};std::array<double,8> mean{},p99{};std::array<std::size_t,8> n{};};
+struct Truth {double abs_med{};std::size_t frames{},found{},gross{},bino_gross{};double bino_p99{};double az_p99{},az_jump_p99{},el_p99{};std::array<double,8> mean{},p99{};std::array<std::size_t,8> n{};double age_p50{},age_p99{},age_step_p99{};};
 Truth truth_report(std::int64_t steam_t0) {
     Truth t;std::vector<std::tuple<XrTime,double,double,int>> e;constexpr double deg=180/3.14159265358979;
     // v1699: the marker nearest a shown direction (az, el), against the truth at d - lag (lag: the run's usual turn latency, seconds)
@@ -242,6 +242,8 @@ ComPtr<ID3D11Device> dev;img->GetDevice(&dev);ComPtr<ID3D11DeviceContext> cx;dev
             if(FILE* o=std::fopen(name,"wb")) {std::fprintf(o,"P5 %u %u 255%c",w,h,10);for(const double x:v) std::fputc(static_cast<int>(x),o);std::fclose(o);}}}
         /* v1699: scored after the loop, against the run's usual lag */
     }
+    if(all_az.size()>1) {std::vector<double> age,st;for(double z:all_az) age.push_back(-z/turn_rate*1000);for(std::size_t i=1;i<age.size();++i) st.push_back(std::fabs(age[i]-age[i-1]));   /* content age (ms) of each shown frame, display order */
+        auto pc=[](std::vector<double> v,double p){std::sort(v.begin(),v.end());return v[static_cast<std::size_t>(p*(v.size()-1))];};t.age_p50=pc(age,.5);t.age_p99=pc(age,.99);t.age_step_p99=pc(st,.99);}
     if(!all_az.empty()) {std::sort(all_az.begin(),all_az.end());t.abs_med=all_az[all_az.size()/2];}
     // v1699: gross = more than 7 deg off the run's usual lag (the game's own turn latency, ~2.5 of its frames, is not the mod's to remove: at 28+ ms
     // frames it alone passed 7 deg and every frame counted as gross). The absolute lag is reported as abs med.
@@ -330,6 +332,10 @@ Result run(const Case& k) {
                 if(resize_spike>0) {w=60;--resize_spike;} else if(resize_t) w+=4;}
             if(k.ramp && counting) {const double t=static_cast<double>(now_ns()-start)*1e-9,f=1-std::abs(2*t/k.seconds-1);w+=12+12*std::clamp(f,0.,1.)-k.work;}   // SV round 3: work 12 -> 24 -> 12 ms over the run
             if(const char* fa=std::getenv("LAB_FAST_AT")) {const double at=std::atof(fa),ts=static_cast<double>(now_ns()-start)*1e-9;if(ts>=at && ts<at+3) w=4;}   /* v1701 (headset v1700): the game outruns the refresh for 3 s (after a load) */
+            if(const char* gt=std::getenv("LAB_GAME_TRACE")) {static std::vector<std::pair<double,double>> tr;static std::vector<double> cum;static bool loaded=false;   /* recorded headset game timing: "interval_ms gpu_lag_ms" per line */
+                if(!loaded) {loaded=true;if(std::FILE* f=std::fopen(gt,"r")) {char ln[256];while(std::fgets(ln,sizeof ln,f)) {double a,b;if(ln[0]!='#' && std::sscanf(ln,"%lf %lf",&a,&b)==2) tr.emplace_back(a,b);}std::fclose(f);}}
+                if(cum.empty()) {double t=0;for(const auto& x:tr) cum.push_back(t+=x.first);}
+                if(!tr.empty()) {const double at=std::fmod(static_cast<double>(now_ns()-start)*1e-6,cum.back());const auto& e=tr[static_cast<std::size_t>(std::upper_bound(cum.begin(),cum.end(),at)-cum.begin())%tr.size()];w=e.first;gpu_tail_ms=std::max(0.,e.second-e.first);}}   /* indexed by elapsed time: a slow replay still sweeps the whole trace */
             if(k.stress && counting) {w=2+26*uni(rng);if(uni(rng)<.01) w=30+90*uni(rng);xr.spacewarp_variable=((now_ns()-start)/1'500'000'000)%2==0;}
             if(k.switching && counting) {   // v1584: the user switches the headset's rate mid-session: 90 -> 72 -> 120 -> 90 Hz, 2 s each
                 static const double rates[4]{90,72,120,90};const auto seg=static_cast<std::size_t>(std::min<std::int64_t>((now_ns()-start)/2'000'000'000,3));
@@ -479,8 +485,8 @@ Result run(const Case& k) {
     d2vr::GameXr::observe_shown=nullptr;d2vr::GameXr::observe_real=nullptr;
     truth_on=false;
     if(std::getenv("LAB_TRUTH")) {const auto t=truth_report(steamvr_t0);
-        std::printf("truth %-16s abs med %+.2f frames %zu found %zu gross %zu | az err p99 %.2f jump p99 %.2f deg | el p99 %.2f | real %+.2f p99 %.2f (%zu) gen %+.2f p99 %.2f (%zu) repeat %+.2f p99 %.2f (%zu) deg | eyes >1deg %zu p99 %.2f | late Ends %llu%c",
-            k.name,t.abs_med,t.frames,t.found,t.gross,t.az_p99,t.az_jump_p99,t.el_p99,t.mean[1],t.p99[1],t.n[1],t.mean[2],t.p99[2],t.n[2],t.mean[3],t.p99[3],t.n[3],t.bino_gross,t.bino_p99,static_cast<unsigned long long>(steamvr_late_ends),10);{auto v=steamvr_end_phase;std::sort(v.begin(),v.end());if(!v.empty()) std::printf("   End after its slot opened (periods): p10 %.2f p50 %.2f p90 %.2f p99 %.2f; late %llu of %zu%c",v[v.size()/10],v[v.size()/2],v[v.size()*9/10],v[v.size()*99/100],static_cast<unsigned long long>(steamvr_late_ends),v.size(),10);}}
+        std::printf("truth %-16s abs med %+.2f | age p50 %.1f p99 %.1f step p99 %.1f ms | frames %zu found %zu gross %zu | az err p99 %.2f jump p99 %.2f deg | el p99 %.2f | real %+.2f p99 %.2f (%zu) gen %+.2f p99 %.2f (%zu) repeat %+.2f p99 %.2f (%zu) deg | eyes >1deg %zu p99 %.2f | late Ends %llu%c",
+            k.name,t.abs_med,t.age_p50,t.age_p99,t.age_step_p99,t.frames,t.found,t.gross,t.az_p99,t.az_jump_p99,t.el_p99,t.mean[1],t.p99[1],t.n[1],t.mean[2],t.p99[2],t.n[2],t.mean[3],t.p99[3],t.n[3],t.bino_gross,t.bino_p99,static_cast<unsigned long long>(steamvr_late_ends),10);{auto v=steamvr_end_phase;std::sort(v.begin(),v.end());if(!v.empty()) std::printf("   End after its slot opened (periods): p10 %.2f p50 %.2f p90 %.2f p99 %.2f; late %llu of %zu%c",v[v.size()/10],v[v.size()/2],v[v.size()*9/10],v[v.size()*99/100],static_cast<unsigned long long>(steamvr_late_ends),v.size(),10);}}
     return out;
 }
 void print(const Case& k,const Result& r) {
