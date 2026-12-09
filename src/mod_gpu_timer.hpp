@@ -10,7 +10,11 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <cstring>
+#include <sstream>
+#include <string>
 #include "frame_split.hpp"
+#include "slot_schedule.hpp"
 
 namespace d2vr {
 class ModGpuTimer {
@@ -120,5 +124,99 @@ public:
     }
     ~ModGpuScope() {if(ticket_) {try {mod_gpu_timer().end(context_,ticket_);} catch(...) {}}}
     ModGpuScope(const ModGpuScope&)=delete;ModGpuScope& operator=(const ModGpuScope&)=delete;
+};
+// Always-on GPU timing of one generated spacewarp pass (generate_spacewarp_), independent of the native-gpu-timing knob. One record per call:
+// its own disjoint query and a timestamp after each marked point, polled with DONOTFLUSH on later calls (never flushes or waits). Measurement only.
+// Tags: pass begin/end, stage begin, a stage group's end (first eye's SpacewarpV2::run marks), copy begin/end (summed per call).
+class SwGenGpuTimer {
+public:
+    enum Tag : unsigned char {pass_begin=0,pass_end,stage_begin,stage0,stage1,stage2,stage3,stage4,copy_begin,copy_end};
+    static constexpr unsigned ring=8,max_ts=40,groups=5;
+    static const char* group_name(unsigned g) noexcept {static const char* const n[groups]{"inputs_classify_edge","splat","crack_fill","glass_hole_pull_push","resolve"};return n[g<groups?g:0];}
+    // the SpacewarpV2::run mark names -> group (the glass vote sits with the hand hole and pull-push: its own group in the plan)
+    static Tag tag_of(const char* name) noexcept {
+        const auto is=[&](const char* p) {return std::strncmp(name,p,std::strlen(p))==0;};
+        if(is("merge") || is("classify") || is("edge")) return stage0;
+        if(is("clear") || is("splat")) return stage1;
+        if(is("crack") || is("fill")) return stage2;
+        if(is("resolve")) return stage4;
+        return stage3;
+    }
+    slot_schedule::Ring<64> pass_us,stage_us[groups],copy_us;std::uint64_t n{},disjoint{},dropped{};
+    bool open() const noexcept {return cur_>=0;}
+    // false: nothing recorded (already open, or queries unavailable): the caller must not call end()
+    bool begin(ID3D11DeviceContext* c) noexcept {
+        if(!c || cur_>=0) return false;
+        try {
+            poll(c);
+            if(context_.Get()!=c && !prepare(c)) return false;
+            for(unsigned i=0;i<ring;++i) if(!rec_[i].pending) {cur_=static_cast<int>(i);break;}
+            if(cur_<0) {++dropped;return false;}
+            auto& r=rec_[static_cast<unsigned>(cur_)];r.n=0;r.bad=false;c->Begin(r.disjoint.Get());
+            stamp(pass_begin);return true;
+        } catch(...) {cur_=-1;return false;}
+    }
+    void stamp(Tag t) noexcept {
+        if(cur_<0) return;
+        auto& r=rec_[static_cast<unsigned>(cur_)];
+        if(r.n>=max_ts) {r.bad=true;return;}
+        context_->End(r.q[r.n].Get());r.tag[r.n]=t;++r.n;
+    }
+    void end() noexcept {
+        if(cur_<0) return;
+        stamp(pass_end);auto& r=rec_[static_cast<unsigned>(cur_)];
+        context_->End(r.disjoint.Get());r.pending=true;cur_=-1;
+    }
+    std::string json() const {
+        const auto ms=[](const slot_schedule::Ring<64>& r,int p) {return static_cast<double>(r.pct(p))/1e3;};
+        std::ostringstream o;o<<"{\"n\":"<<n<<",\"pass_ms\":["<<ms(pass_us,50)<<','<<ms(pass_us,90)<<"],\"stages_ms\":{";
+        for(unsigned g=0;g<groups;++g) o<<(g?",":"")<<'"'<<group_name(g)<<"\":"<<ms(stage_us[g],50);
+        o<<"},\"copies_ms\":"<<ms(copy_us,50)<<",\"disjoint\":"<<disjoint<<",\"dropped\":"<<dropped<<'}';return o.str();
+    }
+private:
+    template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
+    struct Rec {Ptr<ID3D11Query> disjoint;std::array<Ptr<ID3D11Query>,max_ts> q;std::array<unsigned char,max_ts> tag{};unsigned n{};bool pending{},bad{};};
+    std::array<Rec,ring> rec_{};Ptr<ID3D11DeviceContext> context_;int cur_=-1;
+    bool prepare(ID3D11DeviceContext* c) {
+        Ptr<ID3D11Device> device;c->GetDevice(&device);if(!device) return false;
+        for(auto& r:rec_) r={};
+        D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT,0};
+        for(auto& r:rec_) {
+            if(FAILED(device->CreateQuery(&d,&r.disjoint))) {for(auto& x:rec_) x={};return false;}
+            D3D11_QUERY_DESC t{D3D11_QUERY_TIMESTAMP,0};
+            for(auto& q:r.q) if(FAILED(device->CreateQuery(&t,&q))) {for(auto& x:rec_) x={};return false;}
+        }
+        context_=c;return true;
+    }
+    void poll(ID3D11DeviceContext* c) {
+        if(context_.Get()!=c) return;
+        for(auto& r:rec_) if(r.pending) {
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock{};
+            const HRESULT h=c->GetData(r.disjoint.Get(),&clock,sizeof clock,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if(FAILED(h)) {r.pending=false;continue;}
+            if(h!=S_OK) continue;
+            if(clock.Disjoint || !clock.Frequency || r.bad) {r.pending=false;if(clock.Disjoint) ++disjoint;continue;}
+            UINT64 ts[max_ts]{};bool ready=true;
+            for(unsigned i=0;i<r.n && ready;++i) ready=c->GetData(r.q[i].Get(),&ts[i],sizeof(UINT64),D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK;
+            if(!ready) continue;
+            r.pending=false;
+            const auto us=[&](UINT64 a,UINT64 b) {return b>=a?static_cast<std::int64_t>((b-a)*1000000ull/clock.Frequency):0;};
+            UINT64 begin=0,endt=0,prev=0,cb=0;std::int64_t stage[groups]{},copy=0;bool staged=false;
+            for(unsigned i=0;i<r.n;++i) {
+                const unsigned t=r.tag[i];
+                if(t==pass_begin) begin=ts[i];else if(t==pass_end) endt=ts[i];else if(t==stage_begin) prev=ts[i];
+                else if(t>=stage0 && t<=stage4) {if(prev) stage[t-stage0]+=us(prev,ts[i]);prev=ts[i];staged=true;}
+                else if(t==copy_begin) cb=ts[i];else if(t==copy_end && cb) {copy+=us(cb,ts[i]);cb=0;}
+            }
+            if(!staged) continue;   // no pass ran (a skipped call): nothing to time
+            ++n;pass_us.add(us(begin,endt));for(unsigned g=0;g<groups;++g) stage_us[g].add(stage[g]);copy_us.add(copy);
+        }
+    }
+};
+// Scoped copy bracket inside an open SwGenGpuTimer record; a no-op while none is open.
+struct SwGenCopyScope {
+    SwGenGpuTimer& t;explicit SwGenCopyScope(SwGenGpuTimer& timer) noexcept : t(timer) {t.stamp(SwGenGpuTimer::copy_begin);}
+    ~SwGenCopyScope() {t.stamp(SwGenGpuTimer::copy_end);}
+    SwGenCopyScope(const SwGenCopyScope&)=delete;SwGenCopyScope& operator=(const SwGenCopyScope&)=delete;
 };
 } // namespace d2vr
