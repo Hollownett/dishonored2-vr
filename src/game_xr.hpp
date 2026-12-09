@@ -474,6 +474,9 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     struct SlotSent {XrTime slot{};std::int64_t start{},ready{},blocked{};std::uint64_t copy{};bool learned{true};};std::array<SlotSent,4> sl_sent_{};unsigned sl_sent_n_{};
     std::uint64_t sl_end_us_sum_{},sl_end_us_max_{},sl_after_open_us_max_{},sl_free_waits_{},sl_free_us_sum_{},sl_free_us_max_{},sl_sleep_us_sum_{},sl_unreserved_{},sl_entries_{},sl_leaves_{},sl_end_fail_run_{},sl_orphans_{};
     std::uint64_t sl_win_slots_{},sl_win_holes_{};std::int64_t sl_win_from_{};
+    // v1701 (headset v1700: 2 s after a load the game ran faster than the refresh, 76 slots missed in 3 s and the one-way net turned slots off
+    // for the session): a missed-slot trip or a game outrunning the refresh for 2 s leaves the mode for 5 s; off for good on the 3rd trip.
+    std::atomic<std::int64_t> sl_cool_until_{0};std::int64_t sl_fast_from_{};unsigned sl_trips_{};std::uint64_t sl_cool_leaves_[2]{};
     Microsoft::WRL::ComPtr<ID3D11Fence> sl_fence_;
     // stage 5: a generated frame per planned in-between slot (rule 4), one per pool pair (gen_chains_): busy while posted or while it is the frame last shown
     // (a repeat shows that pool's image again). sw_slot_pool_: the pool the pass draws into; sw_slot_keep_prev_: this pass is the normal run (its history)
@@ -5167,7 +5170,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             else if(XR_SUCCEEDED(e)) {sl_end_fail_run_=0;sw_last_end_display_=d;}
             else if(++sl_end_fail_run_>=3) slot_off_("three Ends failed in a row");
             if(!sl_win_from_) sl_win_from_=t1;
-            if(t1-sl_win_from_>=3'000'000'000) {if(sl_win_missed_*5>sl_win_slots_ && sl_c_.real_shown) slot_off_("over 20 % of slots missed for 3 s");sl_win_from_=t1;sl_win_holes_=sl_win_slots_=sl_win_missed_=0;}
+            if(t1-sl_win_from_>=3'000'000'000) {if(sl_win_missed_*5>sl_win_slots_ && sl_c_.real_shown) {if(++sl_trips_>=3) slot_off_("over 20 % of slots missed for 3 s, 3 times");else {sl_cool_until_=t1+5'000'000'000;++sl_cool_leaves_[0];}}sl_win_from_=t1;sl_win_holes_=sl_win_slots_=sl_win_missed_=0;}
+            if(sl_fc_.frame_interval()>0 && sl_fc_.frame_interval()<T*5/4) {if(!sl_fast_from_) sl_fast_from_=t1;else if(t1-sl_fast_from_>=2'000'000'000) {sl_fast_from_=0;sl_cool_until_=t1+5'000'000'000;++sl_cool_leaves_[1];}} else sl_fast_from_=0;   // v1701: the game keeps up with the refresh: nothing to reserve
             sw_job_cv_.notify_all();
         }
         sl_in_loop_=false;sw_job_cv_.notify_all();
@@ -5371,7 +5375,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     }
     std::string slot_json_() const {
         std::ostringstream o;const double per=static_cast<double>(std::max<std::uint64_t>(1,sl_c_.slots));
-        o<<"{\"on\":"<<(slot_pacing?"true":"false")<<",\"mode\":"<<(sl_mode_?"true":"false")<<",\"off\":\""<<(sl_off_.load()?sl_off_why_:"")<<"\",\"slots\":"<<sl_c_.slots<<",\"real\":"<<sl_c_.real_shown
+        o<<"{\"on\":"<<(slot_pacing?"true":"false")<<",\"mode\":"<<(sl_mode_?"true":"false")<<",\"off\":\""<<(sl_off_.load()?sl_off_why_:"")<<"\",\"cool_leaves\":["<<sl_cool_leaves_[0]<<','<<sl_cool_leaves_[1]<<"],\"slots\":"<<sl_c_.slots<<",\"real\":"<<sl_c_.real_shown
          <<",\"on_time\":"<<sl_c_.on_time<<",\"late\":"<<sl_c_.late<<",\"holes\":"<<sl_c_.holes<<",\"missed\":"<<sl_missed_<<",\"depth\":"<<sl_depth_<<",\"holes_pct\":"<<100.*static_cast<double>(sl_c_.holes)/per
          <<",\"late_pct\":"<<100.*static_cast<double>(sl_c_.late)/static_cast<double>(std::max<std::uint64_t>(1,sl_c_.real_shown))
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
@@ -5716,7 +5720,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         sw_q_mine_=false;sw_q_sent_=false;sw_src_=0;QueueGuard queue_guard{*this};   // 2026-12-05 (step 2): a promise this Present makes is cancelled on every way out
         // 2026-12-05 (step 2, Fable 5.2 design): the queued real frame. Only on SteamVR's one thread, in half-rate variable gameplay with the session focused
         // 2026-12-08 reserved slots: this Present's real frame goes to the frame thread's slot loop; the Present that enters runs the old path and starts it after its End
-        const bool slot_wanted=slot_pacing && !sl_gen_broken_ && spacewarp_thread && spacewarp_enabled && spacewarp_thread_ready_() && sw_full_ && sw_thread_ok_ /* the thread check runs once here too: a game at full rate never generates, so the generation path never made it */ && !spacewarp_always && !alternate_enabled && !spacewarp_truth && !sl_off_.load() &&
+        const bool slot_wanted=slot_pacing && !sl_gen_broken_ && spacewarp_thread && spacewarp_enabled && spacewarp_thread_ready_() && sw_full_ && sw_thread_ok_ /* the thread check runs once here too: a game at full rate never generates, so the generation path never made it */ && !spacewarp_always && !alternate_enabled && !spacewarp_truth && !sl_off_.load() && cpu_time_ns()>=sl_cool_until_.load() &&
             gameplay && !authored_camera && state==XR_SESSION_STATE_FOCUSED && running_ && !exit_requested && !runtime_timing_stalled_ && !resolution_change_ && capture_pending_.empty();
         if(sl_mode_ && !slot_wanted) slot_leave_();
         if(sl_off_.load() && !sl_off_logged_) {sl_off_logged_=true;refresh_log_((std::string("reserved slots: off for this session (")+sl_off_why_+")").c_str());}

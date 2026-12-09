@@ -48,7 +48,7 @@ void steamvr_rules(bool end) {
     {std::lock_guard<std::mutex> l(hooks);if(calls.size()<4000) calls.push_back({end?'E':'?',now_ns(),0,std::this_thread::get_id()==main_thread});}
     std::lock_guard<std::mutex> l(hooks);const auto me=std::this_thread::get_id();
     if(frame_owner==std::thread::id{}) frame_owner=me;else if(frame_owner!=me) {frame_owner=me;++owner_violations;}   // a change of thread (one is allowed: the frame thread starts)
-    if(end) {const auto now=now_ns();if(last_end_at && now-last_end_at<sim::control.period*3/4) ++ends_close;last_end_at=now;}
+    if(end) {const auto now=now_ns();if(last_end_at && now-last_end_at<sim::control.period*3/4) {++ends_close;if(std::getenv("LAB_CLOSE")) std::printf("   close End %.3f s gap %.2f ms kind %d%c",static_cast<double>(now%100000000000)*1e-9,static_cast<double>(now-last_end_at)/1e6,d2vr::GameXr::lab_slot_kind.load(),10);}last_end_at=now;}
 }
 // LAB_GPU_TAIL=ms: the game's GPU work of a frame finishes that long after its Present is called. The runtime's end of a REAL frame (queued behind it
 // in the real mod) blocks until then; the gate (LAB_GATE, the knob build/steamvr-finished-frame) reads the same time instead of a query.
@@ -329,6 +329,7 @@ Result run(const Case& k) {
                 if(!resize_t && t>=k.seconds*.3) {resize_t=now_ns();resize_spike=4;xr.note_render_change();}
                 if(resize_spike>0) {w=60;--resize_spike;} else if(resize_t) w+=4;}
             if(k.ramp && counting) {const double t=static_cast<double>(now_ns()-start)*1e-9,f=1-std::abs(2*t/k.seconds-1);w+=12+12*std::clamp(f,0.,1.)-k.work;}   // SV round 3: work 12 -> 24 -> 12 ms over the run
+            if(const char* fa=std::getenv("LAB_FAST_AT")) {const double at=std::atof(fa),ts=static_cast<double>(now_ns()-start)*1e-9;if(ts>=at && ts<at+3) w=4;}   /* v1701 (headset v1700): the game outruns the refresh for 3 s (after a load) */
             if(k.stress && counting) {w=2+26*uni(rng);if(uni(rng)<.01) w=30+90*uni(rng);xr.spacewarp_variable=((now_ns()-start)/1'500'000'000)%2==0;}
             if(k.switching && counting) {   // v1584: the user switches the headset's rate mid-session: 90 -> 72 -> 120 -> 90 Hz, 2 s each
                 static const double rates[4]{90,72,120,90};const auto seg=static_cast<std::size_t>(std::min<std::int64_t>((now_ns()-start)/2'000'000'000,3));
@@ -375,6 +376,7 @@ Result run(const Case& k) {
             xr.present(left.Get(),right.Get(),1.6f,1.6f,!lab_menu,authored,true);++reals;if(ours_anchor_ms>0) lab_ours_done();   /* the anchor holds with or without the second mark */
             if(counting) {const auto& tm=xr.timing;ph[0]+=tm.wait_ns;ph[1]+=tm.begin_ns;ph[2]+=tm.locate_input_ns;ph[3]+=tm.transfer_ns;ph[4]+=tm.submit_ns;ph[5]+=tm.end_ns-tm.start_ns;++phn;}
             if(std::getenv("LAB_CLASS") && (frame%9)==0) {static bool lm=false;const bool m=xr.spacewarp_brief_json().find("\"mode\":true")!=std::string::npos;if(m!=lm) {lm=m;std::printf("   slot mode %d at %.2f s (counting %d)%c",m?1:0,static_cast<double>(now_ns()-t0)*1e-9,counting?1:0,10);}}
+            if(std::getenv("LAB_INTERVAL") && (frame%30)==0) {const auto j=xr.spacewarp_brief_json();const auto at=j.find("\"interval_ms\":");if(at!=std::string::npos) std::printf("   interval %.2f s %.2f ms%c",static_cast<double>(now_ns()-t0)*1e-9,std::atof(j.c_str()+at+14),10);}
             if(std::getenv("LAB_KPATH")) {static int lk=-1;if(xr.pacer().k!=lk) {lk=xr.pacer().k;std::printf("   k -> %d at %.2f s (counting %d) why %d misses %u%c",lk,static_cast<double>(now_ns()-t0)*1e-9,counting?1:0,xr.pacer().pin_why,xr.pacer().pin_misses,10);}}
             if(std::getenv("LAB_MENU")) {static std::array<std::uint64_t,8> was{};if(xr.input_skips!=was) {std::printf("   input skipped at %.3f s menu %d: [%llu %llu %llu %llu %llu %llu]%c",static_cast<double>(now_ns()-t0)*1e-9,lab_menu?1:0,(unsigned long long)xr.input_skips[0],(unsigned long long)xr.input_skips[1],(unsigned long long)xr.input_skips[2],(unsigned long long)xr.input_skips[3],(unsigned long long)xr.input_skips[4],(unsigned long long)xr.input_skips[5],10);was=xr.input_skips;}}
             if(std::getenv("LAB_MENU") && now_ns()-p0>30'000'000) std::printf("   long present %.1f ms at %.2f s menu %d mode %d (wait %.1f begin %.1f locate %.1f transfer %.1f submit %.1f)%c",static_cast<double>(now_ns()-p0)/1e6,static_cast<double>(now_ns()-t0)*1e-9,lab_menu?1:0,xr.spacewarp_brief_json().find("\"mode\":true")!=std::string::npos?1:0,xr.timing.wait_ns/1e6,xr.timing.begin_ns/1e6,xr.timing.locate_input_ns/1e6,xr.timing.transfer_ns/1e6,xr.timing.submit_ns/1e6,10);

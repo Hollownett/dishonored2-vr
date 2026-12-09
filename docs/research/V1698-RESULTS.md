@@ -203,3 +203,27 @@ End us, Ends with one or more, their mean]: does SteamVR's End cost follow the i
 generated 2.4, repeat 1.6 ms)? For the next headset session.
 
 Do not use the v1698 or v1699 packages; v1700 replaces them.
+
+## Headset v1700 session (2026-12-09 08:55-09:01, ~6 min, 120 Hz then 90 Hz from 4:15)
+
+User: "much better, no bad frames, smooth", last minute felt low. Sources: Steam\logs vrlink_pa/aftm, artifacts
+xr-frame-timing.csv (every real frame), xr-live-status.json, slot-trace.csv (covers this session to 0:56).
+
+- Reserved slots ran 0:45-0:56 only (1008 slots). At 0:54-0:56 the game ran faster than the refresh (frames every 7.5-11
+  ms on 120 Hz, after a load): frames reserved 60-70 ms ahead, guessed slots counted missed (76 in 3 s), and the
+  one-way net "over 20 % of slots missed for 3 s" turned slots off for the session. The rest ran on the pinned pacer
+  (pinned-k3); variable spacewarp asked but never on. The smooth play was the pinned pacer.
+- Last minute: 5:20-5:52 at 90 Hz real fps 30-32 (frames 33 ms) vs 42-46 before (22 ms); game work unchanged (engine
+  ~12 ms), the pinned pacer moved k 2 -> 3 (wait per frame 0 -> 10.4 ms); 22 ms is at the 2-refresh edge (22.2 ms).
+- Totals: 17,669 real frames (11,431 gameplay), generated 9,566 (9,379 shown, 187 late), repeats 7,920.
+- SteamVR per 1000 frames vs the v1697 sessions: AppSlow 49 (97), Degate 41 (86-88). The one aftm window (35 s,
+  ~2:00): 18.5 skipped refreshes per 1000, all on submits > 8 ms.
+- End cost by overlay release (end_by_overlays): real frame End 2.5 ms without a new HUD image, 6.1 ms with one.
+
+## v1701: the slot safety net leaves instead of ending the session
+
+A missed-slot trip leaves slots for 5 s (off for good on the 3rd trip); a game outrunning the refresh (forecast
+interval < 1.25 T) for 2 s leaves for 5 s without a trip. Status slots.cool_leaves [trips, fast]. Lab LAB_FAST_AT
+(game at 4 ms for 3 s): leaves 2 s in, back 5 s later, never off. Normal cells unchanged (skips 13/17/20/18 per 1000).
+Note: the pinned path itself shows 102-184 Ends within 3/4 period per lab cad run (its cells do not check it) and
+played fine on the headset, so the lab's close-End count is not by itself session-breaking; v1700's spacing kept.
