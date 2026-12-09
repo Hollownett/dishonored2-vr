@@ -486,9 +486,9 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
     // Slot trace (with spacewarp_trace, i.e. the diagnostics switch): slot-trace.csv, one row per reservation (R), finished real frame (F) and
     // display slot (S), times in ms; tools/slot_trace.py classifies every hole (a frame in flight late, or none in flight: a game stall)
     std::mutex sl_trace_m_;std::ostringstream sl_trace_o_;std::uint64_t sl_trace_n_{};
-    void sl_trace_(const char* kind,std::int64_t a,std::int64_t b,std::int64_t c,std::int64_t e,int x) noexcept {
+    void sl_trace_(const char* kind,std::int64_t a,std::int64_t b,std::int64_t c,std::int64_t e,int x,bool meas=false) noexcept {
         if(!spacewarp_trace || afw_capture_dir.empty()) return;
-        try {std::lock_guard<std::mutex> l(sl_trace_m_);sl_trace_o_<<kind<<','<<std::fixed<<static_cast<double>(a)*1e-6<<','<<static_cast<double>(b)*1e-6<<','<<static_cast<double>(c)*1e-6<<','<<static_cast<double>(e)*1e-6<<','<<x<<'\n';
+        try {std::lock_guard<std::mutex> l(sl_trace_m_);sl_trace_o_<<kind<<','<<std::fixed<<static_cast<double>(a)*1e-6<<','<<static_cast<double>(b)*1e-6<<','<<static_cast<double>(c)*1e-6<<','<<static_cast<double>(e)*1e-6<<','<<x;if(meas) sl_trace_o_<<','<<gm_last_[0]<<','<<gm_last_[1]<<','<<gm_last_[2];sl_trace_o_<<'\n';
              if(++sl_trace_n_%512==0) {std::thread([text=sl_trace_o_.str(),path=afw_capture_dir+L"\\slot-trace.csv"] {static std::mutex m;std::lock_guard<std::mutex> g(m);try {std::ofstream(path,std::ios::app)<<text;} catch(...) {}}).detach();sl_trace_o_.str({});sl_trace_o_.clear();}} catch(...) {}
     }int sl_last_pool_{-1};int sl_staged_q_{-1};XrTime sl_staged_slot_{};std::uint64_t sl_staged_n_{},sl_staged_used_{},sl_staged_miss_{};   // v1698 staged store (V1698-OVERNIGHT-PLAN.md): the generated frame copied into gen_out_ before xrWaitFrame
     int sw_slot_pool_{-1};bool sw_slot_keep_prev_{};
@@ -2728,7 +2728,28 @@ public:
         std::int64_t done_at(std::uint64_t v) const noexcept {const auto& d=done[v%8];return v && d.value.load()==v?d.at.load():0;}
     };
     std::unique_ptr<GpuDoneClock> gpu_clock_;
-    struct GpuMark {std::uint64_t present{},value{},ours_value{};std::int64_t arrival{},prev_ret{},lab_done{},calls{},ours_end{},lab_ours_done{};};std::array<GpuMark,4> gpu_marks_{};std::int64_t sw_prev_ret_{};
+    struct GpuMark {std::uint64_t present{},value{},ours_value{};std::int64_t arrival{},prev_ret{},lab_done{},calls{},ours_end{},lab_ours_done{};std::uint32_t passes{};};std::array<GpuMark,4> gpu_marks_{};
+    // V1706 stage 0 (measurement only): per real frame, the game's GPU time, the generated passes' GPU time and the GPU queue depth. The gen mark is the existing ours_value mark (taken after
+    // slot_generate_/generate_spacewarp_ of this Present, so it also holds the mod's other tail work: an upper bound). game = done(Present mark) - max(done(previous gen mark), this CPU start):
+    // approximate (the GPU may have idled before this frame's first command, which counts as game time only when the CPU start is later). Resolved two Presents later, never blocking.
+    slot_schedule::Ring<64> gm_game_us_,gm_gen_us_,gm_pass_us_,gm_queue_us_;std::uint64_t gm_n_{};std::uint32_t gm_passes_acc_{};std::int64_t gm_last_[3]{};   // last resolved: game_us,gen_us,passes (slot-trace R rows)
+    void gpu_meas_resolve_() noexcept {
+        const auto done_of=[&](const GpuMark& g,bool ours) -> std::int64_t {return ours?(g.lab_ours_done?g.lab_ours_done:gpu_clock_?gpu_clock_->done_at(g.ours_value):0):(g.lab_done?g.lab_done:gpu_clock_?gpu_clock_->done_at(g.value):0);};
+        if(present_count_<4) return;
+        const auto& o=gpu_marks_[(present_count_-2)%gpu_marks_.size()];const auto& pv=gpu_marks_[(present_count_-3)%gpu_marks_.size()];
+        if(o.present!=present_count_-2 || pv.present!=present_count_-3 || o.arrival<=0) return;
+        const auto d=done_of(o,false);if(!d) return;
+        auto prev_end=pv.ours_end>0?done_of(pv,true):0;if(!prev_end) prev_end=done_of(pv,false);
+        const auto game=std::max<std::int64_t>(0,d-std::max(prev_end,o.arrival));
+        std::int64_t gen=0;if(o.ours_end>0 && o.passes) {const auto g=done_of(o,true);if(g>=d) gen=g-d;}
+        gm_game_us_.add(game/1000);gm_queue_us_.add(std::max<std::int64_t>(0,d-o.arrival)/1000);
+        if(o.passes && gen>0) {gm_gen_us_.add(gen/1000);gm_pass_us_.add(gen/1000/o.passes);}
+        gm_last_[0]=game/1000;gm_last_[1]=gen/1000;gm_last_[2]=o.passes;++gm_n_;
+    }
+    std::string gpu_meas_json_() const {
+        const auto ms=[](const slot_schedule::Ring<64>& r,int p) {return static_cast<double>(r.pct(p))/1e3;};std::ostringstream o;
+        o<<"{\"n\":"<<gm_n_<<",\"game_ms\":["<<ms(gm_game_us_,50)<<','<<ms(gm_game_us_,90)<<"],\"gen_ms\":["<<ms(gm_gen_us_,50)<<','<<ms(gm_gen_us_,90)<<"],\"gen_per_pass_ms\":"<<ms(gm_pass_us_,50)<<",\"queue_ms\":["<<ms(gm_queue_us_,50)<<','<<ms(gm_queue_us_,90)<<"]}";return o.str();}
+std::int64_t sw_prev_ret_{};
     inline static std::int64_t (*lab_gpu_done_ns)()=nullptr;
     inline static std::int64_t (*lab_gpu_ours_done_ns)()=nullptr;   // lab: the GPU-done time of the mod's own tail of this Present (stands in for the second fence mark)   // lab: the GPU-done time of the work queued before this Present (stands in for the fence)
     std::int64_t sw_call_spent_ns_{};   // Begin/End time of this Present's frame calls (runtime time, not the scene's work: plan item 3)
@@ -3800,7 +3821,7 @@ public:
     // 2026-12-07 (PLAN-pacing-crossreview item 4): extra = j (2..3): the j-th in-between slot of a pinned k >= 3, its own extrapolation (display + j T, its own predicted head and
     // grips) into its own swapchains (gen_chains_[j-2]); like a retarget pass it changes nothing the next pass starts from (the caller restores the play history) and posts nothing
     void generate_spacewarp_(const XrFrameEndInfo& real,bool retarget=false,int extra=0) noexcept {
-        const bool side_pass=retarget || extra>0;const XrTime slot_j=extra>0?extra:1;
+        ++gm_passes_acc_;const bool side_pass=retarget || extra>0;const XrTime slot_j=extra>0?extra:1;
         struct PrevSwap {GameXr& g;~PrevSwap() {for(UINT eye=0;eye<2;++eye) if(g.sw_prev_swap_[eye]) {   // v1547: see keep_spacewarp_prev_
             std::swap(g.sw_prev_colour_[eye],g.sw_colour_[eye]);std::swap(g.sw_prev_colour_srv_[eye],g.sw_colour_srv_[eye]);g.sw_prev_swap_[eye]=false;g.sw_kept_[eye]=false;}}} prev_swap{*this};
         release_spacewarp_images_();sw_pending_=false;
@@ -5197,7 +5218,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             // ahead; keeping their time booked them 58 ms out and the next Present waited for them): anything else shows at the first slot it can make
             if(booked && !slot_late_bind && snapped>sl_posted_slot_+T/2 && snapped>=reach-2*T && snapped<=reach+8*T) slot=snapped;}   /* late bind: the first slot it can make at its Present (reach), redrawn for it */   // how many Presents a located frame takes to come back (the game: 2)   // kept: a late frame shows a slot late, never earlier
         const bool unres=!slot;if(!slot) {slot=reach;++sl_unreserved_;}
-        sl_trace_("R",start,reach,slot,sl_fc_.frame_interval(),unres?1:0);
+        sl_trace_("R",start,reach,slot,sl_fc_.frame_interval(),unres?1:0,true);
         const auto z=slot_schedule::present_sleep(sl_fc_,sl_grid_,now,slot);
         XrFrameState f{XR_TYPE_FRAME_STATE};f.predictedDisplayTime=slot;f.predictedDisplayPeriod=T;f.shouldRender=XR_TRUE;
         l.unlock();
@@ -5383,7 +5404,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
          <<",\"reserved\":"<<sl_c_.reserved<<",\"unreserved\":"<<sl_unreserved_<<",\"sleeps\":"<<sl_c_.present_sleeps<<",\"sleep_ms\":"<<static_cast<double>(sl_sleep_us_sum_)/1e3
          <<",\"free_wait_us\":["<<sl_free_waits_<<','<<sl_free_us_sum_/std::max<std::uint64_t>(1,sl_free_waits_)<<','<<sl_free_us_max_<<"],\"end_us\":["<<sl_end_us_sum_/std::max<std::uint64_t>(1,sl_c_.slots)<<','<<sl_end_us_max_
          <<"],\"end_after_open_us_max\":"<<sl_after_open_us_max_<<",\"submit\":"<<submit_json_()<<",\"guard_ms\":"<<static_cast<double>(sl_fc_.guard(sl_grid_.period))/1e6<<",\"gpu_lag_ms\":"<<static_cast<double>(sl_fc_.gpu_lag())/1e6
-         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"drops\":["<<sl_drop_[0]<<','<<sl_drop_[1]<<','<<sl_drop_[2]<<','<<sl_drop_[3]<<"],\"freezes\":["<<sl_freeze_[0]<<','<<sl_freeze_[1]<<','<<sl_freeze_[2]<<','<<sl_freeze_[3]<<"]"<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"skipped_refreshes\":"<<sl_skips_<<",\"close_ends\":"<<sl_close_ends_<<",\"end_split_us\":["<<(sl_split_n_?sl_pre_us_sum_/sl_split_n_:0)<<','<<(sl_split_n_?sl_call_us_sum_/sl_split_n_:0)<<']'<<",\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"delivery_ab\":{\"variant\":"<<delivery_variant<<",\"switches\":"<<delivery_switches<<",\"replace\":"<<(slot_replace?1:0)<<",\"gen\":"<<(slot_gen_on?1:0)<<",\"pacing\":"<<(slot_pacing?1:0)<<"},\"retargeted\":"<<sl_retargeted_<<",\"fresh_repeats\":["<<sl_fresh_repeats_<<","<<sl_fresh_fail_<<","<<sl_rep_snaps_<<"]"<<",\"gen_stores\":"<<(gen_stores_on_()?1:0)<<",\"store_copies\":"<<own_.store_copies()<<",\"gen_out_fail\":"<<gen_out_fail_<<",\"pool_yields\":"<<sl_pool_yields_<<",\"pools\":"<<sl_pools_<<",\"pool_cap\":"<<sl_pool_cap_<<",\"pool_trims\":"<<pool_trims_<<",\"menu_sleeps\":"<<dormant_sleeps_<<",\"pred_drift\":"<<pred_drift_json_()<<",\"end_by_kind\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_kind_end_[k];t+=(k?",[":"[")+std::to_string(c[0])+","+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]"<<",\"end_by_overlays\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_end_ov_[k];t+=(k?",[":"[")+std::to_string(c[0][0])+","+std::to_string(c[0][1]/std::max<std::uint64_t>(1,c[0][0]))+","+std::to_string(c[1][0])+","+std::to_string(c[1][1]/std::max<std::uint64_t>(1,c[1][0]))+"]";}return t;}()<<"]"<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
+         <<",\"interval_ms\":"<<static_cast<double>(sl_fc_.frame_interval())/1e6<<",\"period_ms\":"<<static_cast<double>(sl_grid_.period)/1e6<<",\"entries\":"<<sl_entries_<<",\"leaves\":"<<sl_leaves_<<",\"leave_us_max\":"<<sl_leave_us_max_<<",\"orphans\":"<<sl_orphans_<<",\"overlays\":["<<sl_ov_held_<<','<<sl_ov_by_thread_<<','<<sl_ov_by_present_<<','<<sl_ov_waits_<<"],\"generated\":{\"posted\":"<<sl_gen_posted_<<",\"shown\":"<<sl_gen_shown_<<",\"dropped\":"<<sl_gen_dropped_<<",\"drops\":["<<sl_drop_[0]<<','<<sl_drop_[1]<<','<<sl_drop_[2]<<','<<sl_drop_[3]<<"],\"freezes\":["<<sl_freeze_[0]<<','<<sl_freeze_[1]<<','<<sl_freeze_[2]<<','<<sl_freeze_[3]<<"]"<<",\"failed\":"<<sl_gen_failed_<<",\"pool_skips\":"<<sl_c_.pool_skips<<",\"guessed\":"<<sl_gen_guessed_<<",\"fast_skips\":"<<sl_gen_fast_<<",\"gpu_meas\":"<<gpu_meas_json_()<<",\"gen_broken\":"<<(sl_gen_broken_?1:0)<<",\"pools\":"<<sl_pools_<<"},\"skipped_refreshes\":"<<sl_skips_<<",\"close_ends\":"<<sl_close_ends_<<",\"end_split_us\":["<<(sl_split_n_?sl_pre_us_sum_/sl_split_n_:0)<<','<<(sl_split_n_?sl_call_us_sum_/sl_split_n_:0)<<']'<<",\"late_moved\":"<<sl_late_moved_<<",\"hole_moved\":"<<sl_hole_moved_<<",\"replaced\":"<<sl_replaced_<<",\"real_dropped\":"<<sl_real_dropped_<<",\"delivery_ab\":{\"variant\":"<<delivery_variant<<",\"switches\":"<<delivery_switches<<",\"replace\":"<<(slot_replace?1:0)<<",\"gen\":"<<(slot_gen_on?1:0)<<",\"pacing\":"<<(slot_pacing?1:0)<<"},\"retargeted\":"<<sl_retargeted_<<",\"fresh_repeats\":["<<sl_fresh_repeats_<<","<<sl_fresh_fail_<<","<<sl_rep_snaps_<<"]"<<",\"gen_stores\":"<<(gen_stores_on_()?1:0)<<",\"store_copies\":"<<own_.store_copies()<<",\"gen_out_fail\":"<<gen_out_fail_<<",\"pool_yields\":"<<sl_pool_yields_<<",\"pools\":"<<sl_pools_<<",\"pool_cap\":"<<sl_pool_cap_<<",\"pool_trims\":"<<pool_trims_<<",\"menu_sleeps\":"<<dormant_sleeps_<<",\"pred_drift\":"<<pred_drift_json_()<<",\"end_by_kind\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_kind_end_[k];t+=(k?",[":"[")+std::to_string(c[0])+","+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]"<<",\"end_by_overlays\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=sl_end_ov_[k];t+=(k?",[":"[")+std::to_string(c[0][0])+","+std::to_string(c[0][1]/std::max<std::uint64_t>(1,c[0][0]))+","+std::to_string(c[1][0])+","+std::to_string(c[1][1]/std::max<std::uint64_t>(1,c[1][0]))+"]";}return t;}()<<"]"<<",\"late_end_stage_us\":["<<sl_stage_max_[0]<<','<<sl_stage_max_[1]<<','<<sl_stage_max_[2]<<','<<sl_stage_max_[3]<<','<<sl_stage_max_[4]<<','<<sl_stage_max_[5]<<','<<sl_stage_max_[6]<<"]}";
         return o.str();
     }
     // Every way out of present() with a promise that was never queued (a fault, a stopped session, a layer that cannot be copied) cancels it
@@ -5882,6 +5903,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 gpu_ours_stall_ns_=ours_done>ours_end && ours_end>0?ours_done-ours_end:0;
                 pacer_.pin_gpu_cost=gpu_cost_ns_=pacer_.pin_gpu_cost_of(m.prev_ret,m.arrival,done,m.calls,ours_end,ours_done);++gpu_cost_known_;}
         }
+        if(sw_pinned_) gpu_meas_resolve_();
         const auto call_spent=sw_pinned_?sw_call_spent_ns_:0;sw_call_spent_ns_=0;
         pacer_.update(waited_ns,timing.wait_ns+inline_spent+call_spent+((pacer_.variable || sw_full_)?sw_collect_wait_ns_:0),frame_.predictedDisplayTime,frame_.predictedDisplayPeriod,steady_pacing && !alternate_enabled && spacewarp_paced);   /* v1703 (user): without frame generation the game runs as fast as it can, no half-rate lock */
         sw_prev_ret_=waited_ns;
@@ -6774,7 +6796,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             else {sw_pending_=false;spacewarp_skip=runtime_timing_stalled_?"runtime timing stalled":"real frame not shown";++spacewarp_unusable;if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}}
         }
         if(sw_pinned_ && context_) if(auto& m=gpu_marks_[present_count_%gpu_marks_.size()];m.present==present_count_) {   // the mod's own tail of this Present is queued (pin_gpu_cost_of)
-            m.ours_end=cpu_time_ns();if(lab_gpu_ours_done_ns) m.lab_ours_done=lab_gpu_ours_done_ns();else if(gpu_clock_) m.ours_value=gpu_clock_->mark(false);}   // no Flush: the mod's tail goes to the GPU when it did before (the game's next flush); its idle wait is bounded in pin_gpu_cost_of
+            m.passes=gm_passes_acc_;gm_passes_acc_=0;m.ours_end=cpu_time_ns();if(lab_gpu_ours_done_ns) m.lab_ours_done=lab_gpu_ours_done_ns();else if(gpu_clock_) m.ours_value=gpu_clock_->mark(false);}   // no Flush: the mod's tail goes to the GPU when it did before (the game's next flush); its idle wait is bounded in pin_gpu_cost_of
         if(gpu_queue_limit && context_) {
             if(!frame_fence_) {Microsoft::WRL::ComPtr<ID3D11Device> device;context_->GetDevice(&device);D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT,0};device->CreateQuery(&desc,&frame_fence_);}
             if(frame_fence_) {context_->End(frame_fence_.Get());frame_fence_pending_=true;}
