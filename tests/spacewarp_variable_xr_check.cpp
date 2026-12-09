@@ -493,7 +493,7 @@ Result run(const Case& k) {
                     if(ok && j<real_ends.size()) out.recover_s=static_cast<double>(real_ends[i].second-hitch_ns)/1e9;}}
         }
         if(!real_since.empty()) {std::sort(real_since.begin(),real_since.end());out.real_end_p50=real_since[real_since.size()/2];out.real_end_p95=real_since[std::min(real_since.size()-1,real_since.size()*95/100)];}
-        out.k_end=xr.pacer().k;out.k_changes=static_cast<int>(xr.pacer().pin_changes-pin_changes0);out.cost_p50=static_cast<double>(xr.pacer().pin_recent(50,true))/1e6;out.cost_p95=static_cast<double>(xr.pacer().pin_recent(95,true))/1e6;out.flaps=static_cast<int>(xr.pacer().pin_flaps);out.misses=xr.pacer().pin_misses;out.late_gen_pct=100.*static_cast<double>(out.late)/std::max<double>(1,static_cast<double>(out.generated));out.late_src=out.src[3];
+        out.k_end=xr.pacer().k;out.k_changes=static_cast<int>(xr.pacer().pin_changes-pin_changes0);out.cost_p50=static_cast<double>(xr.pacer().pin_recent(50,true))/1e6;out.cost_p95=static_cast<double>(xr.pacer().pin_recent(95,true))/1e6;out.flaps=static_cast<int>(xr.pacer().pin_flaps);out.misses=xr.pacer().pin_misses;out.late_gen_pct=100.*static_cast<double>(out.late)/std::max<double>(1,static_cast<double>(out.generated));out.late_src=out.src[3];if(std::getenv("LAB_COST_PARTS")) std::printf("   cost_parts %s%c",xr.pin_cost_parts_json_().c_str(),10);
         {const auto j=xr.pacer_status_json();const auto i=j.find("\"pin\"");out.pin=i==std::string::npos?"":j.substr(i,j.find('}',i)-i+1);}
         if(slots.size()>30) {
             const XrTime first=slots.begin()->first,last=slots.rbegin()->first;const double all=static_cast<double>((last-first+period/2)/period+1);

@@ -190,10 +190,10 @@ int main() {
         require(!menu.update(in,false,true,PanelPointer{.15,rowv(0)}).resolution,"Held trigger repeated click");
         {   // Back row: left half requests the test unlock and keeps the menu open; right half closes.
             VrSettings unlock;ControllerInput c{};c.active=true;unlock.update(c,false,true);c.y=true;unlock.update(c,false,true);c.y=false;unlock.update(c,false,true);
-            c.right_trigger=1;const auto request=unlock.update(c,false,true,PanelPointer{.25,rowv(13)});
+            c.right_trigger=1;const auto request=unlock.update(c,false,true,PanelPointer{.25,rowv(15)});
             require(request.test_unlock && unlock.open(),"Test unlock click did not request the unlock");
             c.right_trigger=0;unlock.update(c,false,true);c.right_trigger=1;
-            const auto close=unlock.update(c,false,true,PanelPointer{.75,rowv(13)});
+            const auto close=unlock.update(c,false,true,PanelPointer{.75,rowv(15)});
             require(!close.test_unlock && !unlock.open(),"Back half did not close settings");
         }
         in.right_trigger=0;menu.update(in,false,true);in.right_trigger=1;

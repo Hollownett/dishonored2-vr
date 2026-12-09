@@ -159,6 +159,7 @@ inline std::vector<unsigned char> settings_panel_image(const VrSettings& setting
         {L"Calibrate avatar",L"",-1,L"Measure shoulders, then arm reach. Enter chest width separately in Measurements. Recenter re-aligns the view to where you face now."},
         split(settings.renderer_text(),-1,L"Native stereo renders both eyes. Alternate eye renders one eye per frame and re-projects the other. AFW (alternate frame warping) rebuilds the other eye from the fresh one and its own last image (needs an FSR/DLSS mode)."),
         {L"Frame delivery",VrSettings::delivery_name(settings.delivery()),-1,L"How frames reach the headset, live. D: the pinned pacer, a real frame every k refreshes with generated frames between (default). A: reserved slots, each frame sent the moment SteamVR opens its slot. B: A as in v1697. C: A without generated frames. E: D with the game's render thread sending each real frame itself (experimental; backs off by itself on a runtime error). Not saved."},
+        {L"SteamVR cadence",VrSettings::cadence_name(settings.cadence()),-1,L"SteamVR only, with Frame delivery D or E. Auto picks how many refreshes each real frame lasts from its measured cost. 2 or 3 forces it: 2 gives about 45 real frames at 90 Hz when the game fits, and a frame that does not fit is shown late. Not saved."},
         {L"Back to game menu",L"",-1,L"Test unlock (left): 100 runes for every power, infinite coins and every Black Market item. Back (right) closes this menu."}}};
     const auto strip=[](std::wstring v) {const auto at=v.find(L" (");return at==std::wstring::npos?v:v.substr(0,at);};
     const int selected=static_cast<int>(settings.selected());
@@ -291,14 +292,14 @@ inline std::vector<unsigned char> settings_panel_image(const VrSettings& setting
                 text(L"Recenter view",324,top,616,bot,17,label);
                 continue;
             }
-            if(i==14) {   // test unlock (left) and close (right)
+            if(i==15) {   // test unlock (left) and close (right)
                 text(L"Test: unlock all",24,top,316,bot,17,label);
                 line(320,top+5,320,bot-5,.8,sel?rgb(120,124,130):rgb(56,58,72));
                 text(r.name,324,top,616,bot,17,label);continue;
             }
             text(r.name,34,top,262,bot,17,label,0,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
             const COLORREF arrow=sel?rgb(246,248,248):rgb(176,180,192),edge=sel?rgb(50,52,64):rgb(70,72,86);
-            const int cy=top+13;
+            const int cy=top+settings_row_height/2+1;
             const COLORREF value_colour=sel && frame_art?ink:white; // the game's frame is open: dark ink on the brush stroke
             if(arrow_l && arrow_r) {const std::uint32_t t=sel?0x181a24u:0xffffffu; // dark ink on the brush stroke
                 put(arrow_l,270,cy-10,284,cy+10,1,true,t);put(arrow_r,602,cy-10,616,cy+10,1,true,t);}

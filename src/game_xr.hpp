@@ -2612,7 +2612,7 @@ public:
         std::ostringstream o;
         o<<"{\"k\":"<<pacer_.k<<",\"locks\":"<<pacer_.locks<<",\"unlocks\":"<<pacer_.unlocks
          <<",\"pin\":{\"auto\":"<<(pacer_.pin_auto?"true":"false")<<",\"k\":"<<pacer_.pinned_k<<",\"changes\":"<<pacer_.pin_changes<<",\"flaps\":"<<pacer_.pin_flaps<<",\"steps\":"<<pacer_.pin_steps<<",\"quick_downs\":"<<pacer_.pin_quick_downs<<",\"misses\":"<<pacer_.pin_misses<<",\"up_why\":"<<pacer_.pin_why
-         <<",\"work_ms\":["<<static_cast<double>(pacer_.pin_recent(50,false))/1e6<<','<<static_cast<double>(pacer_.pin_recent(95,false))/1e6<<"],\"cost_ms\":["<<static_cast<double>(pacer_.pin_recent(50,true))/1e6<<','<<static_cast<double>(pacer_.pin_recent(95,true))/1e6<<']'<<",\"down_dwell_s\":"<<static_cast<double>(pacer_.pin_down_dwell_ns_)/1e9<<",\"gpu_cost_ms\":"<<static_cast<double>(gpu_cost_ns_)/1e6<<",\"ours_stall_ms\":"<<static_cast<double>(gpu_ours_stall_ns_)/1e6<<",\"gpu_known\":"<<gpu_cost_known_<<",\"gpu_fence\":"<<(gpu_clock_ && gpu_clock_->ok()?"true":"false")
+         <<",\"work_ms\":["<<static_cast<double>(pacer_.pin_recent(50,false))/1e6<<','<<static_cast<double>(pacer_.pin_recent(95,false))/1e6<<"],\"cost_ms\":["<<static_cast<double>(pacer_.pin_recent(50,true))/1e6<<','<<static_cast<double>(pacer_.pin_recent(95,true))/1e6<<']'<<",\"down_dwell_s\":"<<static_cast<double>(pacer_.pin_down_dwell_ns_)/1e9<<",\"gpu_cost_ms\":"<<static_cast<double>(gpu_cost_ns_)/1e6<<",\"ours_stall_ms\":"<<static_cast<double>(gpu_ours_stall_ns_)/1e6<<",\"cost_parts\":"<<pin_cost_parts_json_()<<",\"gpu_known\":"<<gpu_cost_known_<<",\"gpu_fence\":"<<(gpu_clock_ && gpu_clock_->ok()?"true":"false")
          <<",\"rt_skips\":"<<pacer_.pin_rt_skips<<",\"fills\":"<<spacewarp_fills<<",\"late_fills\":"<<spacewarp_late_fills<<",\"k1\":"<<(pacer_.pin_k1?"true":"false")<<"}"
          <<",\"paced_frames\":"<<pacer_.paced_frames<<",\"frames\":"<<pacer_.frames
          <<",\"work_ms_p50\":"<<(static_cast<double>(pacer_.work_median())/1e6)<<",\"base_ms\":"<<(static_cast<double>(pacer_.base)/1e6)
@@ -2799,7 +2799,16 @@ std::int64_t sw_prev_ret_{};
     bool steamvr_pin_k1{};
     bool vd_pin_k3{};   // 2026-12-07: Virtual Desktop's k >= 3 rule (knob build/vd-pin-k3)
     bool sw_vd_pin_{};std::int64_t sw_vd_over_since_{},sw_vd_left_at_{};XrTime sw_vd_prev_disp_{};double sw_vd_slow_{},sw_vd_late_{};std::uint64_t spacewarp_vd_pins{};   // 2026-12-07 (plan "k=1"): the pinned cadence may go to k=1 (the native rate) on a GPU-inclusive cost <= 0.8 T for 10 s; off until lab-proven (knob build/steamvr-pin-k1)
-    int steamvr_pinned_k_force{};   // lab only: a fixed pinned cadence (LAB_PIN_K); 0 = from the runtime's period (FramePacer::pinned_cadence)
+    int steamvr_pinned_k_force{};   /* a fixed pinned cadence (lab LAB_PIN_K, knob build/steamvr-pin-k); 0 = from the runtime's period (FramePacer::pinned_cadence) */
+    int steamvr_pinned_k_menu{};    /* the VR settings menu's SteamVR cadence (session only): 2 or 3 wins over the knob, 0 = Auto */
+    bool pin_cost_v2{};             /* knob build/pin-cost-v2: the pinned cadence's work = the game's CPU up to its Present (not the mod's time inside it) */
+    std::int64_t pc_work_ns_{},pc_game_cpu_ns_{};
+    slot_schedule::Ring<64> pc_game_cpu_,pc_in_present_,pc_call_,pc_xr_wait_,pc_inline_,pc_collect_,pc_interval_;
+    std::string pin_cost_parts_json_() const {
+        const auto ms=[](const slot_schedule::Ring<64>& r) {return static_cast<double>(r.pct(50))/1e6;};
+        std::ostringstream o;
+        o<<"{\"game_cpu\":"<<ms(pc_game_cpu_)<<",\"in_present\":"<<ms(pc_in_present_)<<",\"game_gpu\":"<<static_cast<double>(gm_game_us_.pct(50))/1e3<<",\"gen_gpu\":"<<static_cast<double>(gm_gen_us_.pct(50))/1e3<<",\"gen_pass_gpu\":"<<static_cast<double>(gm_pass_us_.pct(50))/1e3
+         <<",\"rt_calls\":"<<ms(pc_call_)<<",\"xr_wait\":"<<ms(pc_xr_wait_)<<",\"inline\":"<<ms(pc_inline_)<<",\"collect_wait\":"<<ms(pc_collect_)<<",\"interval\":"<<ms(pc_interval_)<<",\"v2\":"<<(pin_cost_v2?"true":"false")<<'}';return o.str();}
     bool steamvr_half_pinned{true};   // 2026-12-06 (user decision): SteamVR one thread with Spacewarp is pinned to half rate (k=2): no auto lock/unlock, no variable, no flow queue; build/steamvr-auto-rate = the automatic v1656 switching
     bool steamvr_pacing{false};   // 'flow' (v1657, build/steamvr-flow): queue every real frame; off by default now   // 2026-12-06 (SV round 3): SteamVR's default pacing (flow): the real frame is queued for the next slot it can reach, located for it, variable mode stays off; knob build/legacy-steamvr-pacing = v1656
     bool steamvr_queue_half{false};   // 2026-12-06 (SV): queue the real frame also at half rate with variable off (knob build/steamvr-queue-half; lab LAB_QUEUE_HALF=1)
@@ -6008,7 +6017,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 else if(waited_ns-sw_vd_over_since_>1'000'000'000 && waited_ns-sw_vd_left_at_>5'000'000'000) {sw_vd_pin_=true;sw_vd_over_since_=0;pacer_.pin_restart();++spacewarp_vd_pins;}
             } else if(pacer_.pin_settled() && pacer_.pinned_k<=2) {sw_vd_pin_=false;sw_vd_left_at_=waited_ns;sw_vd_slow_=sw_vd_late_=0;sw_vd_prev_disp_=0;}
         } else sw_vd_pin_=false;
-        sw_pinned_=steamvr_half_pinned && spacewarp_paced && (sw_full_ || (spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_vd_pin_);pacer_.pin_auto=sw_pinned_;pacer_.pin_frozen=steamvr_pinned_k_force>0;if(!pacer_.pin_auto) pacer_.pinned_k=0;else if(pacer_.pin_frozen) pacer_.pinned_k=steamvr_pinned_k_force;   // a forced k still measures (lab: the cost at a fixed k)
+        sw_pinned_=steamvr_half_pinned && spacewarp_paced && (sw_full_ || (spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_vd_pin_);pacer_.pin_auto=sw_pinned_;const int forced_k=steamvr_pinned_k_menu>0?steamvr_pinned_k_menu:steamvr_pinned_k_force;pacer_.pin_frozen=forced_k>0;if(!pacer_.pin_auto) pacer_.pinned_k=0;else if(pacer_.pin_frozen) pacer_.pinned_k=forced_k;   // a forced k still measures (lab: the cost at a fixed k)
         sw_flow_=steamvr_pacing && sw_full_ && spacewarp_paced && !sw_pinned_;   // flow: the one thread queues every real frame (queue_wanted); variable's claim/retarget machinery stays off, so there is no variable enter/exit to flap
         pacer_.variable=spacewarp_variable && spacewarp_paced && sw_thread_ok_ && sw_variable_on_ && !sw_flow_ && !sw_pinned_;   // v1589 (user 2026-12-02): with one thread too (SteamVR)
         if(spacewarp_variable && spacewarp_paced && pacer_.k>1) ++spacewarp_variable_frames[pacer_.variable?0u:1u];
@@ -6037,7 +6046,14 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         }
         if(sw_pinned_) gpu_meas_resolve_();
         const auto call_spent=sw_pinned_?sw_call_spent_ns_:0;sw_call_spent_ns_=0;
-        pacer_.update(waited_ns,timing.wait_ns+inline_spent+call_spent+((pacer_.variable || sw_full_)?sw_collect_wait_ns_:0),frame_.predictedDisplayTime,frame_.predictedDisplayPeriod,steady_pacing && !alternate_enabled && spacewarp_paced);   /* v1703 (user): without frame generation the game runs as fast as it can, no half-rate lock */
+        const std::int64_t idle_ns=timing.wait_ns+inline_spent+call_spent+((pacer_.variable || sw_full_)?sw_collect_wait_ns_:0);
+        pacer_.pin_work_override=0;
+        if(sw_pinned_ && sw_prev_ret_>0) {   /* the cost parts (status pacer.pin.cost_parts): the work splits into the game's CPU up to its Present and the time inside Present that no wait explains (the mod's own CPU, blocking on GPU / own-device fences) */
+            const auto& mk=gpu_marks_[present_count_%gpu_marks_.size()];const std::int64_t calls_at_mark=mk.present==present_count_?mk.calls:0;
+            const std::int64_t game_cpu=std::max<std::int64_t>(0,timing.start_ns-sw_prev_ret_-calls_at_mark);
+            if(pacer_.pin_sample) {pc_game_cpu_.add(game_cpu);pc_in_present_.add(waited_ns-timing.start_ns-idle_ns+calls_at_mark>0?waited_ns-timing.start_ns-(idle_ns-calls_at_mark):0);pc_call_.add(call_spent);pc_xr_wait_.add(timing.wait_ns);pc_inline_.add(inline_spent);pc_collect_.add(sw_collect_wait_ns_);pc_interval_.add(waited_ns-sw_prev_ret_);}
+            if(pin_cost_v2 && mk.present==present_count_ && game_cpu>0) pacer_.pin_work_override=game_cpu;}
+        pacer_.update(waited_ns,idle_ns,frame_.predictedDisplayTime,frame_.predictedDisplayPeriod,steady_pacing && !alternate_enabled && spacewarp_paced);   /* v1703 (user): without frame generation the game runs as fast as it can, no half-rate lock */
         sw_prev_ret_=waited_ns;
         if(pacer_.period_changes!=sw_period_changes_) {   // v1584: the measured refresh period changed (the user switched the rate)
             sw_period_changes_=pacer_.period_changes;char text[96];std::snprintf(text,sizeof text,"xr-refresh: measured display period -> %.1f Hz",pacer_.base>0?1e9/static_cast<double>(pacer_.base):0.);refresh_log_(text);}
@@ -6235,6 +6251,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             // Includes squeeze: holding the calibration pose must not open the native weapon selector.
             if(changes.consume) {controller_input={};settings_consumed=true;}
             if(changes.test_unlock) test_unlock_requested=true;
+            if(changes.cadence) {steamvr_pinned_k_menu=*changes.cadence;try {refresh_log_((std::string("steamvr cadence: ")+(steamvr_pinned_k_menu?std::to_string(steamvr_pinned_k_menu):std::string("auto"))).c_str());} catch(...) {}}
             if(changes.delivery) set_delivery_variant(*changes.delivery);   // v1690 frame delivery test (session only)
             if(changes.renderer) {renderer_live_=settings_.renderer_capable()?*changes.renderer:0;afw::runtime().requested=renderer_live_.load()==2;} // Apply: live
             publish_palm_preview(); // the fit page opened, was nudged, confirmed or left

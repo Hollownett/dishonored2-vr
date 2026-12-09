@@ -29,7 +29,7 @@ inline std::optional<PanelPointer> panel_pointer(const TrackedPose& aim,const Tr
 // 13 px, checked by vr_settings_check for every row) and then the footer band (key boxes B / A, the "In play" hint) at settings_footer_top, settings_footer_height tall. The plate bottom is
 // 524, the footer top 528 and its bottom 558, all inside the 560 px bitmap.
 constexpr int settings_plate_top=440,settings_plate_height=84,settings_footer_top=528,settings_footer_height=30;
-constexpr int settings_row_top=64,settings_row_pitch=25,settings_row_height=23,settings_row_count=15; // v1690: 15 rows (Frame delivery added) end at y=437
+constexpr int settings_row_top=64,settings_row_pitch=23,settings_row_height=21,settings_row_count=16; /* v1719: 16 rows (SteamVR cadence added, pitch 23) end at y=430 */
 class VrSettings {
     bool previous_y_{},previous_a_{},previous_b_{},previous_x_{},previous_trigger_{},previous_left_trigger_{},stick_held_{};
     bool controls_valid_{};
@@ -72,6 +72,7 @@ class VrSettings {
     bool performance_mode_{};
     int renderer_{};          // the Renderer row's selection: 0 native stereo, 1 alternate eye (built-in warp), 2 AFW (vr_preferences.hpp v12)
     int delivery_{3};   // v1703: D, the pinned pacer
+    int cadence_{};     /* v1719: SteamVR cadence, session only: 0 Auto, 2, 3 (the pinned k) */
     int renderer_applied_{};  // what renders now (and is saved); the selection takes effect only on Apply (A on the row)
     bool renderer_capable_{}; // this session started alternate-capable, so every renderer switches live
     bool spacewarp_hold_{};   // spacewarp is on, so performance mode did not start (spacewarp_hold)
@@ -111,7 +112,7 @@ public:
     }
     struct PalmOffsetChange {unsigned side{};PalmOffset value{};};
     struct Changes {std::optional<double> resolution;std::optional<bool> antialiasing;std::optional<int> temporal_aa;std::optional<int> upscale_percent;std::optional<TurnControl::Config> turning;
-                   std::optional<MirrorMode> mirror;std::optional<double> sharpness;std::optional<int> hud_percent;std::optional<bool> controls_hint;std::optional<bool> crosshair;std::optional<bool> scripted_recenter;std::optional<CutsceneMode> cutscene_mode;std::optional<int> renderer;std::optional<int> delivery;
+                   std::optional<MirrorMode> mirror;std::optional<double> sharpness;std::optional<int> hud_percent;std::optional<bool> controls_hint;std::optional<bool> crosshair;std::optional<bool> scripted_recenter;std::optional<CutsceneMode> cutscene_mode;std::optional<int> renderer;std::optional<int> delivery;std::optional<int> cadence;
                    bool recenter{},consume{},opened{},calibrate{},player_measurements{},test_unlock{},controls_guide{};
                    std::optional<PalmOffsetChange> palm_offset;};
     void initialize(double scale,bool aa,TurnControl::Config turning={},MirrorMode mirror=MirrorMode::right_eye,double sharpness=.5,int temporal_aa=2,
@@ -237,6 +238,10 @@ public:
     void set_delivery(int v) noexcept {delivery_=((v%5)+5)%5;}
     void cycle_delivery(int direction) noexcept {set_delivery(delivery_+(direction<0?-1:1));}
     static const wchar_t* delivery_name(int v) noexcept {return v==1?L"B: v1697 send":v==2?L"C: no generated frames":v==4?L"E: D, game thread submits (experimental)":v==3?L"D: pinned pacer (default)":L"A: send at open";}
+    int cadence() const noexcept {return cadence_;}
+    void set_cadence(int v) noexcept {cadence_=v==2||v==3?v:0;}
+    void cycle_cadence(int direction) noexcept {const int order[3]={0,2,3};int i=cadence_==2?1:cadence_==3?2:0;set_cadence(order[(i+(direction<0?2:1))%3]);}
+    static const wchar_t* cadence_name(int v) noexcept {return v==2?L"2 (every other refresh)":v==3?L"3 (every third refresh)":L"Auto";}
     bool renderer_available(int v) const noexcept {return v==0 || renderer_capable_;}
     static const wchar_t* renderer_name(int v) noexcept {return v==1?L"Alternate eye (built-in warp)":v==2?L"AFW (alternate frame warping)":L"Native stereo";}
     // Apply (A, or the pointer on the row's Apply chip): the selection becomes what renders, live. False: nothing to apply or unavailable.
@@ -473,7 +478,8 @@ public:
                 case 11:selected_=11;if(p.u<.5) {calibration_page_=true;out.calibrate=true;} else out.recenter=true;break;
                 case 12:selected_=12;if(p.u>.8 && apply_renderer()) out.renderer=renderer_applied_;else cycle_renderer(1);break; // the Apply chip | cycle
                 case 13:selected_=13;cycle_delivery(p.u<.5?-1:1);out.delivery=delivery_;break;
-                default:selected_=14;if(p.u<.5) out.test_unlock=true;else open_=false;break; // test unlock (left) | close (right)
+                case 14:selected_=14;cycle_cadence(p.u<.5?-1:1);out.cadence=cadence_;break;
+                default:selected_=15;if(p.u<.5) out.test_unlock=true;else open_=false;break; // test unlock (left) | close (right)
             }
         } else if(selected_==0 && horizontal) {
             // Handled below; A does not silently raise resolution.
@@ -492,8 +498,9 @@ public:
         else if(selected_==12 && horizontal) cycle_renderer(horizontal); // choose; nothing changes until Apply
         else if(selected_==12 && a) {if(apply_renderer()) out.renderer=renderer_applied_;else if(!renderer_pending()) cycle_renderer(1);}
         else if(selected_==13 && (horizontal || a)) {cycle_delivery(horizontal?horizontal:1);out.delivery=delivery_;}
-        else if(selected_==14 && horizontal<0) out.test_unlock=true;
-        else if(selected_==14 && a) open_=false;
+        else if(selected_==14 && (horizontal || a)) {cycle_cadence(horizontal?horizontal:1);out.cadence=cadence_;}
+        else if(selected_==15 && horizontal<0) out.test_unlock=true;
+        else if(selected_==15 && a) open_=false;
         if(selected_==0 && horizontal) {
             const auto next=std::clamp(std::round((requested_+horizontal*.1)*10)/10,.5,2.);
             if(next!=requested_) {requested_=next;out.resolution=next;}

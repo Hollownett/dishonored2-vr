@@ -72,6 +72,7 @@ struct FramePacer {
     bool pin_auto{},pin_k1{};
     bool pin_frozen{};                // lab (LAB_PIN_K): pin_auto measures (status, cost) but never changes pinned_k
     bool pin_sample{true};            // set before update(): this frame is focused gameplay (false: the selector freezes; the miss/display tracking goes on)
+    std::int64_t pin_work_override{}; /* set before update(): v2 cost (build/pin-cost-v2): the game's own CPU work, Present arrival - previous return - runtime calls; 0: the usual work */
     std::int64_t pin_gpu_cost{};      // set before update(): GPU-inclusive cost of the previous real frame (0: unknown; pin_gpu_cost_of)
     // 2026-12-07 (D2 v1668 headset, SteamVR 90 Hz, one thread): at k=3 the cost read p50/p95 25.5/28.3 ms while the work read 18.1/24.9, and the game ran k=2 cleanly at that work
     // elsewhere in the session, so k never came down. The spread gives it away: cost p95 - p50 = 2.8 ms against the work's 6.8: `done` sat at release + 2 T + ~3 ms on most frames,
@@ -289,7 +290,7 @@ struct FramePacer {
         const bool on_grid=k>1 && target && ret>=target && ret-target<base/2;
         std::int64_t pin_work=0;
         if(prev_ret) {
-            const auto work=ret-prev_ret-idle;pin_work=work;
+            const auto work=pin_work_override>0?pin_work_override:ret-prev_ret-idle;pin_work=work;
             // Only a gameplay frame's work describes the scene: at most one skipped slot (two periods). A menu, a loading screen
             // or a hitch runs far past that, and on 2026-11-04 such frames (30-60 ms) filled the window and locked the cadence to
             // half rate during play. Reject them and restart the estimate, so the cadence follows the scene, not the last menu.
