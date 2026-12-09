@@ -227,3 +227,12 @@ interval < 1.25 T) for 2 s leaves for 5 s without a trip. Status slots.cool_leav
 (game at 4 ms for 3 s): leaves 2 s in, back 5 s later, never off. Normal cells unchanged (skips 13/17/20/18 per 1000).
 Note: the pinned path itself shows 102-184 Ends within 3/4 period per lab cad run (its cells do not check it) and
 played fine on the headset, so the lab's close-End count is not by itself session-breaking; v1700's spacing kept.
+
+## v1702: HUD overlay images released before generated/repeat Ends (fix 2)
+
+Headset v1700 end_by_overlays: a real frame's End 2.5 ms without a newly released overlay image, 6.1 ms with one
+(generated Ends +0.5 ms with one). In send-at-open mode, before a real-frame End only overlay images held 2 periods or
+longer are released; the rest go out before the next generated or repeat End. Status slots.ov_deferred counts real
+Ends with an overlay still held. Implemented by a Sonnet helper from a written spec (model split), reviewed by Opus.
+The lab has no overlay layer: no effect there (skips 13/17/19/17 per 1000, fps unchanged); the headset decides
+(compare end_by_overlays and end_by_kind with v1700).
