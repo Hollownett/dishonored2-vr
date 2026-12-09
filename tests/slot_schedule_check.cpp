@@ -198,6 +198,7 @@ static void unit_checks() {
     Forecast h;require(h.guard(ms(10))==ms(5),"guard: half a period until known");
     for(int i=0;i<64;++i) h.miss.add(ms(i<56?0.5:30));require(h.guard(ms(10))==ms(10),"guard: at most one period");
     Forecast q;for(int i=0;i<64;++i) q.miss.add(-ms(3));require(q.guard(ms(10))==ms(1),"guard: at least 1 ms");
+    {Forecast s;for(int i=0;i<64;++i) s.note_miss(i%8==0?ms(40):ms(2),ms(10));require(s.guard(ms(10))<=ms(2) && s.stall_misses==8,"guard: misses over a period (stalls) are counted, not learned");}
 }
 
 static std::vector<std::array<double,4>> load(const char* path) {

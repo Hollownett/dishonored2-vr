@@ -2784,7 +2784,7 @@ public:
     std::string submit_json_() const {   // v1698: percentiles from the 0.25 ms histogram, bin upper edge
         const auto pc=[&](double q) {std::uint64_t need=static_cast<std::uint64_t>(std::ceil(q*static_cast<double>(sl_sub_n_))),c=0;for(std::size_t i=0;i<sl_sub_hist_.size();++i) {c+=sl_sub_hist_[i];if(c>=need && c) return 0.25*static_cast<double>(i+1);}return 20.25;};
         const auto n=std::max<std::uint64_t>(sl_sub_n_,1);std::ostringstream o;
-        o<<"{\"n\":"<<sl_sub_n_<<",\"p50_ms\":"<<pc(.5)<<",\"p99_ms\":"<<pc(.99)<<",\"p995_ms\":"<<pc(.995)<<",\"max_ms\":"<<static_cast<double>(sl_sub_max_ns_)/1e6<<",\"over3\":"<<sl_sub_over3_<<",\"skips_per_k\":"<<1000.*static_cast<double>(sl_skips_)/static_cast<double>(std::max<std::uint64_t>(sl_c_.slots,1))<<",\"stages_us\":["<<sl_stage_sum_us_[0]/n<<','<<sl_stage_sum_us_[1]/n<<','<<sl_stage_sum_us_[2]/n<<','<<sl_stage_sum_us_[3]/n<<"],\"staged\":["<<sl_staged_n_<<','<<sl_staged_used_<<','<<sl_staged_miss_<<"]}";return o.str();}
+        o<<"{\"n\":"<<sl_sub_n_<<",\"p50_ms\":"<<pc(.5)<<",\"p99_ms\":"<<pc(.99)<<",\"p995_ms\":"<<pc(.995)<<",\"max_ms\":"<<static_cast<double>(sl_sub_max_ns_)/1e6<<",\"over3\":"<<sl_sub_over3_<<",\"skips_per_k\":"<<1000.*static_cast<double>(sl_skips_)/static_cast<double>(std::max<std::uint64_t>(sl_c_.slots,1))<<",\"stages_us\":["<<sl_stage_sum_us_[0]/n<<','<<sl_stage_sum_us_[1]/n<<','<<sl_stage_sum_us_[2]/n<<','<<sl_stage_sum_us_[3]/n<<"],\"stall_misses\":"<<sl_fc_.stall_misses<<",\"staged\":["<<sl_staged_n_<<','<<sl_staged_used_<<','<<sl_staged_miss_<<"]}";return o.str();}
     int slot_cutoff_now_() const noexcept {return slot_cutoff_pct;}   // v1698: reservations keep the v1697 grid (lab 72 Hz truth: aiming them at the slot opening put real and generated frames 8 deg off during turns, gross 487 of 710 vs 76)
     void apply_delivery_() noexcept {   // A as configured, B v1689's pose moves, C no generated frames, D the pinned pacer
         const int v=delivery_variant;const bool moves=dv_base_replace_;   // v1695: B = real frames as drawn (v1694), no longer the layer move
@@ -5175,7 +5175,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         for(auto& p:sl_sent_) if(!p.learned) {   // finished times: GPU lag and the miss of the slot's forecast
             const std::int64_t done=p.ready?p.ready:sl_stamps_?sl_stamps_->done_at(p.copy):0;if(!done) continue;
             p.learned=true;sl_fc_.lag.add(done-p.start-p.blocked);sl_trace_("F",p.slot,p.start,done,p.blocked,0);
-            for(const auto& g:sl_guess_) if(g.forecast && g.slot>p.slot-T/2 && g.slot<=p.slot+T/2) {sl_fc_.miss.add(done-g.forecast);break;}
+            for(const auto& g:sl_guess_) if(g.forecast && g.slot>p.slot-T/2 && g.slot<=p.slot+T/2) {sl_fc_.note_miss(done-g.forecast,T);break;}
         }
         if(sl_prev_start_) sl_fc_.interval.add(start-sl_prev_start_-sl_blocked_ns_);sl_prev_start_=start;sl_blocked_ns_=0;
         const auto now=cpu_time_ns();const auto lag=sl_fc_.lag.size()?sl_fc_.gpu_lag():T;

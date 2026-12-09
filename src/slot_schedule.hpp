@@ -29,6 +29,11 @@ struct Forecast {
     Ring<32> lag;       // the frame's images finished on the GPU - its Present start
     Ring<64> miss;      // actual finished - forecast finished (without the guard)
     int guard_pct{95};
+    std::uint64_t stall_misses{};
+    // v1698 (lab 72 Hz truth): a frame finished more than a period after its forecast was held up by a stall (the runtime's End, a hitch),
+    // which no guard (at most one period) covers; learning it pinned the guard at a full period for seconds and every frame was reserved a
+    // slot too far out (real and generated frames 8 deg off while turning). Such samples are counted, not learned.
+    void note_miss(std::int64_t x,std::int64_t period) noexcept {if(period>0 && x>period) {++stall_misses;return;}miss.add(x);}
     void reset() noexcept {interval.clear();lag.clear();miss.clear();}
     // The median of the last 8; a slowdown is followed in two frames (both newest slower: the smaller of them), a single hitch is ignored.
     std::int64_t frame_interval() const noexcept {

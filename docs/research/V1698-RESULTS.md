@@ -141,3 +141,24 @@ both builds. The "p99.5 < 3 ms" part of the gate is not reachable as SteamVR cou
 inside it); the mod's own share (opening -> End call) is the status's stages_us[0..2]. The lab's game finishes frames on
 forecast, so it cannot reproduce the headset's late frames (the 25 % in v1697); whether v1698 removes them is for the
 headset to show (tools/steamvr_session_report.py + slots.submit.stages_us).
+
+## v1699 (2026-12-09 morning, lab only): the 8 deg offset found and fixed
+
+Cause, found with the lab (72 Hz truth marker, SteamVR End cost + its 2 % 10-60 ms stalls): a stall makes a frame finish
+10-60 ms after its forecast; that miss went into the reservation guard's ring, its 97th percentile jumped to the cap (a
+full period), and every following frame was reserved a slot too far out until the samples aged away: real and generated
+frames ~8 deg off while turning, for seconds at a time. Evidence: guard_ms 13.89 (= T, pinned) at cutoff 0 vs 8.65 at 50;
+with stalls off the windows vanish (gross 16 / 0); with guard pct 50 they drop to 27 / 3. The shipped mid-slot grid had
+it too (gross 75-79 of 710 at 72 Hz in v1697 and v1698), and so does the v1697 mode-entry blip.
+
+Fix (src/slot_schedule.hpp Forecast::note_miss): a miss larger than one period is a stall that no guard (capped at one
+period) can cover; it is counted (status slots.submit.stall_misses), not learned. Unit check added (slot_schedule_check).
+
+| row (stalls on) | before: gross / turn p99 / real fps | v1699: gross / turn p99 / real fps |
+|---|---|---|
+| 72 Hz 22 ms | 75-79 / 0.75-0.94 deg / 43.0-43.9 | 6-7 / 0.52-0.59 deg / 44.0-44.2 |
+| 90 Hz 16 ms | 2 / 1.54-2.02 deg / 57.7-58.5 | 1-2 / 1.31-1.32 deg / 59.6-59.7 |
+| 120 Hz 12 ms | 5 / 2.90-3.59 deg / 74.0-74.2 | 2 / - / 75.3 |
+
+Holes and late frames unchanged (72 Hz 2.4-2.5 % / 1.0-1.1 %, 90 Hz 4.0 % / 1.7 %). Reservations at the slot opening
+(cutoff 0) re-tested with the fix: still worse (72 Hz gross 53, real fps -2 to -8 %, no fewer skips): stays dropped.
