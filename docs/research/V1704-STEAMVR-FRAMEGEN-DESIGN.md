@@ -188,3 +188,15 @@ Costs:
 
 Remaining freezes (about 60-90 per 10 s) are still "none planned". Their cause is next on the list: gaps longer than
 the p90-of-8 forecast, or the plan's start slot. The mid-frame top-up stays the fallback if the headset shows them.
+
+## 11. Coverage forecast: p90 vs max of the last 8 (lab, 3 alternating runs each, 12 stores)
+
+| | p90 frozen / jump p99 / posted | max of 8 |
+|---|---|---|
+| 120 Hz | 7.5 % / 1.78 deg / 1177 | 6.3 % / 1.78 deg / 1292 |
+| 90 Hz | 7.4 % / 2.31 deg / 895 | 6.3 % / 2.57 deg / 1026 |
+
+Max-of-8 saves about 1 point of freezes for 10-15 % more generated passes, which costs GPU time the lab does not
+model. The default stays p90 (`slot_gen_cover_pct`, lab `LAB_COVER_PCT`). About 6-7 % frozen is this approach's floor
+on the v1702 trace. Further gains need the next real frame sooner, or a mid-frame top-up (section 10). The headset
+session decides whether that is needed.
