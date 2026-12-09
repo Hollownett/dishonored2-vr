@@ -163,3 +163,28 @@ Next: top-up generation, as Fable section 4 step 3. When the frame thread sees a
 the render thread makes one pass at a safe point. This needs the last real frame's inputs kept until then. A written
 spec comes first, then Sonnet implements it. The real-frame jump (about 2.3 deg p99) is a separate problem: real frames
 shown after the slot they were redrawn for.
+
+## 10. v1705: 12 stores instead of a mid-frame top-up
+
+The inventory of the generation pass (about 600 lines, keyed to the current frame number) showed a top-up made in the
+middle of the game's next frame would need all of these:
+- a GPU copy of the game's depth: the pass borrows the live texture today;
+- snapshots of the cameras, views, history and turn lines;
+- mid-frame work on the game's context, with its state saved and restored. This class of work caused the v1421 and
+  v1444 hangs.
+
+Generated frames live in the mod's own textures, not in SteamVR swapchains, so the plan can simply reach further:
+- kPools 8 -> 12 and kMaxGen 7 -> 11. The chain pools stay at 4, so SteamVR's swapchain budget is unchanged.
+- Lab, 3 alternating runs each, v1702 trace:
+
+| | 8 stores, frozen / jump p99 | 12 stores |
+|---|---|---|
+| 120 Hz | 20.4 % / 2.14 deg | 8.2 % / 1.76 deg |
+| 90 Hz | 9.3 % / 2.14 deg | 6.9 % / 2.49 deg (within noise) |
+
+Costs:
+- About 36 MB of VRAM per store at headset eye size.
+- The GPU time of the extra passes, which the lab does not model. The headset's real fps in heavy rooms will show it.
+
+Remaining freezes (about 60-90 per 10 s) are still "none planned". Their cause is next on the list: gaps longer than
+the p90-of-8 forecast, or the plan's start slot. The mid-frame top-up stays the fallback if the headset shows them.
