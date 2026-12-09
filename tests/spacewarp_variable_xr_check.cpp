@@ -86,7 +86,7 @@ XrResult XRAPI_CALL end_hook(XrSession s,const XrFrameEndInfo* i) {
     Track t(2);steamvr_rules(true);
     if(gpu_tail_ms>0 && i) wait_gpu();
     // LAB_STEAM_COST: SteamVR's measured xrEndFrame cost (headset v1582, 2026-12-02: 1.6 ms mean, 71 ms max): 1-2 ms each, 2 % of them 10-60 ms
-    if(steamvr && std::getenv("LAB_STEAM_COST")) {static std::mt19937 rng(5);std::uniform_real_distribution<double> u(0.,1.);double ms;{std::lock_guard<std::mutex> l(hooks);ms=u(rng)<.02?10+50*u(rng):(std::getenv("LAB_STEAM_END_MS")?std::atof(std::getenv("LAB_STEAM_END_MS"))*(.75+.5*u(rng)):1+u(rng));}   // LAB_STEAM_END_MS: the mean (headset v1687: 3.6 ms)
+    if(steamvr && std::getenv("LAB_STEAM_COST")) {static std::mt19937 rng(5);std::uniform_real_distribution<double> u(0.,1.);double ms;{std::lock_guard<std::mutex> l(hooks);ms=(u(rng)<.02 && !std::getenv("LAB_STEAM_NO_STALLS"))?10+50*u(rng):(std::getenv("LAB_STEAM_END_MS")?std::atof(std::getenv("LAB_STEAM_END_MS"))*(.75+.5*u(rng)):1+u(rng));}   // LAB_STEAM_END_MS: the mean (headset v1687: 3.6 ms)
         const auto from=now_ns(),until=from+static_cast<std::int64_t>(ms*1e6);while(now_ns()<until) {if(until-now_ns()>2'000'000) Sleep(1);else YieldProcessor();}
         if(ms>=10) {std::lock_guard<std::mutex> l(hooks);rt_hitches.push_back({from,until});}}
     // LAB_PRE_END_MS=m: an exponentially distributed delay (mean m ms) before the End, standing in for what the lab lacks (the headset's own-device copies / GPU waits before xrEndFrame)

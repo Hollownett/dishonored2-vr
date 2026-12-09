@@ -126,3 +126,18 @@ compositor pacing only.
 | lab runs, builds, packaging, sims | Opus (main) | one timing lab at a time; 3 game sims, one each, no loop |
 
 No Sonnet change failed its gate twice, so the hand-over rule was never triggered.
+
+### The gate split by who causes the skip (lab, LAB_STEAM_NO_STALLS=1: SteamVR's End cost kept, its random 2 % 10-60 ms stalls off)
+
+| row | v1697 skipped/1000 | v1698 skipped/1000 | submit p99.5 ms v1697 / v1698 (opening -> End return, SteamVR End ~3 ms inside) |
+|---|---|---|---|
+| 72 Hz 22 ms | 0 | 0 | 8.6 / 8.2 (deadline 13.9) |
+| 90 Hz 16 ms | 0 | 0 | 7.7 / 7.8 (deadline 11.1) |
+| 120 Hz 33 ms | 0 | 0 | 6.7 / 6.8 (deadline 8.3) |
+| 120 Hz 12 ms | 0 | 0 | 6.1 / 6.5 (deadline 8.3) |
+
+So in the lab every remaining skip is one of SteamVR's own End stalls; the mod-caused part meets the < 5 per 1000 gate in
+both builds. The "p99.5 < 3 ms" part of the gate is not reachable as SteamVR counts the submit (its own End, ~3 ms, is
+inside it); the mod's own share (opening -> End call) is the status's stages_us[0..2]. The lab's game finishes frames on
+forecast, so it cannot reproduce the headset's late frames (the 25 % in v1697); whether v1698 removes them is for the
+headset to show (tools/steamvr_session_report.py + slots.submit.stages_us).
