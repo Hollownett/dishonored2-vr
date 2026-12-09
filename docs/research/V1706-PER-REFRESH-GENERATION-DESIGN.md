@@ -125,3 +125,31 @@ Gate:
 - With the budget, real fps must then stay at least 95 % of real fps with generation off, at 90 and 120 Hz. Frozen
   share and jump p99 are reported.
 - Then a headset A/B against D.
+
+## Budget result (lab, serial GPU model: game GPU 15 ms, pass 6.8 ms)
+
+| 120 Hz unless noted | real fps | passes per real frame | frozen |
+|---|---|---|---|
+| no generation | 40.4 | - | (34 %: one-pass rule, no cost measured) |
+| 6.8 ms, budget off (v1705 behaviour) | 9.8 | 11 | 7 % |
+| 6.8 ms, budget | 32.4 | 1.0 | 71 % |
+| 6.8 ms, budget, 90 Hz | 33.8 | 0.9 | 60 % |
+| 3 ms, budget | 32.9 | 2.0 | 45 % |
+
+- The budget removes the collapse.
+- Only about 7-10 ms of GPU is idle per game frame, so it can afford less than one generated pass per real frame,
+  and most refreshes become repeats.
+- Real fps stays at 0.83 x because of the per-real-frame retarget pass, which costs a full pass and sits outside
+  the budget.
+
+**Conclusion.** On this GPU at these settings, the game plus one pass per gap fits only when
+game_gpu + (k-1) x pass <= k x T:
+- 90 Hz, k=2: 15 + 6.8 = 21.8 <= 22.2. Fits: 45 fps real plus 45 generated, the same 2:1 cadence the Virtual
+  Desktop path uses.
+- 120 Hz: no k fills every slot at 6.8 ms per pass.
+
+The levers, in order:
+1. The pass cost. 6.8 ms measured in game is an upper bound against about 4 ms in the bench for both eyes, so measure
+   the breakdown and cut it.
+2. Skip the retarget pass for a real frame that is on time.
+3. Choose the cadence by the fill rule above. That is D with a correct cost model, instead of a k that climbs.
