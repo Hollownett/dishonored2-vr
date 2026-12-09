@@ -217,3 +217,8 @@ Plan items still open:
 - Paths are still chosen by runtime name: the VDXR versus one-thread split in `spacewarp_thread_ready_`. This is
   untouched because the plan keeps the Virtual Desktop path as it is.
 - No runtime other than SteamVR has been measured.
+
+Correction to section 12: the own-device choice is already a capability check by default. With no knob file,
+`dxgi_probe.cpp:22331` sets 1: every runtime but Virtual Desktop. Creation failures and a refused binding fall back to
+the game's device. The "SteamVR only" branch applies only to the explicit `steamvr` knob value. What still uses the
+runtime's name is the Virtual Desktop path itself, which the plan keeps unchanged.
