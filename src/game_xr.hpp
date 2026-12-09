@@ -2808,7 +2808,7 @@ std::int64_t sw_prev_ret_{};
        first XR_FRAME_DISCARDED / XR_ERROR_CALL_ORDER_INVALID from such a call, 3 Waits in a row under half a period after the last (SteamVR's +2 ns lock), or a call over 250 ms. */
     inline static bool steamvr_game_thread_end{};inline static std::atomic<bool> gt_tripped_{};inline static std::atomic<const char*> gt_trip_reason_{""};
     std::mutex sw_gt_mutex_;std::atomic<std::uint64_t> gt_ends_{},gt_begins_{},gt_discarded_{},gt_order_errors_{},gt_short_waits_{},gt_ends_close_{},gt_gen_dropped_{};
-    std::atomic<std::int64_t> gt_last_end_ns_{};std::atomic<bool> gt_drop_gen_{},gt_logged_{};std::uint64_t gt_short_run_{};
+    std::atomic<std::int64_t> gt_last_end_ns_{};std::atomic<bool> gt_drop_gen_{},gt_logged_{};std::uint64_t gt_short_run_{};std::uint32_t gt_slow_run_{};   /* v1717: consecutive game-thread calls over one period */
     bool gt_enabled_() const noexcept {return steamvr_game_thread_end || delivery_variant==4;}
     bool gt_active_() const noexcept {return gt_enabled_() && !gt_tripped_.load();}
     void gt_trip_(const char* why) noexcept {
@@ -2834,7 +2834,7 @@ std::int64_t sw_prev_ret_{};
         if(r==XR_FRAME_DISCARDED) {++gt_discarded_;gt_trip_("XR_FRAME_DISCARDED");}
         else if(r==XR_ERROR_CALL_ORDER_INVALID) {++gt_order_errors_;gt_trip_("XR_ERROR_CALL_ORDER_INVALID");}
         if(d>250'000'000) gt_trip_("frame call over 250 ms");
-        if(d>period) gt_drop_gen_.store(true);
+        if(d>period) {gt_drop_gen_.store(true);if(++gt_slow_run_>=3) gt_trip_("3 game-thread frame calls over one period");} else gt_slow_run_=0;   /* v1717 */
         return r;
     }
     bool sw_flow_{},sw_pinned_{};   // flow pacing active this frame
@@ -5067,7 +5067,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     template<class F> XrResult rt_timed_(F&& f) {const auto from=cpu_time_ns();const XrResult r=f();const auto d=cpu_time_ns()-from;if(d>sw_rt_max_ns_.load(std::memory_order_relaxed)) sw_rt_max_ns_.store(d,std::memory_order_relaxed);return r;}
     template<class F> XrResult frame_call_(int kind,F&& f) {
         if(!sw_full_ || !sw_thread_alive_ || std::this_thread::get_id()==sw_thread_id_) return f();
-        if(kind>0 && !sl_mode_ && gt_active_()) return gt_frame_call_(kind,f);
+        if(kind==2 && !sl_mode_ && gt_active_()) return gt_frame_call_(kind,f);   /* v1717: only End moves to the game thread; Wait+Begin stay on the frame thread (v1716 Begin there blocked ~89 ms after each generated End: SteamVR AlreadySubmitted) */
         std::unique_lock<std::mutex> l(sw_job_mutex_);
         const auto posted=cpu_time_ns();
         sw_call_=std::function<XrResult()>(std::forward<F>(f));sw_call_kind_=kind;sw_call_state_=1;sw_job_cv_.notify_all();
