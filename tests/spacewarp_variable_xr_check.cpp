@@ -34,7 +34,7 @@ int failures=0;
 void require(bool ok,const std::string& what) {if(!ok) {std::printf("FAIL %s\n",what.c_str());++failures;}}
 struct Case {double end_block{},hz{72},work{12},jitter{1},gen{1.5},safe_gap{2},grace{0},deadline{.75},far_m{100},walk{0},clock_jitter{.0003};int depth{1};bool resize{},ramp{},switching{},variable{},retarget{true},steamvr{},stalls{},always{true},stress{},authored{},latch{};double seconds{5},warm_s{0},hitch_at{-1},hitch_ms{40},step_ms{0},step_from{-1},step_to{-1};const char* name="";};
 struct Result {double real_end_p50{-1},real_end_p95{-1},modal_pct{},mismatch_pct{},late_gen_pct{},after_hitch_ok{-1};int k_end{},modal_step{},flaps{},k_changes{};double recover_s{-1},cost_p50{},cost_p95{},stall_pct{};int excused{};std::uint64_t late_src{},misses{};std::string pin;double real_fps{},shown_fps{},yaw_rms{},yaw_p99{},pos_rms{},pos_p99{},worst_ms{},holes{},late_end{};
-    std::array<std::uint64_t,6> block{};double latch_off{-1},latch_back{-1},passes_per_real{};std::array<std::uint64_t,5> src{};std::uint64_t q_queued{},q_cancel{},q_press{},q_pdt{},q_same{},overlap_other{};std::array<std::uint64_t,5> q_wait{};std::string overlap_text;std::uint64_t generated{},submitted{},claimed{},late{},errors{},failures{},stuck{},finish_us{};std::size_t backwards{};std::uint64_t owner_violations{},ends_close{},ends_close_counted{};std::string skip,slots;};
+    std::array<std::uint64_t,6> block{};double latch_off{-1},latch_back{-1},passes_per_real{};std::array<std::uint64_t,5> src{};std::uint64_t q_queued{},q_cancel{},q_press{},q_pdt{},q_same{},overlap_other{};std::array<std::uint64_t,5> q_wait{};std::string overlap_text;std::uint64_t generated{},submitted{},claimed{},late{},errors{},failures{},stuck{},finish_us{};std::size_t backwards{};std::uint64_t owner_violations{},ends_close{},ends_close_counted{},overlap_frame{};std::string gt;std::string skip,slots;};
 std::mutex hooks;std::vector<std::pair<XrTime,std::int64_t>> ends;std::vector<char> end_main,end_real;std::vector<std::int64_t> wait_rets;std::thread::id main_thread;struct Call {char what;std::int64_t at;XrTime display;bool main;};std::vector<Call> calls;   // display time, when it was ended
 std::vector<std::pair<std::int64_t,std::int64_t>> rt_hitches;   // LAB_STEAM_COST: the injected runtime End hitches (wall from, to)
 std::int64_t open_off=INT64_MAX;std::vector<XrTime> waits;           // the earliest wait return before its display time: when a slot opens
@@ -42,12 +42,14 @@ struct Shown {double yaw,x,y;bool gen{};};std::map<XrTime,Shown> shown;         
 double end_block=0;   // SteamVR: the share of xrEndFrame calls that block 5-12 ms (user 2026-12-01: 16 % of due times fell inside the Present hook, calls up to 39 ms)
 // SteamVR's rules (v1453 broke the session with each): every frame call from ONE thread for the session's life; never two ends within 3/4 of a
 // period (two submits in one compositor frame). Counted per run; each is a protocol error in safe().
-bool steamvr=false;std::thread::id frame_owner{};std::uint64_t owner_violations=0,ends_close=0;std::int64_t last_end_at=0;
-void steamvr_rules(bool end) {
+bool steamvr=false;std::thread::id frame_owner{},wait_owner{};std::uint64_t owner_violations=0,ends_close=0;std::int64_t last_end_at=0;
+void steamvr_rules(bool end,int kind=0) {
     if(!steamvr) return;
     {std::lock_guard<std::mutex> l(hooks);if(calls.size()<4000) calls.push_back({end?'E':'?',now_ns(),0,std::this_thread::get_id()==main_thread});}
     std::lock_guard<std::mutex> l(hooks);const auto me=std::this_thread::get_id();
-    if(frame_owner==std::thread::id{}) frame_owner=me;else if(frame_owner!=me) {frame_owner=me;++owner_violations;}   // a change of thread (one is allowed: the frame thread starts)
+    if(std::getenv("LAB_GAME_THREAD_END")) {   /* the owner rule per call kind: the Wait owner is fixed (one hand-over), Begin and End may come from either thread */
+        if(kind==0) {if(wait_owner==std::thread::id{}) wait_owner=me;else if(wait_owner!=me) {wait_owner=me;++owner_violations;}}}
+    else if(frame_owner==std::thread::id{}) frame_owner=me;else if(frame_owner!=me) {frame_owner=me;++owner_violations;}   // a change of thread (one is allowed: the frame thread starts)
     if(end) {const auto now=now_ns();if(last_end_at && now-last_end_at<sim::control.period*3/4) {++ends_close;if(std::getenv("LAB_CLOSE")) std::printf("   close End %.3f s gap %.2f ms kind %d%c",static_cast<double>(now%100000000000)*1e-9,static_cast<double>(now-last_end_at)/1e6,d2vr::GameXr::lab_slot_kind.load(),10);}last_end_at=now;}
 }
 // LAB_GPU_TAIL=ms: the game's GPU work of a frame finishes that long after its Present is called. The runtime's end of a REAL frame (queued behind it
@@ -81,14 +83,14 @@ XrResult XRAPI_CALL locate_hook(XrSession s,const XrViewLocateInfo* i,XrViewStat
 XrResult XRAPI_CALL acquire_hook(XrSwapchain c,const XrSwapchainImageAcquireInfo* i,uint32_t* x) {Track t(4);return real_acquire(c,i,x);}
 XrResult XRAPI_CALL image_wait_hook(XrSwapchain c,const XrSwapchainImageWaitInfo* i) {Track t(5);return real_image_wait(c,i);}
 XrResult XRAPI_CALL release_hook(XrSwapchain c,const XrSwapchainImageReleaseInfo* i) {Track t(6);return real_release(c,i);}
-XrResult XRAPI_CALL begin_hook(XrSession s,const XrFrameBeginInfo* i) {Track t(1);steamvr_rules(false);return sim::begin_frame(s,i);}
+XrResult XRAPI_CALL begin_hook(XrSession s,const XrFrameBeginInfo* i) {Track t(1);steamvr_rules(false,1);return sim::begin_frame(s,i);}
 void truth_capture(XrTime d);
 std::map<XrTime,std::int64_t> wait_ret_at;std::vector<double> end_sub_ms;std::string steamvr_metric_line;   // LAB_SUBMIT_RULE: wait return per display time; per End: submit delay (ms)
 bool steamvr_last_late=false,steamvr_skip=false;std::uint64_t steamvr_late_ends=0,steamvr_late0=0;std::string deadline_line;double deadline_per_k=0;std::vector<double> steamvr_end_phase;
 std::int64_t steamvr_t0=0;
 int last_chain_class=-1;std::uint64_t chain_switches=0,chain_switches0=0;   /* LAB_END_SWITCH_MS */
 XrResult XRAPI_CALL end_hook(XrSession s,const XrFrameEndInfo* i) {
-    Track t(2);steamvr_rules(true);
+    Track t(2);steamvr_rules(true,2);
     if(gpu_tail_ms>0 && i) wait_gpu();
     // LAB_STEAM_COST: SteamVR's measured xrEndFrame cost (headset v1582, 2026-12-02: 1.6 ms mean, 71 ms max): 1-2 ms each, 2 % of them 10-60 ms
     if(steamvr && std::getenv("LAB_STEAM_COST")) {static std::mt19937 rng(5);std::uniform_real_distribution<double> u(0.,1.);double ms;{std::lock_guard<std::mutex> l(hooks);ms=(u(rng)<.02 && !std::getenv("LAB_STEAM_NO_STALLS"))?10+50*u(rng):(std::getenv("LAB_STEAM_END_MS")?std::atof(std::getenv("LAB_STEAM_END_MS"))*(.75+.5*u(rng)):1+u(rng));
@@ -305,7 +307,7 @@ Result run(const Case& k) {
     sim::chains.clear();sim::spaces.clear();sim::instantiated=sim::session_created=false;
     if(std::getenv("LAB_GPU_TAIL")) gpu_tail_ms=std::atof(std::getenv("LAB_GPU_TAIL"));gpu_done_at=0;
     sim::configure(device.Get());sim::control.paced=true;sim::control.period=sim::control.advance=period;ends.clear();shown.clear();rt_hitches.clear();open_off=INT64_MAX;
-    steamvr=k.steamvr;end_block=k.end_block;steamvr_t0=0;steamvr_stall_at=0;frame_owner={};owner_violations=ends_close=0;last_end_at=0;end_main.clear();end_real.clear();end_sub_ms.clear();wait_ret_at.clear();steamvr_metric_line.clear();wait_rets.clear();calls.clear();main_thread=std::this_thread::get_id();
+    steamvr=k.steamvr;end_block=k.end_block;steamvr_t0=0;steamvr_stall_at=0;frame_owner=wait_owner={};owner_violations=ends_close=0;last_end_at=0;end_main.clear();end_real.clear();end_sub_ms.clear();wait_ret_at.clear();steamvr_metric_line.clear();wait_rets.clear();calls.clear();main_thread=std::this_thread::get_id();
     sim::keep_last_released=((k.steamvr && std::getenv("LAB_ONE_THREAD")) || std::getenv("LAB_TRUTH")) && !std::getenv("LAB_SHOW_ACQUIRED");   /* LAB_SHOW_ACQUIRED: a runtime that shows the last ACQUIRED image (SteamVR unverified, 2026-12-08) */   /* truth: a real runtime shows the last RELEASED image */{std::lock_guard<std::mutex> l(ov_mutex);active_calls.clear();overlaps={};}   // step 2: xrEndFrame shows the last released image
     sim::control.head.position={0,1.65f,0};d2vr::GameXr::slot_space_from_start=std::getenv("LAB_OLD_SPACING")==nullptr;d2vr::GameXr::slot_far_first=std::getenv("LAB_FAR_FIRST")!=nullptr;d2vr::GameXr::slot_retarget=std::getenv("LAB_SLOT_RETARGET")!=nullptr;d2vr::GameXr::slot_legacy_send=std::getenv("LAB_LEGACY_SEND")!=nullptr;d2vr::GameXr::slot_real_via_out=std::getenv("LAB_OLD_CHAINS")==nullptr;   /* v1698: the v1697 send thread (in-slot wait + spacing sleep + fresh repeats) */steamvr_late_ends=0;steamvr_skip=false;steamvr_end_phase.clear();
     // LAB_HEAD=deg: the head yaws +-deg at 0.7 Hz (headset play: the head is never still); the truth check is head-independent (each frame's
@@ -324,7 +326,7 @@ Result run(const Case& k) {
     Result out;
     {
         std::mt19937 rng(11);std::uniform_real_distribution<double> uni(0.,1.);
-        d2vr::GameXr::own_device_wanted=std::getenv("LAB_OWN_DEVICE")?2:0;   /* the product's SteamVR path: session on the mod's own device, 8 gen stores (2 = even without a runtime name) */
+        d2vr::GameXr::steamvr_game_thread_end=std::getenv("LAB_GAME_THREAD_END")!=nullptr;d2vr::GameXr::gt_tripped_=false;d2vr::GameXr::own_device_wanted=std::getenv("LAB_OWN_DEVICE")?2:0;   /* the product's SteamVR path: session on the mod's own device, 8 gen stores (2 = even without a runtime name) */
         d2vr::GameXr xr(device.Get(),size,size,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,nullptr,true,true,true,true,1,{}, {},true,&dispatch);
         if(const char* g=std::getenv("LAB_GUARD")) xr.slot_guard_pct=std::atoi(g);xr.spacewarp_force_inline=k.steamvr;xr.spacewarp_force_one_thread=xr.spacewarp_one_thread=k.steamvr && std::getenv("LAB_ONE_THREAD");d2vr::safe_mid::mask=d2vr::safe_mid::mask_all;d2vr::safe_mid::hooks_ok=true;d2vr::safe_mid::waits_ok=true;
         xr.spacewarp_per_slot=std::getenv("LAB_PER_SLOT")!=nullptr;xr.vd_pin_k3=std::getenv("LAB_VD_K3")!=nullptr;xr.steamvr_pinned_k_force=std::getenv("LAB_PIN_K")?std::atoi(std::getenv("LAB_PIN_K")):0;xr.steamvr_half_pinned=!std::getenv("LAB_AUTO_RATE");xr.steamvr_pacing=std::getenv("LAB_FLOW")!=nullptr;xr.steamvr_resize_recover=!std::getenv("LAB_LEGACY_RESIZE");xr.steamvr_queue_half_horizon=!std::getenv("LAB_QH_OLD_HORIZON");xr.steamvr_queue_half=std::getenv("LAB_QUEUE_HALF") && std::atoi(std::getenv("LAB_QUEUE_HALF"))==1;xr.steamvr_queued_real=!(std::getenv("LAB_QUEUED") && std::atoi(std::getenv("LAB_QUEUED"))==0);   // 2026-12-05 (step 2): LAB_QUEUED=0 the real frame waits for its slot, 1 (default) it is queued
@@ -436,7 +438,8 @@ Result run(const Case& k) {
         out.q_queued=xr.spacewarp_q_queued-q0;out.q_cancel=xr.spacewarp_q_cancelled-qc0;out.q_press=xr.spacewarp_q_backpressure-qp0;out.q_pdt=xr.spacewarp_q_pdt_miss-qd0;out.q_same=xr.spacewarp_q_same_slot-qs0;
         out.passes_per_real=reals?static_cast<double>(xr.spacewarp_generated+xr.spacewarp_retargeted-pass0)/static_cast<double>(reals):0;
         {std::lock_guard<std::mutex> ol(ov_mutex);for(std::size_t a=0;a<7;++a) for(std::size_t b=a;b<7;++b) if(overlaps[a][b]) {
-            out.overlap_text+=std::string(" ")+ov_names[a]+"x"+ov_names[b]+"="+std::to_string(overlaps[a][b]);if(a!=0 && b!=0) out.overlap_other+=overlaps[a][b];}}
+            out.overlap_text+=std::string(" ")+ov_names[a]+"x"+ov_names[b]+"="+std::to_string(overlaps[a][b]);if(a!=0 && b!=0) out.overlap_other+=overlaps[a][b];if(a!=0 && b!=0 && b<=2) out.overlap_frame+=overlaps[a][b];}}   /* begin/end against begin/end on another thread */
+        out.gt=xr.gt_json_();
         if(std::getenv("LAB_COUNTERS")) {const auto b=xr.spacewarp_brief_json();const auto i=b.find("\"pacing\"");std::printf("   pacer: %s | %.160s\n",i==std::string::npos?"?":b.substr(i,b.find('}',i)-i+1).c_str(),xr.pacer_status_json().c_str());}
         if(std::getenv("LAB_COUNTERS")) std::printf("   counters: late_slot %llu late_wait %llu steam aimed %llu gone %llu resets %llu inline_late %llu gen %llu sent %llu\n",
             (unsigned long long)xr.spacewarp_late_slot,(unsigned long long)xr.spacewarp_late_wait,(unsigned long long)xr.spacewarp_steam_aimed,(unsigned long long)xr.spacewarp_steam_gone,
@@ -538,6 +541,8 @@ void print(const Case& k,const Result& r) {
 void safe(const Case& k,const Result& r) {
     const std::string n=k.name;
     require(r.errors==0,n+": no frame call out of order");
+    if(std::getenv("LAB_GAME_THREAD_END") && k.steamvr) {std::printf("   %s: steamvr_game_thread_end %s overlap begin/end %llu%c",n.c_str(),r.gt.c_str(),static_cast<unsigned long long>(r.overlap_frame),10);
+        require(r.overlap_frame==0,n+": no Begin/End overlapping another Begin/End");require(r.gt.find("\"tripped\":0")!=std::string::npos,n+": the latch did not trip: "+r.gt);}
     require(r.owner_violations<=1,n+": every frame call from one thread (SteamVR; one hand-over to the frame thread): "+std::to_string(r.owner_violations)+" changes");
     if(r.ends_close) std::printf("   %s: %llu frame ends closer than 3/4 period (SteamVR: two submits in one compositor frame)\n",n.c_str(),static_cast<unsigned long long>(r.ends_close));require(r.failures==0,n+": no spacewarp failure");require(r.stuck==0,n+": never stuck");require(r.backwards==0,n+": display times go forward");
 }
@@ -578,6 +583,7 @@ int lab(int argc,char** argv) {
             const double T=1000./hz;const int kmax=std::max(2,static_cast<int>(50./T));const auto want=[&](double m) {int k=2;while(k<kmax && k*T*1.02<m) ++k;return k;};
             std::printf("%-10s %4.0f %5.1f  %5.1f/%5.1f      | %d %6.1f   | %5.1f      | %5.2f                       | %d: %5.1f    | %d         | %5.2f     | %.2f  stall %4.1f%% holes %4.1f%%  %s%c",path,hz,1000./ms,r.cost_p50,r.cost_p95,r.k_end,r.real_fps,r.late_gen_pct,r.real_end_p95,r.modal_step,r.modal_pct,r.k_changes,r.recover_s,r.yaw_rms,r.stall_pct,100*r.holes,what,10);
             safe(c,r);const std::string n=std::string(path)+" "+std::to_string(static_cast<int>(hz))+" Hz "+std::to_string(ms)+" ms "+what+": ";
+            if(std::getenv("LAB_GAME_THREAD_END") && !vd) require(r.gt.find("\"ends\":0,")==std::string::npos,n+"the game thread ended real frames");
             require(r.late_src==0,n+"no slot source late");
             if(vd && !std::getenv("LAB_VD_K3")) {if(ms<=2*T) require(r.late_gen_pct<=5,n+"late generated frames <= 5 % (VD, a game that fits k=2)");return r;}   // VD without its k >= 3 rule: k stays 2
             if(vd) {   // VD with the k >= 3 rule (LAB_VD_K3): no late generated frame, the k of the cost (k 1<->2 is VD's own: a game that fits 2T is checked for lateness only)
