@@ -175,3 +175,29 @@ Lab, serial GPU, game CPU 22 ms + GPU 15 ms:
 | 90 Hz | 436 | 333 (76 %), frozen 26 % | 368 (84 %), frozen 18 % | |
 
 "Frozen" counts repeats; SteamVR still reprojects head rotation on them.
+
+## v1708: held frames (headset v1707: "a frame not aligned with my head about every second or two")
+
+Data from the v1707 trace (324 s, mostly 90 Hz):
+- Generated frames always showed in their own slot.
+- Holds: 2.4 late reals a second, 83 % of them after a missed slot.
+- Repeat runs of 2 or more: 1.35 a second.
+- In about 4 slots a second a finished real waited for its own reserved slot (freezes[1]).
+- Repeats carry their drawn pose. SteamVR corrects head rotation, but not the game's stick turn, its walk, or head translation.
+
+The two fixes, as Fable 5.2 recommended:
+1. `slot_early_real`: a slot that would repeat a second time shows a finished pending real.
+2. `slot_hold_move`: late reals and repeats are moved by the game's turn and walk lines since drawn. The SlotLate lines are recorded without slot_replace, the move is clamped by slot_late_reach, and `slot_hold_move_from` is 1. A first repeat left unmoved made a jump into the second.
+
+Lab: 90 Hz, v1707 game trace, serial GPU (15 + 8.4 ms), 4 runs each.
+
+| | v1707 | v1708 (both, every repeat) | both, from the 2nd repeat |
+|---|---|---|---|
+| repeat error by position 1st / 2nd / 3rd+ (deg) | 0.78 / 1.00 / 1.86 | 0.41 / 0.34 / 0.27 | 0.89 / 0.30 / 0.31 |
+| repeat mean (deg) | -1.00 | -0.15 | -0.89 |
+| all frames az err p99 (deg) | 4.30 | 3.87 | 3.87 |
+| jump p99 (deg) | 2.57 | 3.12 | 3.07 |
+| real fps | 33.9 | 33.9 | 33.9 |
+
+- The higher jump p99 comes from real-to-repeat and repeat-to-generated pairs. The repeats are now correct, so the real and generated frames' own spread (the game's turn latency, p99 about 3.6 deg) shows as a step that a lagging repeat used to hide.
+- The layer move carries the hands with the world. The lab cannot see that, because its truth targets are world markers only.
