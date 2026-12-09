@@ -123,3 +123,22 @@ Revised order:
 4. Late binding.
 
 Both switches stay off by default.
+
+## 8. On the product path (LAB_OWN_DEVICE=1, same trace)
+
+| | age p50 | age step p99 | jump p99 | frozen refreshes | runs of 3+ |
+|---|---|---|---|---|---|
+| v1702 as shipped | 147 ms | 313 ms | 2.43 deg | 20.1 % | 22 |
+| plan through p90 (`slot_gen_cover`) | 152 | 59 | 2.38 | 17.2 % | 16 |
+| late bind only | 135 | 80 | 3.23 | 40.8 % | 61 |
+| both | 129 | 60 | 2.43 | 15.1 % | 14 |
+
+- Late binding alone is worse. Real frames shown early leave the planned generated frames on the wrong slots.
+- Both together are the best so far, and still 15 % frozen.
+- The cause is no longer how many generated frames are planned: 749 posted for about 700 needed. 182 of them were
+  dropped because their slot passed before they finished. All passes for a real frame are made in one batch at its
+  Present, and the earliest slots come due before the batch is done.
+- Raising kMaxGen to 7 overflows an array sized for 8 pools (lab crash). Reverted; a resize is needed first.
+
+Next: generation timing. Make each generated frame finish before its own slot, nearest first, as close to its slot as
+possible: per-slot generation (VDXR's on-demand model) instead of one batch per real frame.
