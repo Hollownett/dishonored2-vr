@@ -81,3 +81,47 @@ work and LAB_GPU_TAIL 12 or 18 ms, 1 run each:
   the GPU queue depth, the room, or the own-device copies.
 - The design's stage order stands, but stage 0 now needs the real figure from the headset: a GPU timestamp span around
   the generated passes and the game's own GPU frame time in the status file.
+
+## v1706 headset result (2026-12-09 13:12): the cause, measured
+
+Slot-trace R rows from 50 s of slot-mode gameplay, medians per 10 s window:
+
+| window | real-frame interval | passes per real frame | generated GPU per real frame | game GPU |
+|---|---|---|---|---|
+| 10-20 s | 58 ms | 8 | 46 ms | 15 ms |
+| 20-30 s | 66 ms | 9 | 61 ms | 15 ms |
+| 30-40 s | 66 ms | 9 | 64 ms | 16 ms |
+
+The generated time is an upper bound (it holds the mod's other tail work too). Status: `gen_per_pass_ms` 6.8 and
+`gen_ms` p50 53 ms. The bench gives about 2 ms per eye alone (`SPACEWARP-NATIVE-QUALITY-PLAN.md` 9.5).
+
+- The GPU is one queue, so interval ~= game GPU + passes x pass cost, and passes ~= interval / T - 1.
+  Solving: interval ~= (game - c) / (1 - c / T). With game 15, c 6.8 and T 8.33 that is about 45 ms, and
+  overheads push it to the measured 60.
+- When c approaches T the interval has no bound. That is the 11-51 fps swing and the 100-250 ms input delay.
+- D does the same more slowly: the pin's cost includes the passes, so k climbs (k=6 at 120 Hz).
+- **Filling every refresh is unaffordable on this GPU.** At 120 Hz one pass per refresh costs 6.8 / 8.33 = 82 % of
+  the GPU. The per-refresh design above does not fix this; it only removes the burst.
+
+## Revised design: generation spends only GPU time the game is not using
+
+The rule, the same on every runtime:
+- Generation may not lower the game's own frame rate by more than a small margin (5 %).
+- Every slot that gets no real frame and no affordable generated frame repeats the last image. The runtime's own
+  rotational reprojection covers head rotation for a repeat.
+
+1. Measure live per real frame, which v1706 already does: the game's GPU time, the cost of one pass, and the game's
+   own interval (CPU start to CPU start, excluding the mod's waits).
+2. Budget per real frame: B = max(0, interval_game - game_gpu - margin). Passes allowed n = floor(B / pass_cost).
+   With nothing measured yet (start, level change), n = 1.
+3. Spread the n passes over the gap's slots, and repeat in the rest.
+4. Pacing: the game is never held. D's pin is chosen from the game-alone cost, never from a cost that includes
+   passes, so the k climb goes.
+5. The pass cost itself is a separate lever (half-resolution output, skipping passes while the head is nearly
+   still). It is measured, not assumed.
+
+Gate:
+- The lab's serial GPU model must first reproduce the headset collapse (game 15 ms, passes 6.8 ms, 120 Hz).
+- With the budget, real fps must then stay at least 95 % of real fps with generation off, at 90 and 120 Hz. Frozen
+  share and jump p99 are reported.
+- Then a headset A/B against D.
