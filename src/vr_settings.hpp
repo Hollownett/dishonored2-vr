@@ -71,7 +71,7 @@ class VrSettings {
     unsigned upscaler_generation_{3}; // Actual runtime backend; preferences retain the existing quality modes.
     bool performance_mode_{};
     int renderer_{};          // the Renderer row's selection: 0 native stereo, 1 alternate eye (built-in warp), 2 AFW (vr_preferences.hpp v12)
-    int delivery_{};
+    int delivery_{3};   // v1703: D, the pinned pacer
     int renderer_applied_{};  // what renders now (and is saved); the selection takes effect only on Apply (A on the row)
     bool renderer_capable_{}; // this session started alternate-capable, so every renderer switches live
     bool spacewarp_hold_{};   // spacewarp is on, so performance mode did not start (spacewarp_hold)
@@ -236,7 +236,7 @@ public:
     int delivery() const noexcept {return delivery_;}
     void set_delivery(int v) noexcept {delivery_=((v%4)+4)%4;}
     void cycle_delivery(int direction) noexcept {set_delivery(delivery_+(direction<0?-1:1));}
-    static const wchar_t* delivery_name(int v) noexcept {return v==1?L"B: v1697 send":v==2?L"C: no generated frames":v==3?L"D: pinned pacer":L"A: send at open (default)";}
+    static const wchar_t* delivery_name(int v) noexcept {return v==1?L"B: v1697 send":v==2?L"C: no generated frames":v==3?L"D: pinned pacer (default)":L"A: send at open";}
     bool renderer_available(int v) const noexcept {return v==0 || renderer_capable_;}
     static const wchar_t* renderer_name(int v) noexcept {return v==1?L"Alternate eye (built-in warp)":v==2?L"AFW (alternate frame warping)":L"Native stereo";}
     // Apply (A, or the pointer on the row's Apply chip): the selection becomes what renders, live. False: nothing to apply or unavailable.

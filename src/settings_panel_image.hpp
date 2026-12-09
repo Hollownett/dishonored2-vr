@@ -158,7 +158,7 @@ inline std::vector<unsigned char> settings_panel_image(const VrSettings& setting
         split(settings.cutscene_mode_text(),-1,L"VR comfort limits camera motion; VR full follows the camera exactly; Theater uses a flat screen."),
         {L"Calibrate avatar",L"",-1,L"Measure shoulders, then arm reach. Enter chest width separately in Measurements. Recenter re-aligns the view to where you face now."},
         split(settings.renderer_text(),-1,L"Native stereo renders both eyes. Alternate eye renders one eye per frame and re-projects the other. AFW (alternate frame warping) rebuilds the other eye from the fresh one and its own last image (needs an FSR/DLSS mode)."),
-        {L"Frame delivery",VrSettings::delivery_name(settings.delivery()),-1,L"How frames reach the headset, live. A: v1698, each frame sent the moment SteamVR opens its slot (default). B: v1697 as it was. C: A without generated frames. D: the pinned pacer. Not saved."},
+        {L"Frame delivery",VrSettings::delivery_name(settings.delivery()),-1,L"How frames reach the headset, live. D: the pinned pacer, a real frame every k refreshes with generated frames between (default). A: reserved slots, each frame sent the moment SteamVR opens its slot. B: A as in v1697. C: A without generated frames. Not saved."},
         {L"Back to game menu",L"",-1,L"Test unlock (left): 100 runes for every power, infinite coins and every Black Market item. Back (right) closes this menu."}}};
     const auto strip=[](std::wstring v) {const auto at=v.find(L" (");return at==std::wstring::npos?v:v.substr(0,at);};
     const int selected=static_cast<int>(settings.selected());
