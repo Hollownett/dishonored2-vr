@@ -422,7 +422,7 @@ private:
         // frame's display + k periods; 0: the pre-plan hold). held_late: the generated wait came back at the real slot and became the hold's first wait (the generated frame is dropped)
         int k{};XrTime real_slot{};bool held_late{};
         // plan item 4: the in-between slot j's own frame (j = 2, 3; extra_ok bit j: both eyes drawn), its views (own swapchains) and what it shows
-        std::array<std::array<XrCompositionLayerProjectionView,2>,6> extra_views{};std::array<SwRigid,6> extra_shown{};unsigned extra_ok{};
+        std::array<std::array<XrCompositionLayerProjectionView,2>,slot_schedule::kMaxGen+1> extra_views{};std::array<SwRigid,slot_schedule::kMaxGen+1> extra_shown{};unsigned extra_ok{};
     };
     std::mutex sw_job_mutex_;std::condition_variable sw_job_cv_;SwJob sw_job_;std::thread sw_thread_;bool sw_quit_{};
     // v1420: VDXR's xrBeginFrame/xrEndFrame call the game's immediate context (GPU timer queries, a fence Signal). v1422: they run on the
@@ -1325,7 +1325,7 @@ public:
     // image; the panel shows only that band (rows menu_band*width), so no black margins.
     double menu_band=9.0/16.0;
     inline static bool slot_space_from_start=true;
-    inline static bool slot_lazy_copies=true;inline static bool slot_retarget=true;inline static bool slot_late_bind=false;inline static bool slot_gen_cover=false;std::uint64_t sl_gen_covered_{};   /* V1704 design step 1: a finished real frame shows in the first open slot, not held for its reservation */   // v1695 build/slot-no-retarget: real frames as drawn (v1694)
+    inline static bool slot_lazy_copies=true;inline static bool slot_retarget=true;inline static bool slot_late_bind=false;inline static bool slot_gen_cover=true;inline static bool slot_gen_full=false;std::uint64_t sl_gen_covered_{};   /* V1704 design step 1: a finished real frame shows in the first open slot, not held for its reservation */   // v1695 build/slot-no-retarget: real frames as drawn (v1694)
     inline static bool slot_legacy_send=false;   // v1698: knob, the pre-v1698 in-slot wait + spacing sleep
     inline static bool slot_fresh_repeats=true;   // v1697 build/slot-old-repeats: a repeated real frame names its held eye chains again (v1696)
 inline static bool slot_far_first=false;   // v1693 build/slot-far-first: generated passes far slot first (before v1693)   // v1689 (build/slot-eager-copies: off): own-device copies queued once the game's fence passed   // v1688 (lab A/B: LAB_OLD_SPACING)
@@ -3736,7 +3736,7 @@ public:
     // plan item 4 (knob build/spacewarp-per-slot): the in-between slots 2 and 3 of a pinned k >= 3 get their own extrapolation (one thread; at most 3 distinct frames, then repeats)
     std::array<std::array<XrSwapchain,2>,kPools> gen_chains_{};std::array<std::array<std::vector<XrSwapchainImageD3D11KHR>,2>,kPools> gen_images_;
     std::array<std::array<UINT,2>,kPools> gen_w_{},gen_h_{};DXGI_FORMAT gen_fmt_{};Microsoft::WRL::ComPtr<ID3D11Texture2D> sw_pool_scratch_;   // [q][0] only: one double-wide chain per pool
-    std::array<std::array<XrCompositionLayerProjectionView,2>,6> sw_extra_views_{};std::array<SwRigid,6> sw_extra_shown_{};unsigned sw_extra_ok_{};
+    std::array<std::array<XrCompositionLayerProjectionView,2>,slot_schedule::kMaxGen+1> sw_extra_views_{};std::array<SwRigid,slot_schedule::kMaxGen+1> sw_extra_shown_{};   /* indexed by the slot multiple m <= kMaxGen */unsigned sw_extra_ok_{};
     std::uint64_t spacewarp_extra_frames{},spacewarp_extra_shown{};
     void generate_extra_slots_(const XrFrameEndInfo& real) noexcept {
         sw_extra_ok_=0;
@@ -5247,7 +5247,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             {std::lock_guard<std::mutex> l(sw_job_mutex_);T=sl_grid_.period;
              for(const auto& g:sl_guess_) if(g.slot>slot+T/2 && (!next || g.slot<next)) next=g.slot;
              if(!next && T>0) {const auto iv=sl_fc_.frame_interval();if(iv>T*5/4) next=slot+std::clamp<std::int64_t>((iv+T/2)/T,2,slot_schedule::kMaxGen+1)*T;++sl_gen_guessed_;}   // the next frame not reserved yet (located after this pass): its slot from the forecast interval
-             if(slot_gen_cover && T>0 && sl_fc_.interval.size()>=4) {const auto iv=sl_fc_.interval.pct(90);const XrTime cover=slot+std::clamp<std::int64_t>((iv+T-1)/T,1,slot_schedule::kMaxGen+1)*T;if(cover>next) {next=cover;++sl_gen_covered_;}}   /* V1704: plan through the slow frames (p90 interval), not the median: past the plan the image froze until the next real frame (lab trace: 45 % of refreshes) */
+             if(slot_gen_cover && T>0 && sl_fc_.interval.size()>=4) {const auto iv=slot_gen_full?T*(slot_schedule::kMaxGen+1):sl_fc_.interval.pct(90);const XrTime cover=slot+std::clamp<std::int64_t>((iv+T-1)/T,1,slot_schedule::kMaxGen+1)*T;if(cover>next) {next=cover;++sl_gen_covered_;}}   /* V1704: plan through the slow frames (p90 interval), not the median: past the plan the image froze until the next real frame (lab trace: 45 % of refreshes) */
              for(int q=0;q<kPools;++q) busy[static_cast<std::size_t>(q)]=sl_gen_[static_cast<std::size_t>(q)].on || (gen_stores_on_()?!own_.store_done(gen_store_[static_cast<std::size_t>(q)].copied):sl_last_pool_==q);}
             const bool fast=T>0 && sl_fc_.frame_interval()>0 && sl_fc_.frame_interval()<T*9/10;if(fast && next) ++sl_gen_fast_;   // a game faster than the display: its next frame takes the slot between (sim v1675: 98 % of these passes dropped unseen)
             std::int64_t gs[slot_schedule::kMaxGen]{};const int n=next && T>0 && !fast?slot_schedule::plan(slot,next,T,gs):0;

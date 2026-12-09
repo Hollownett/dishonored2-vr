@@ -52,13 +52,14 @@ struct SlotOpening {
 // deviation, up to 8 periods. A delay that stays (6 frames in a row off the line: pacing changed) or a clock break (a second or more: a load,
 // a pause) starts the line again.
 struct Line {
-    double mean{},off{};unsigned n{},outliers{};
-    void reset() noexcept {*this={};}
+    double mean{},off{};unsigned n{},outliers{};int side{};std::uint64_t resets{};
+    void reset() noexcept {const auto r=resets;*this={};resets=r;}
     void add(double content,double display,double period) noexcept {
         const double y=display-content;
         if(n && std::abs(y-mean)>1.) reset();
         const bool outlier=n>=8 && std::abs(y-mean)>3*period;
-        if(outlier && ++outliers>=6) reset();
+        if(outlier) {const int sd=y>mean?1:-1;if(sd!=side) {side=sd;outliers=0;}}   /* V1704 (lab v1702 trace, frames 8-90 ms): outliers on both sides are an uneven game, not a pacing change; only 6 on the same side restart the line */
+        if(outlier && ++outliers>=6) {const auto r=resets+1;reset();resets=r;}
         if(!outlier || !n) {outliers=0;++n;mean+=(y-mean)/std::min(n,64u);}
         off=std::clamp(y-mean,-8*period,8*period);
         if(n<8) off=0;   // not enough frames to know the line
