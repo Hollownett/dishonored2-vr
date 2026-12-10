@@ -2877,8 +2877,10 @@ public:
 std::int64_t sw_prev_ret_{};
     inline static std::int64_t (*lab_gpu_done_ns)()=nullptr;
     inline static std::int64_t (*lab_gpu_ours_done_ns)()=nullptr;   // lab: the GPU-done time of the mod's own tail of this Present (stands in for the second fence mark)   // lab: the GPU-done time of the work queued before this Present (stands in for the fence)
-    inline static std::int64_t (*lab_pr_packet_ns)()=nullptr;   /* lab: delivery F packet's GPU completion (the game's fence) */
-    inline static std::int64_t (*lab_pr_gen_ns)()=nullptr;      /* lab: delivery F generated pass's GPU completion (the own device's pass) */
+    inline static std::int64_t (*lab_pr_packet_ns)()=nullptr;   /* lab: delivery F/G packet's GPU completion (the game's fence) */
+    inline static std::int64_t (*lab_pr_gen_ns)()=nullptr;      /* lab: delivery F/G generated pass's GPU completion (the own device's pass) */
+    inline static std::int64_t (*lab_pr_game_gpu_us)()=nullptr; /* lab: the modelled game GPU p50 (G's generation budget) */
+    inline static std::int64_t (*lab_pr_pass_gpu_us)()=nullptr; /* lab: the modelled generation pass p50 (G's generation budget) */
     std::int64_t sw_call_spent_ns_{};   // Begin/End time of this Present's frame calls (runtime time, not the scene's work: plan item 3)
     std::int64_t gpu_cost_ns_{},gpu_ours_stall_ns_{};std::uint64_t gpu_cost_known_{};   // status: the last GPU-inclusive cost handed to the pacer, how many were known
     bool spacewarp_per_slot{};   // 2026-12-07 (plan item 4): fresh extrapolation per in-between slot at pinned k >= 3 (knob build/spacewarp-per-slot)
@@ -3024,7 +3026,7 @@ bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
         const int v=delivery_variant;const bool moves=dv_base_replace_;   // v1695: B = real frames as drawn (v1694), no longer the layer move
         slot_replace=moves;slot_late_move=moves||slot_hold_move;slot_gen_on=v!=2;slot_pacing=v>=3?false:dv_base_pacing_;}
     void set_delivery_variant(int v) noexcept {
-        v=((v%6)+6)%6;
+        v=((v%7)+7)%7;
         if(!dv_base_saved_) {dv_base_saved_=true;dv_base_replace_=slot_replace;dv_base_pacing_=slot_pacing;}
         delivery_variant=v;apply_delivery_();++delivery_switches;settings_.set_delivery(v);
         try {refresh_log_(("delivery A/B: variant "+std::to_string(v)).c_str());} catch(...) {}
@@ -3042,6 +3044,8 @@ bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
     // lab (tests/spacewarp_variable_xr_check.cpp): the play space (world-from-local) each displayed frame shows; generated or real
     inline static void (*observe_real)(XrTime rendered,XrTime displayed)=nullptr;   // SV round 5 (lab): a real frame ended; the display time its image was rendered for, and the one it is submitted for
     inline static void (*observe_shown)(XrTime display,const SwRigid& play,bool generated)=nullptr;
+    inline static void (*observe_content)(XrTime content,XrTime display)=nullptr;   /* presenter: the content time (packet target display / generated slot) of a shown refresh */
+    inline static void (*observe_choice)(XrTime display,int kind,XrTime content)=nullptr;   /* lab: 0 real, 1 generated, 2 repeat; content time */
     SwRigid sw_shown_{},sw_real_shown_{};
     spacewarp_variable::SlotOpening sw_opening_{};spacewarp_variable::Line sw_turn_line_{},sw_walk_line_{};  // the turn by real time, the walk by game time
     bool spacewarp_retarget{true};  // build/no-spacewarp-retarget: real frames as drawn (v1576)
@@ -4082,19 +4086,28 @@ public:
         std::int64_t ready{};
     };
     static constexpr int kPresenterRing=3;
+    /* G: a packet can leave two gap slots (a three-period display step), so the generated ring holds two speculative frames
+       per packet plus the one the presenter is finishing: five slots, not the packet ring's three. The two passes of one
+       packet are generated one after the other on the game thread, so only one generation job is ever in flight. */
+    static constexpr int kPresenterGenRing=5;
     static constexpr XrTime kPresenterDisplaySlack=2'000'000;   /* v1730: packet and refresh display times differ by 0-3 us (rounding); a packet for this refresh counted as future cost 1129 of 1526 headset repeats */
     std::array<PresenterPacket,kPresenterRing> pr_pkt_{};
-    std::array<PresenterGenerated,kPresenterRing> pr_gen_{};
+    std::array<PresenterGenerated,kPresenterGenRing> pr_gen_{};
     std::mutex pr_mutex_;
     int pr_pkt_next_{},pr_gen_next_{};
     std::uint64_t pr_pkt_seq_{},pr_gen_seq_{},pr_last_shown_id_{},pr_last_gen_id_{};
     std::vector<SwQItem> pr_last_items_;XrEnvironmentBlendMode pr_last_blend_{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};XrTime pr_last_slot_{};SwRigid pr_last_world_{};bool pr_last_on_{};
     std::vector<SwQItem> pr_seed_items_;XrEnvironmentBlendMode pr_seed_blend_{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};std::atomic<bool> pr_seed_ok_{false};
     std::atomic<XrTime> pr_display_{0},pr_period_{0};
+    std::atomic<std::int64_t> pr_display_wall_{0};   /* the wall time of the Wait that returned pr_display_: the display/wall anchor G predicts its target from */
     std::atomic<std::uint64_t> pr_cycles_{};
     std::atomic<bool> pr_on_{false},pr_live_{false},pr_fault_{false};
     bool pr_start_pending_{};
     std::uint64_t pr_packets_{},pr_shown_real_{},pr_shown_generated_{},pr_shown_repeat_{},pr_ring_overwrites_{},pr_pair_bad_{},pr_order_errors_{},pr_begin_fail_{},pr_end_fail_{},pr_wait_fail_{},pr_uncopyable_{},pr_store_fail_{},pr_empty_{},pr_gen_posted_{},pr_gen_skipped_{},pr_gen_failed_{},pr_gen_dropped_{},pr_gen_late_dropped_{};
+    /* v1732 G: the game's own packet publish intervals (its free-running rate), the content time last shown, and the G ladder's counters. */
+    slot_schedule::Ring<64> pr_pub_gap_ns_;std::int64_t pr_last_pub_ns_{};XrTime pr_last_content_{};
+    std::uint64_t pr_stale_real_{},pr_gen_budget_skip_{},pr_content_backwards_{},pr_gen_two_pass_{};
+    int pr_gen_slots_{};   /* G: the forecast display step (periods) to the next real packet, for the generated content share */
     /* v1729: every generated frame the presenter drops gets exactly one final reason (the two drop sites), and every repeat one primary
        reason plus co-occurring causes; the lab sums each reason object back to its total. */
     enum PrDropReason {pr_drop_ring_ready=0,pr_drop_ring_late,pr_drop_real_ready,pr_drop_real_late,pr_drop_slot_ended,pr_drop_store_failed,pr_drop_count};
@@ -4112,13 +4125,22 @@ public:
     void presenter_target_(XrTime target,XrTime slot) noexcept {if(target>0&&slot>0) pr_gen_target_us_.add((target-slot)/1000);}
     slot_schedule::Ring<64> pr_game_block_ns_,pr_age_ns_;
     bool presenter_selected_() const noexcept {
-        return delivery_variant==5 && sw_full_ && spacewarp_enabled && !alternate_enabled && !spacewarp_truth && !sl_mode_ && !pr_fault_.load(std::memory_order_relaxed);
+        return (delivery_variant==5 || delivery_variant==6) && sw_full_ && spacewarp_enabled && !alternate_enabled && !spacewarp_truth && !sl_mode_ && !pr_fault_.load(std::memory_order_relaxed);
     }
+    bool pr_free_run_() const noexcept {return delivery_variant==6;}   /* G: the game is not paced and targets its own refresh per packet */
     std::string presenter_json_() const {
         const auto ms50=[](const slot_schedule::Ring<64>& r) {return static_cast<double>(r.pct(50))/1e6;};
         const auto ms90=[](const slot_schedule::Ring<64>& r) {return static_cast<double>(r.pct(90))/1e6;};
+        const bool g=pr_free_run_();
+        const std::uint64_t cycles=pr_cycles_.load(std::memory_order_relaxed);const XrTime per=pr_period_.load(std::memory_order_relaxed);
+        const double secs=static_cast<double>(cycles)*static_cast<double>(per)*1e-9;
         std::ostringstream o;
-        o<<"{\"on\":"<<(pr_on_.load(std::memory_order_relaxed)?1:0)<<",\"packets_published\":"<<pr_packets_
+        o<<"{\"on\":"<<(pr_on_.load(std::memory_order_relaxed)?1:0)<<",\"mode\":\""<<(g?"G":"F")<<"\""
+         <<",\"game_interval_ms\":["<<ms50(pr_pub_gap_ns_)<<','<<ms90(pr_pub_gap_ns_)<<']'
+         <<",\"real_fps\":"<<(secs>0?static_cast<double>(pr_shown_real_)/secs:0.)
+         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_
+         <<",\"gen_two_pass\":"<<pr_gen_two_pass_<<",\"content_backwards\":"<<pr_content_backwards_
+         <<",\"pinned_k\":"<<(g?0:pacer_.k)<<",\"packets_published\":"<<pr_packets_
          <<",\"shown_real\":"<<pr_shown_real_<<",\"shown_generated\":"<<pr_shown_generated_<<",\"shown_repeat\":"<<pr_shown_repeat_
          <<",\"ring_overwrites\":"<<pr_ring_overwrites_<<",\"pair_check\":"<<pr_pair_bad_
          <<",\"game_present_block_ms\":["<<ms50(pr_game_block_ns_)<<','<<ms90(pr_game_block_ns_)<<']'
@@ -4149,15 +4171,44 @@ public:
             for(auto& p:pr_pkt_) if(!p.store.game && !p.store.on_own) {if(!own_.make_store(d,p.store.game,p.store.on_own)) {p.store={};return;}}
         } catch(...) {}
     }
+    /* G (v1732): the game thread has no Wait of its own. Its target is the first refresh boundary (the presenter's last Wait
+       display + period) at or after its forecast completion: now + the p50 of the recent packet publish intervals. F keeps
+       the next refresh after the presenter's last Wait, which is the same boundary on its pinned grid. */
     XrFrameState presenter_frame_state_() noexcept {
         XrFrameState f{XR_TYPE_FRAME_STATE};
         XrTime per=pr_period_.load(std::memory_order_relaxed);
         if(per<=0) per=pacer_.base>0?pacer_.base:(frame_.predictedDisplayPeriod>0?frame_.predictedDisplayPeriod:11'111'111);
         const XrTime d=pr_display_.load(std::memory_order_relaxed);
-        f.predictedDisplayTime=(d>0?d:0)+per;
-        if(f.predictedDisplayTime<=0) f.predictedDisplayTime=cpu_time_ns()+per;
+        if(pr_free_run_()) {
+            std::int64_t gap=per;std::int64_t ref_wall=0;
+            {std::lock_guard<std::mutex> l(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) gap=pr_pub_gap_ns_.pct(50);}
+            ref_wall=pr_display_wall_.load(std::memory_order_relaxed);
+            if(gap<=0) gap=per;
+            const std::int64_t at=cpu_time_ns()+gap;
+            if(d>0 && ref_wall>0) {const auto steps=std::max<std::int64_t>(1,(at-ref_wall+per-1)/per);f.predictedDisplayTime=d+steps*per;}
+            else f.predictedDisplayTime=at+per;
+        } else {
+            f.predictedDisplayTime=(d>0?d:0)+per;
+            if(f.predictedDisplayTime<=0) f.predictedDisplayTime=cpu_time_ns()+per;
+        }
         f.predictedDisplayPeriod=per;f.shouldRender=XR_TRUE;
         return f;
+    }
+    /* G: a packet that posts no pass (the next real is due at its slot, or the GPU budget skips it) still has to advance the
+       generation pass's play history; otherwise the next generated frame has no previous step and shows a frozen world. The
+       pass itself records its frame; this records the frames between passes, as slot_note_play_ does for reserved slots. */
+    void presenter_note_play_(XrTime display) noexcept {
+        try {
+            if(!(display>0)) return;
+            for(UINT eye=0;eye<2;++eye) {
+                if(rendered_camera_frame_[eye]!=alternate_frame) continue;
+                const auto& cam=rendered_cameras_[eye].pose;
+                const SwRigid S=sw_from_world_camera({cam.position.x,cam.position.y,cam.position.z},
+                    {{{cam.basis[0].x,cam.basis[0].y,cam.basis[0].z},{cam.basis[1].x,cam.basis[1].y,cam.basis[1].z},{cam.basis[2].x,cam.basis[2].y,cam.basis[2].z}}});
+                auto& hist=sw_play_[eye];for(unsigned k=3;k>0;--k) hist[k]=hist[k-1];
+                hist[0]={true,S*sw_from_pose(rendered_views_[eye].pose).inverse(),display,alternate_frame,rendered_cameras_[eye].clock};
+            }
+        } catch(...) {}
     }
     // The play space the real frame's own image shows (the same world the generated pass derives from its rendered camera
     // and recorded view). The presenter's packet reports this, not sw_shown_, which by then belongs to a later slot.
@@ -4196,7 +4247,10 @@ public:
                     p.fence=own_.mark_game();
                 }
             }
-            {std::lock_guard<std::mutex> g(pr_mutex_);p.on=true;p.busy=false;++pr_packets_;}
+            {std::lock_guard<std::mutex> g(pr_mutex_);
+             if(pr_last_pub_ns_>0 && p.published_ns>pr_last_pub_ns_) pr_pub_gap_ns_.add(p.published_ns-pr_last_pub_ns_);
+             pr_last_pub_ns_=p.published_ns;
+             p.on=true;p.busy=false;++pr_packets_;}
             blocked_ns=cpu_time_ns()-from;
             return true;
         } catch(...) {blocked_ns=cpu_time_ns()-from;return false;}
@@ -4206,7 +4260,7 @@ public:
         try {std::lock_guard<std::mutex> g(pr_mutex_);pr_pkt_[i].busy=busy;} catch(...) {}
     }
     void presenter_generated_busy_(int i,bool busy) noexcept {
-        if(i<0 || i>=kPresenterRing) return;
+        if(i<0 || i>=kPresenterGenRing) return;
         try {std::lock_guard<std::mutex> g(pr_mutex_);pr_gen_[i].busy=busy;} catch(...) {}
     }
     bool presenter_gen_late_(const PresenterGenerated& o,XrTime d,std::int64_t slot_open) const noexcept {
@@ -4215,18 +4269,20 @@ public:
     }
     bool presenter_pick_packet_(XrTime d,PresenterPacket& out,int& idx) noexcept {
         try {
-            std::lock_guard<std::mutex> g(pr_mutex_);
-            int best=-1;
-            for(int i=0;i<kPresenterRing;++i) {const auto& p=pr_pkt_[i];if(p.on && !p.shown && !p.busy && p.display<=d+kPresenterDisplaySlack && p.id>pr_last_shown_id_) {if(best<0 || p.id>pr_pkt_[best].id) best=i;}}
+            std::lock_guard<std::mutex> lock(pr_mutex_);
+            int best=-1;const bool free_run=pr_free_run_();
+            /* G: the newest due packet is shown as real even when its target has passed; a packet older than the content already
+               shown is never shown (the ladder's content-time order). F keeps its own preference in the loop. */
+            for(int i=0;i<kPresenterRing;++i) {const auto& p=pr_pkt_[i];if(p.on && !p.shown && !p.busy && p.display<=d+kPresenterDisplaySlack && p.id>pr_last_shown_id_ && (!free_run || p.display>=pr_last_content_)) {if(best<0 || p.id>pr_pkt_[best].id) best=i;}}
             if(best<0) return false;
             auto& p=pr_pkt_[best];p.busy=true;out=p;idx=best;return true;
         } catch(...) {return false;}
     }
     bool presenter_pick_generated_(XrTime d,XrTime T,PresenterGenerated& out,int& idx) noexcept {
         try {
-            std::lock_guard<std::mutex> g(pr_mutex_);
-            int best=-1;
-            for(int i=0;i<kPresenterRing;++i) {const auto& p=pr_gen_[i];if(p.on && !p.shown && !p.busy && p.id>pr_last_gen_id_ && p.slot<=d+kPresenterDisplaySlack && p.slot+T/2>=d && p.slot>pr_last_slot_) {if(best<0 || p.id>pr_gen_[best].id) best=i;}}
+            std::lock_guard<std::mutex> lock(pr_mutex_);
+            int best=-1;const bool free_run=pr_free_run_();
+            for(int i=0;i<kPresenterGenRing;++i) {const auto& p=pr_gen_[i];if(p.on && !p.shown && !p.busy && p.id>pr_last_gen_id_ && p.slot<=d+kPresenterDisplaySlack && p.slot+T/2>=d && p.slot>pr_last_slot_ && (!free_run || p.slot>=pr_last_content_)) {if(best<0 || p.id>pr_gen_[best].id) best=i;}}
             if(best<0) return false;
             auto& p=pr_gen_[best];p.busy=true;out=p;idx=best;return true;
         } catch(...) {return false;}
@@ -4245,14 +4301,54 @@ public:
             const XrTime period=pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;
             const XrTime display=end.displayTime;
             if(!(period>0) || !(display>0)) {++pr_gen_failed_;return;}
-            const int m=sw_pinned_ && !pacer_.variable && pacer_.k>=3?std::min(pacer_.k-1,3):1;
+            int m=sw_pinned_ && !pacer_.variable && pacer_.k>=3?std::min(pacer_.k-1,3):1;
+            if(pr_free_run_()) {
+                /* G (v1732): one pass for the slot right after this packet, when the forecast says the next packet is not due by
+                   that slot. The next packet's target is the game's own rule: the first refresh boundary at or after its forecast
+                   publish (last publish + one game interval) plus its forecast lead (one more interval). A slot is a gap when that
+                   target is after the slot; the 2 ms display slack covers display-grid rounding. The p90 publish interval forecasts
+                   the second slot; it gets a pass only when the GPU budget admits two passes per game interval. */
+                std::int64_t gap=period,gap90=period,last_pub=0;XrTime ref=pr_display_.load(std::memory_order_relaxed);
+                const std::int64_t ref_wall=pr_display_wall_.load(std::memory_order_relaxed);
+                {std::lock_guard<std::mutex> lock(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) {gap=pr_pub_gap_ns_.pct(50);gap90=pr_pub_gap_ns_.pct(90);}last_pub=pr_last_pub_ns_;}
+                if(gap<=0) gap=period;
+                if(gap90<gap) gap90=gap;
+                const std::int64_t base=last_pub>0?last_pub:cpu_time_ns();
+                const auto forecast_display=[&](std::int64_t at) -> XrTime {
+                    if(ref>0 && ref_wall>0) {const auto steps=std::max<std::int64_t>(1,(at-ref_wall+period-1)/period);return ref+steps*period;}
+                    return at+period;};
+                /* The next real is due by the slot when even its latest forecast target (p90 publish interval) is that slot: no
+                   pass (the real shows). A later target leaves a gap: post the pass and let the preempt drop it if the real does
+                   land early. A miss costs a pass, never a repeat. */
+                const XrTime next_display=forecast_display(base+2*gap90);
+                const XrTime slot1=display+period;
+                if(next_display<=slot1) {presenter_note_play_(display);return;}
+                std::int64_t game_us=gm_game_us_.size()>=8?gm_game_us_.pct(50):-1;
+                std::int64_t pass_us=gm_pass_us_.size()>=8?gm_pass_us_.pct(50):-1;
+                if(lab_pr_game_gpu_us) game_us=lab_pr_game_gpu_us();
+                if(lab_pr_pass_gpu_us) pass_us=lab_pr_pass_gpu_us();
+                const std::int64_t interval_us=gap/1000;
+                if(game_us>=0 && pass_us>=0 && game_us+pass_us>interval_us) {++pr_gen_budget_skip_;presenter_note_play_(display);return;}   /* generation never slows the game */
+                const bool two_budget=game_us>=0 && pass_us>=0 && game_us+2*pass_us<=interval_us;
+                const XrTime slot2=display+2*period;
+                /* Two consecutive gap slots: the p90 publish interval says the next real may land after the second slot. A pass
+                   posted for it is dropped by the preempt if that real does land; the two-pass budget limits the speculation. */
+                const XrTime next_display_second=forecast_display(base+2*gap90);
+                m=(two_budget && next_display_second>slot2)?2:1;
+                if(m==2) ++pr_gen_two_pass_;
+                /* The gap slots split one game interval of content before the forecast next real (the p50 target): slot j of N
+                   takes j/(N+1) of the newest real step, so a generated frame is always between the two reals and the next real
+                   still advances even when its own step is a tick shorter. */
+                const XrTime next_display_p50=forecast_display(base+2*gap);
+                pr_gen_slots_=std::clamp<int>(static_cast<int>((next_display_p50-display+period/2)/period),2,4);
+            }
             if(!stores && gen_fmt_!=format_) for(auto& w:gen_w_) w={};
             const auto play=sw_play_;const auto off=sw_hand_off_;
             for(int j=1;j<=m;++j) {
                 q=-1;
                 {
                     std::lock_guard<std::mutex> g(pr_mutex_);
-                    for(int k=0;k<kPresenterRing;++k) {const int i=(pr_gen_next_+k)%kPresenterRing;const auto& o=pr_gen_[i];if(!o.busy && (!o.on || o.shown)) {q=i;break;}}
+                    for(int k=0;k<kPresenterGenRing;++k) {const int i=(pr_gen_next_+k)%kPresenterGenRing;const auto& o=pr_gen_[i];if(!o.busy && (!o.on || o.shown)) {q=i;break;}}
                     if(q<0) q=pr_gen_next_;
                     auto& o=pr_gen_[q];
                     if(o.on && !o.shown) {
@@ -4261,7 +4357,7 @@ public:
                         presenter_drop_(o.store_failed?pr_drop_store_failed:late?pr_drop_ring_late:pr_drop_ring_ready);
                         o.on=false;
                     }
-                    o.on=false;o.busy=true;pr_gen_next_=(q+1)%kPresenterRing;
+                    o.on=false;o.busy=true;pr_gen_next_=(q+1)%kPresenterGenRing;
                 }
                 if(!stores) {   /* no own device (the lab): the existing generated pool chain, released as it is drawn */
                     if(!gen_chains_[q][0]) rebuild_overlay_chain(gen_chains_[q][0],gen_images_[q][0],gen_w_[q][0],gen_h_[q][0],2*width_,height_,"presenter pool "+std::to_string(q));
@@ -4285,7 +4381,8 @@ public:
                     std::lock_guard<std::mutex> g2(pr_mutex_);g.busy=false;pr_gen_[q]=g;++pr_gen_posted_;
                 }
             }
-        } catch(...) {sw_slot_pool_=-1;if(q>=0) presenter_generated_busy_(q,false);++pr_gen_failed_;}
+            pr_gen_slots_=0;
+        } catch(...) {pr_gen_slots_=0;sw_slot_pool_=-1;if(q>=0) presenter_generated_busy_(q,false);++pr_gen_failed_;}
     }
     struct PresenterSnap {
         std::uint64_t newest_pkt_id{};
@@ -4362,6 +4459,7 @@ public:
             std::lock_guard<std::mutex> g(pr_mutex_);
             if(pr_seed_ok_.exchange(false)) {pr_last_items_=pr_seed_items_;pr_last_blend_=pr_seed_blend_;pr_last_on_=!pr_last_items_.empty();}
             pr_last_slot_=0;pr_last_shown_id_=0;pr_last_gen_id_=0;pr_last_world_=SwRigid{};
+            pr_last_content_=0;pr_pub_gap_ns_.clear();pr_last_pub_ns_=0;
         }
         if(spacewarp_trace && !afw_capture_dir.empty()) pr_trace_.start(afw_capture_dir+L"\\presenter-trace.csv");
         std::int64_t last_end=0;unsigned fail_run=0;
@@ -4372,6 +4470,7 @@ public:
             try {r=xrWaitFrame(session_,&wait,&f);} catch(...) {}
             const auto opened=cpu_time_ns();
             if(XR_FAILED(r)) {++pr_wait_fail_;if(++fail_run>=3) {pr_fault_.store(true);pr_on_.store(false);}l.lock();break;}
+            pr_display_wall_.store(opened,std::memory_order_release);
             pr_display_.store(f.predictedDisplayTime,std::memory_order_release);pr_period_.store(f.predictedDisplayPeriod,std::memory_order_release);++pr_cycles_;
             XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};XrResult b=XR_ERROR_RUNTIME_FAILURE;
             try {b=xrBeginFrame(session_,&begin);} catch(...) {}
@@ -4400,6 +4499,7 @@ public:
                     else {presenter_generated_busy_(gen_i,false);gen_waiting=true;}
                 }
                 if(pkt_ok) {
+                    if(pr_free_run_()) break;   /* G: the newest complete due packet is shown as real, stale target or not; never skipped for a generated frame */
                     /* a packet for an earlier slot than a ready generated frame for this one is older content */
                     if(!gen_ok || pkt.display+T/2>=d) break;
                     presenter_packet_busy_(pkt_i,false);pkt_i=-1;pkt_ok=false;break;
@@ -4492,8 +4592,11 @@ public:
             }
             if(ok) {
                 sw_last_end_display_=shown;
+                XrTime content=0;
                 if(real) {
                     ++pr_shown_real_;sw_last_real_display_=shown;
+                    content=pkt.display;
+                    if(pr_free_run_() && pkt.display+kPresenterDisplaySlack<d) ++pr_stale_real_;   /* G: its own target had passed; shown anyway */
                     if(observe_shown) observe_shown(shown,pkt.shown_world,false);
                     if(own_device_active_ && ++own_frames_ended_==own_device_proving_frames) own_device_strikes=0;
                     if(observe_real && pkt.rendered>0) observe_real(pkt.rendered,shown);
@@ -4501,6 +4604,7 @@ public:
                     pr_last_items_=items;pr_last_blend_=blend;pr_last_world_=pkt.shown_world;pr_last_slot_=shown;pr_last_on_=!items.empty();
                 } else if(gen_ok) {
                     ++pr_shown_generated_;
+                    content=gen.slot;
                     if(observe_shown) observe_shown(shown,gen.shown_world,true);
                     pr_last_items_=items;pr_last_blend_=blend;pr_last_world_=gen.shown_world;pr_last_slot_=shown;pr_last_on_=!items.empty();
                 } else {
@@ -4508,6 +4612,12 @@ public:
                     if(repeat_reason>=0 && repeat_reason<pr_repeat_count) ++pr_repeat_reason_[static_cast<std::size_t>(repeat_reason)];
                     for(int i=0;i<pr_cause_count;++i) if(repeat_mask&(1u<<i)) ++pr_repeat_cause_[static_cast<std::size_t>(i)];
                     if(observe_shown && pr_last_on_) observe_shown(shown,pr_last_world_,true);
+                }
+                if(observe_choice) observe_choice(shown,real?0:gen_ok?1:2,content);
+                if(pr_free_run_() && content>0) {   /* G: content time never goes backwards: a real packet's target display, a generated frame's slot */
+                    if(pr_last_content_>0 && content<pr_last_content_) ++pr_content_backwards_;
+                    else pr_last_content_=content;
+                    if(observe_content) observe_content(content,shown);
                 }
                 fail_run=0;
             } else {
@@ -4540,7 +4650,7 @@ public:
                     static_cast<long long>(cpu_time_ns()/1000),static_cast<long long>(opened/1000),static_cast<long long>(d/1000),choice,trace_reason,
                     static_cast<unsigned long long>(snap.newest_pkt_id),static_cast<long long>(snap.newest_pkt_display/1000),pkt_state,static_cast<long long>(pkt_wait_us),
                     static_cast<long long>(gen_target/1000),gen_state,static_cast<long long>(gen_wait_us),
-                    static_cast<long long>(ended_at/1000),(ended_at>call_from?static_cast<double>(ended_at-call_from)/1e6:0.),gpu_ms,pacer_.k);
+                    static_cast<long long>(ended_at/1000),(ended_at>call_from?static_cast<double>(ended_at-call_from)/1e6:0.),gpu_ms,pr_free_run_()?0:pacer_.k);
                 pr_trace_.push(cpu_time_ns()/1000,row);
             } catch(...) {}
             l.lock();
@@ -4569,7 +4679,7 @@ public:
     bool real_warp_applicable_() const noexcept {
         /* The two later layer-pose rewrites (variable retarget and the reserved-slot retarget) need pacer_.variable or the slot mode:
            both are excluded here, so no later branch replaces the pose or the image this warp submits. */
-        return real_late_warp && sw_full_ && sw_pinned_ && pacer_.active && pacer_.k==2 && !pacer_.variable && !slot_pacing && !sl_mode_ && delivery_variant!=5;   /* step a is dropped (decision 2026-12-10): never on the presenter path */
+        return real_late_warp && sw_full_ && sw_pinned_ && pacer_.active && pacer_.k==2 && !pacer_.variable && !slot_pacing && !sl_mode_ && delivery_variant!=5 && delivery_variant!=6;   /* step a is dropped (decision 2026-12-10): never on the presenter path */
     }
     void real_warp_fallback_(const char* why) noexcept {
         ++real_warp_fallbacks_;
@@ -4801,12 +4911,20 @@ public:
                     newer=hist[k].O;old=&hist[k];
                 }
                 if(cut) {++spacewarp_cuts;for(auto& h:hist) h={};old=nullptr;}
-                if(old && display>old->time)
+                /* G: the free-running game's display step is uneven (1-3 periods), so a generated slot takes its place in the
+                   forecast gap (slot j of N) of the newest real step, not a share of the previous display span. */
+                const bool free_share=pr_free_run_() && extra>0 && pr_gen_slots_>0;
+                const bool newest_ok=hist[0].valid && hist[0].frame+1==alternate_frame;
+                /* One slot short of the exact N-way split: the next real's own step can be a tick shorter than the last one, and
+                   the generated world must stay behind it (a real frame that steps back is a stall). */
+                const double free_part=free_share?std::clamp(static_cast<double>(slot_j)/(pr_gen_slots_+1),0.,1.):0.;
+                if(free_share && newest_ok) locomotion=(O*hist[0].O.inverse()).power_at(free_part,S.t);
+                else if(old && display>old->time)
                     locomotion=(O*old->O.inverse()).power_at(std::clamp(static_cast<double>(slot_time-display)/static_cast<double>(display-old->time),0.,1.),S.t);
                 // 2026-11-29 (truth runs, DOTO sim t1: starting to walk, generated frames moved the world 0-7 px where the real frame moved
                 // 8-21 px for three slots): the three-frame average lags a start or a stop. When the newest step's rate differs from the
                 // average's by more than 30 % (or the average is still), the newest step is extrapolated instead (build/spacewarp-loco-average: off)
-                if(spacewarp_loco_newest && old && old!=&hist[0] && hist[0].valid && hist[0].frame+1==alternate_frame && display>hist[0].time && display>old->time) {
+                if(spacewarp_loco_newest && !free_share && old && old!=&hist[0] && hist[0].valid && hist[0].frame+1==alternate_frame && display>hist[0].time && display>old->time) {
                     const double dt0=static_cast<double>(display-hist[0].time),dta=static_cast<double>(display-old->time);
                     const SwRigid s0=O*hist[0].O.inverse(),sa=O*old->O.inverse();
                     const double v0=s0.step_at(S.t)/dt0,va=sa.step_at(S.t)/dta,w0=s0.angle()/dt0,wa=sa.angle()/dta;
@@ -4853,7 +4971,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 // from the newest step x the display share, the rest (walking) stays on the game clock. build/turn-game-time: both as before.
                 if(clock_ok && spacewarp_turn_display && hist[0].valid && hist[0].frame+1==alternate_frame && display>hist[0].time) {
                     const SwRigid s0=O*hist[0].O.inverse();
-                    const double a=std::clamp(static_cast<double>(slot_time-display)/static_cast<double>(display-hist[0].time),0.,1.);
+                    const double a=free_share?free_part:std::clamp(static_cast<double>(slot_time-display)/static_cast<double>(display-hist[0].time),0.,1.);
                     loco_clock=sw_turn_split(loco_clock,s0.power_at(a,S.t),S.t);++spacewarp_turn_display_n;
                 }
                 bool line_used=false;
@@ -4878,7 +4996,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     } else sw_clock_rate_={};
                     sw_clock_prev_yaw_=yaw;sw_clock_prev_dg_=dg;
                 }
-                const bool clock_used=clock_ok && spacewarp_loco_clock && !line_used;
+                const bool clock_used=clock_ok && spacewarp_loco_clock && !line_used && !free_share;
                 if(clock_used) {locomotion=loco_clock;++spacewarp_loco_clock_n;spacewarp_loco_ahead_ms=game_ahead*1000;spacewarp_loco_span_ms=game_span*1000;spacewarp_loco_ticks=cam.clock.ticks;}
                 if(eye==0) {
                     if(retarget) sw_real_shown_=locomotion*O;
@@ -4888,8 +5006,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 for(unsigned k=3;k>0;--k) hist[k]=hist[k-1];
                 hist[0]={true,O,display,alternate_frame,cam.clock};
                 // v1426 movers: the share of the motion texture's span (this eye's previous real frame to this one) that reaches the target slot
-                const double mover_share=hist[1].valid && hist[1].frame+1==alternate_frame && display>hist[1].time?
-                    std::clamp(static_cast<double>(slot_time-display)/static_cast<double>(display-hist[1].time),0.,1.):0.;
+                const double mover_share=free_share?free_part:(hist[1].valid && hist[1].frame+1==alternate_frame && display>hist[1].time?
+                    std::clamp(static_cast<double>(slot_time-display)/static_cast<double>(display-hist[1].time),0.,1.):0.);
                 // 2026-11-29 (game clock): what the game moves (NPCs and props by their motion vectors, the drawn legs) moved over the previous
                 // real frame's GAME time; the tracked head and hands keep the display-time share
                 const double world_span=clock_used && mover_share>0 && hist[1].clock.valid?cam.clock.game-hist[1].clock.game:0.;
@@ -6752,7 +6870,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         // If the runtime is already at the real frame's slot, that wait is the real frame's.
         bool spacewarp_waited=false;  // v1420/v1421: the thread's handed wait (collected at the start), else (no thread) the v1419 path
         if(pr_frame) {   // delivery F: no runtime call here, the pacer grid still sleeps the game; the presenter's last Wait gives the slot
-            pacer_.thread_paced=false;
+            /* G: the game is not paced at all (the pre-pin path: thread_paced makes FramePacer::wake return 0); F still sleeps on the pacer grid */
+            pacer_.thread_paced=pr_free_run_();
         } else if(slot_real) {frame_=slot_frame_state_(timing.start_ns);spacewarp_waited=true;sw_real_wait_ns_=cpu_time_ns();}   // reserved slots: this frame's slot, predicted
         else if(queued_real) {   // 2026-12-05 (step 2): the slot is promised, not here: this frame is posed for the predicted state; its Begin and End are the thread's
             {std::lock_guard<std::mutex> l(sw_job_mutex_);frame_=sw_q_.predicted;}
@@ -6833,7 +6952,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             render_change_seen_=rc;if(steamvr_resize_recover) {pacer_.begin_resize(waited_ns);for(auto& prev:sw_prev_) prev.valid=false;sw_settle_until_=GetTickCount64()+1000;sw_settle_min_=GetTickCount64()+250;}}
         // 2026-12-07 (PLAN-pacing-crossreview): the one thread's slot is the only clock (no pacing sleep); the pinned cadence samples focused gameplay only, its work leaves the runtime's
         // Begin/End time out, and its down rule reads the GPU-inclusive cost of the Present before this one (max(arrival, GPU done) - the slot before; not done yet: now, a lower bound)
-        pacer_.thread_paced=sw_full_ && !pr_frame;pacer_.pin_k1=steamvr_pin_k1;pacer_.pin_rt_stall=sw_rt_max_ns_.exchange(0);   /* delivery F: no blocking Wait of the game, so the pacer grid is a real sleep */
+        pacer_.thread_paced=(sw_full_ && !pr_frame) || (pr_frame && pr_free_run_());pacer_.pin_k1=steamvr_pin_k1;pacer_.pin_rt_stall=sw_rt_max_ns_.exchange(0);   /* delivery F: no blocking Wait of the game, so the pacer grid is a real sleep; G: free-run, no sleep */
         pacer_.pin_sample=gameplay && !authored_camera && state==XR_SESSION_STATE_FOCUSED && !resolution_change_;
         pacer_.pin_tail_p95_ns=lab_tail_ns>=0?lab_tail_ns:(gm_game_us_.size()>=8?gm_game_us_.pct(95):0)*1000;
         pacer_.pin_fill_ns=lab_fill_ns>=0?lab_fill_ns:(gm_game_us_.size()>=8?gm_game_us_.pct(50):0)*1000+(gm_gen_us_.size()>=8?gm_gen_us_.pct(50):0)*1000;   /* v1720: the fill rule's tail + generation pass */
