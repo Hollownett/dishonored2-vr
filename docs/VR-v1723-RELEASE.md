@@ -1,6 +1,6 @@
 # VR v1723: smooth SteamVR frame generation (release, 2026-12-10)
 
-Dishonored 2 **v1723** and Death of the Outsider **v145964**. Everything below is new since v1669, the last release. The SteamVR frame generation changes are in Dishonored 2 only for now; Death of the Outsider keeps its v1669 behaviour.
+Dishonored 2 **v1723** and Death of the Outsider **v145964**. Everything below is new since v1669, the last release.
 
 ## SteamVR frame generation
 
