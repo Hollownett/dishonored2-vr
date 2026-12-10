@@ -35,7 +35,8 @@ int failures=0;
 void require(bool ok,const std::string& what) {if(!ok) {std::printf("FAIL %s\n",what.c_str());++failures;}}
 struct Case {double end_block{},hz{72},work{12},jitter{1},gen{1.5},safe_gap{2},grace{0},deadline{.75},far_m{100},walk{0},clock_jitter{.0003};int depth{1};bool resize{},ramp{},switching{},variable{},retarget{true},steamvr{},stalls{},always{true},stress{},authored{},latch{};double seconds{5},warm_s{0},hitch_at{-1},hitch_ms{40},step_ms{0},step_from{-1},step_to{-1};const char* name="";};
 struct Result {double real_end_p50{-1},real_end_p95{-1},modal_pct{},mismatch_pct{},late_gen_pct{},after_hitch_ok{-1};int k_end{},modal_step{},flaps{},k_changes{};double recover_s{-1},cost_p50{},cost_p95{},stall_pct{};int excused{};std::uint64_t late_src{},misses{};std::string pin;double real_fps{},shown_fps{},yaw_rms{},yaw_p99{},pos_rms{},pos_p99{},worst_ms{},holes{},late_end{};
-    std::array<std::uint64_t,6> block{};double latch_off{-1},latch_back{-1},passes_per_real{};std::array<std::uint64_t,5> src{};std::uint64_t q_queued{},q_cancel{},q_press{},q_pdt{},q_same{},overlap_other{};std::array<std::uint64_t,5> q_wait{};std::string overlap_text;std::uint64_t generated{},submitted{},claimed{},late{},errors{},failures{},stuck{},finish_us{};std::size_t backwards{};std::uint64_t owner_violations{},ends_close{},ends_close_counted{},overlap_frame{};std::string gt;std::string real_warp;std::string presenter;std::string failures_json;std::string skip,slots;};
+    std::array<std::uint64_t,6> block{};double latch_off{-1},latch_back{-1},passes_per_real{};std::array<std::uint64_t,5> src{};std::uint64_t q_queued{},q_cancel{},q_press{},q_pdt{},q_same{},overlap_other{};std::array<std::uint64_t,5> q_wait{};std::string overlap_text;std::uint64_t generated{},submitted{},claimed{},late{},errors{},failures{},stuck{},finish_us{};std::size_t backwards{};std::uint64_t owner_violations{},ends_close{},ends_close_counted{},overlap_frame{};std::string gt;std::string real_warp;std::string presenter;std::string failures_json;std::string skip,slots;
+    std::uint64_t shown_real{},shown_gen{};std::size_t adjacent{};};
 std::mutex hooks;std::vector<std::pair<XrTime,std::int64_t>> ends;std::vector<char> end_main,end_real;std::vector<std::int64_t> wait_rets;std::thread::id main_thread;struct Call {char what;std::int64_t at;XrTime display;bool main;};std::vector<Call> calls;   // display time, when it was ended
 std::vector<std::pair<std::int64_t,std::int64_t>> rt_hitches;   // LAB_STEAM_COST: the injected runtime End hitches (wall from, to)
 std::int64_t open_off=INT64_MAX;std::vector<XrTime> waits;           // the earliest wait return before its display time: when a slot opens
@@ -606,8 +607,9 @@ Result run(const Case& k) {
                 if(any && q->yaw-prev>180) turns-=360;else if(any && q->yaw-prev<-180) turns+=360;
                 prev=q->yaw;any=true;const double t=static_cast<double>(at-first)*1e-9;yaw.push_back({t,q->yaw+turns});gens.push_back(q->gen);x.push_back({t,q->x});y.push_back({t,q->y});
             }
-            {std::size_t adj=0,stall=0;for(std::size_t i=1;i<x.size();++i) if(x[i].first-x[i-1].first<1.5*static_cast<double>(period)*1e-9) {++adj;if(x[i].second<=x[i-1].second+1e-6) ++stall;}
-             out.stall_pct=adj?100.*static_cast<double>(stall)/static_cast<double>(adj):0;}   // per-slot motion: the walk does not advance between adjacent shown slots
+            {out.shown_real=static_cast<std::uint64_t>(std::count(gens.begin(),gens.end(),false));out.shown_gen=static_cast<std::uint64_t>(std::count(gens.begin(),gens.end(),true));
+             std::size_t adj=0,stall=0;for(std::size_t i=1;i<x.size();++i) if(x[i].first-x[i-1].first<1.5*static_cast<double>(period)*1e-9) {++adj;if(x[i].second<=x[i-1].second+1e-6) ++stall;}
+             out.adjacent=adj;out.stall_pct=adj?100.*static_cast<double>(stall)/static_cast<double>(adj):0;}   // per-slot motion: the walk does not advance between adjacent shown slots
             if(yaw.size()>30 && std::getenv("LAB_CLASS")) {   // the turn's distance to the line by class: real / generated (signed means show an offset between them)
                 double sx=0,sy=0,sxx=0,sxy=0;for(const auto& [t,v]:yaw) {sx+=t;sy+=v;sxx+=t*t;sxy+=t*v;}const double nn=static_cast<double>(yaw.size()),b=(nn*sxy-sx*sy)/(nn*sxx-sx*sx),a=(sy-b*sx)/nn;
                 double m[2]{},q2[2]{};int c[2]{};for(std::size_t i=0;i<yaw.size();++i) {const double e=yaw[i].second-a-b*yaw[i].first;const int g=gens[i]?1:0;m[g]+=e;q2[g]+=e*e;++c[g];}
@@ -655,6 +657,8 @@ void safe(const Case& k,const Result& r) {
         require(r.presenter.find("\"on\":1")!=std::string::npos,n+": presenter on");
         require(num("packets_published")>0,n+": frames published as packets");
         require(num("shown_real")>0,n+": a real packet shown");
+        require(r.shown_real>0 && r.shown_gen>0,n+": the shown map holds real and generated frames ("+std::to_string(r.shown_real)+" / "+std::to_string(r.shown_gen)+")");
+        require(r.stall_pct<=2,n+": generated slots advance the walk (stall <= 2 %; "+std::to_string(r.stall_pct)+" %)");
         require(num("pair_check")==0,n+": pair_check 0");
         require(num("order_errors")==0,n+": presenter order errors 0");
         double p50=-1,p90=-1;const auto at=r.presenter.find("\"game_present_block_ms\":[");
@@ -766,8 +770,9 @@ int lab(int argc,char** argv) {
         const double hz=only_hz>0?only_hz:120,ms=only_work>0?only_work:14;
         Case c;c.name="auto hz";c.steamvr=true;c.hz=hz;c.work=ms-.4;c.gen=0;c.jitter=.5;c.walk=2;c.deadline=1.;c.warm_s=8;c.seconds=20;if(argc>4) {c.step_ms=std::atof(argv[4])-.4;c.step_from=5;c.step_to=8;}   /* a 3 s stretch at <ms>, 5-8 s into the run */
         const auto r=run(c);print(c,r);
-        std::printf("autohz %.0f Hz game %.1f ms: k_end %d, k changes %d, real fps %.1f, miss share %.1f %% (%llu misses), pin_why %d%c",hz,ms,r.k_end,r.k_changes,r.real_fps,100.*static_cast<double>(r.misses)/std::max(1.,r.real_fps*20),static_cast<unsigned long long>(r.misses),0,10);
+        std::printf("autohz %.0f Hz game %.1f ms: k_end %d, k changes %d, real fps %.1f, miss share %.1f %% (%llu misses), pin_why %d, stall %.1f %%\n",hz,ms,r.k_end,r.k_changes,r.real_fps,100.*static_cast<double>(r.misses)/std::max(1.,r.real_fps*20),static_cast<unsigned long long>(r.misses),0,r.stall_pct);
         if(ms>=13 && ms<=14.5) require(r.k_end==2 && r.k_changes==0,"auto: a 14 ms game at 120 Hz holds k=2");
+        if(std::getenv("LAB_PRESENTER")) require(r.stall_pct<=2,"auto hz: generated slots advance the walk (stall <= 2 %; "+std::to_string(r.stall_pct)+" %)");
         if(ms<=8.5 && argc<=4) require(r.k_end==1 && r.real_fps>=hz*.95,"auto: an 8 ms game at 90 Hz settles at k=1");
         if(ms>=29 && hz<=90) require(r.k_end==3 && r.k_changes==1,"auto: a sustained 30 ms game at 90 Hz reaches k=3");
         std::puts(failures?"FAILED":"PASS");return failures?1:0;

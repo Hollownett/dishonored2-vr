@@ -4054,6 +4054,15 @@ public:
         f.predictedDisplayPeriod=per;f.shouldRender=XR_TRUE;
         return f;
     }
+    // The play space the real frame's own image shows (the same world the generated pass derives from its rendered camera
+    // and recorded view). The presenter's packet reports this, not sw_shown_, which by then belongs to a later slot.
+    SwRigid presenter_real_world_() const noexcept {
+        if(rendered_camera_frame_[0]!=alternate_frame) return sw_shown_;
+        const auto& cam=rendered_cameras_[0].pose;
+        const SwRigid S=sw_from_world_camera({cam.position.x,cam.position.y,cam.position.z},
+            {{{cam.basis[0].x,cam.basis[0].y,cam.basis[0].z},{cam.basis[1].x,cam.basis[1].y,cam.basis[1].z},{cam.basis[2].x,cam.basis[2].y,cam.basis[2].z}}});
+        return S*sw_from_pose(rendered_views_[0].pose).inverse();
+    }
     bool presenter_publish_(const XrFrameEndInfo& end,XrTime rendered,std::int64_t& blocked_ns) noexcept {
         const auto from=cpu_time_ns();blocked_ns=0;
         try {
@@ -4072,7 +4081,7 @@ public:
             auto& p=pr_pkt_[q];
             p.id=++pr_pkt_seq_;p.frame=alternate_frame;p.display=end.displayTime;p.rendered=rendered;p.blend=end.environmentBlendMode;
             p.items=std::move(items);p.src={alternate_frame,alternate_frame};p.published_ns=cpu_time_ns();p.shown=false;p.fence=0;
-            p.shown_world=sw_shown_;
+            p.shown_world=presenter_real_world_();
             for(UINT e=0;e<2;++e) {p.depth_ok[e]=stale_depth_frame_[e]==alternate_frame && stale_depth_[e]!=nullptr;p.depth[e]=p.depth_ok[e]?stale_depth_[e].Get():nullptr;}
             if(p.store.game && p.store.on_own && own_device_active_) {
                 ID3D11Texture2D* m[2]{own_.last_game_mirror(chain_key_(chains_[0])),own_.last_game_mirror(chain_key_(chains_[1]))};
@@ -4114,43 +4123,52 @@ public:
         } catch(...) {return false;}
     }
     // The generated frame for the slot after this real one, from the existing pass: into the existing generated stores
-    // (own device) or, without one, into the existing generated pool chain for that slot.
+    // (own device) or, without one, into the existing generated pool chain for that slot. At a pinned k >= 3 every
+    // in-between slot gets its own pass; each pass sees the play history of the last real frame, not of the pass before it.
     void presenter_generate_(const XrFrameEndInfo& end) noexcept {
         if(!sw_keep_ || !slot_gen_on || !spacewarp_enabled || sl_gen_broken_ || !spacewarp_thread_ready_()) return;
         int q=-1;bool stores=false;
         try {
             presenter_ensure_stores_();
             stores=gen_stores_on_() && gen_out_!=XR_NULL_HANDLE;
-            {
-                std::lock_guard<std::mutex> g(pr_mutex_);
-                for(int k=0;k<kPresenterRing;++k) {const int i=(pr_gen_next_+k)%kPresenterRing;const auto& o=pr_gen_[i];if(!o.busy && (!o.on || o.shown)) {q=i;break;}}
-                if(q<0) q=pr_gen_next_;
-                auto& o=pr_gen_[q];if(o.on && !o.shown) {o.on=false;++pr_gen_dropped_;}
-                o.on=false;o.busy=true;pr_gen_next_=(q+1)%kPresenterRing;
-            }
             std::vector<SwQItem> real;
-            if(!copy_layers_(end,real) || real.empty()) {presenter_generated_busy_(q,false);++pr_uncopyable_;return;}
-            if(!stores) {   /* no own device (the lab): the existing generated pool chain, released as it is drawn */
-                if(gen_fmt_!=format_) for(auto& w:gen_w_) w={};
-                if(!gen_chains_[q][0]) rebuild_overlay_chain(gen_chains_[q][0],gen_images_[q][0],gen_w_[q][0],gen_h_[q][0],2*width_,height_,"presenter pool "+std::to_string(q));
-            }
-            PresenterGenerated g;bool ok=false;
-            sw_extra_ok_&=~2u;sw_slot_pool_=q;
-            generate_spacewarp_(end,false,1);
-            sw_slot_pool_=-1;
-            if((sw_extra_ok_>>1&1u)) {
-                g.views=sw_extra_views_[1];g.shown_world=sw_extra_shown_[1];
-                g.items=real;for(auto& it:g.items) if(it.kind==0) it.views=g.views;
-                g.stored=stores;g.pool=q;
-                if(stores) g.game_v=own_.mark_game();else g.ready=cpu_time_ns();
-                ok=true;
-            }
-            if(!ok) {presenter_generated_busy_(q,false);++pr_gen_failed_;return;}
+            if(!copy_layers_(end,real) || real.empty()) {++pr_uncopyable_;return;}
             const XrTime period=pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;
-            g.slot=frame_.predictedDisplayTime+(period>0?period:11'111'111);g.base=frame_.predictedDisplayTime;
-            g.blend=end.environmentBlendMode;g.src=alternate_frame;g.id=++pr_gen_seq_;g.on=true;
-            {
-                std::lock_guard<std::mutex> g2(pr_mutex_);g.busy=false;pr_gen_[q]=g;++pr_gen_posted_;
+            const XrTime display=frame_.predictedDisplayTime;
+            if(!(period>0) || !(display>0)) {++pr_gen_failed_;return;}
+            const int m=sw_pinned_ && !pacer_.variable && pacer_.k>=3?std::min(pacer_.k-1,3):1;
+            if(!stores && gen_fmt_!=format_) for(auto& w:gen_w_) w={};
+            const auto play=sw_play_;const auto off=sw_hand_off_;
+            for(int j=1;j<=m;++j) {
+                q=-1;
+                {
+                    std::lock_guard<std::mutex> g(pr_mutex_);
+                    for(int k=0;k<kPresenterRing;++k) {const int i=(pr_gen_next_+k)%kPresenterRing;const auto& o=pr_gen_[i];if(!o.busy && (!o.on || o.shown)) {q=i;break;}}
+                    if(q<0) q=pr_gen_next_;
+                    auto& o=pr_gen_[q];if(o.on && !o.shown) {o.on=false;++pr_gen_dropped_;}
+                    o.on=false;o.busy=true;pr_gen_next_=(q+1)%kPresenterRing;
+                }
+                if(!stores) {   /* no own device (the lab): the existing generated pool chain, released as it is drawn */
+                    if(!gen_chains_[q][0]) rebuild_overlay_chain(gen_chains_[q][0],gen_images_[q][0],gen_w_[q][0],gen_h_[q][0],2*width_,height_,"presenter pool "+std::to_string(q));
+                }
+                PresenterGenerated g;bool ok=false;
+                if(j>1) {sw_play_=play;sw_hand_off_=off;}   /* every in-between slot extrapolates from the last real frame, not from the pass before */
+                sw_extra_ok_&=~(1u<<j);sw_slot_pool_=q;
+                generate_spacewarp_(end,false,j);
+                sw_slot_pool_=-1;
+                if((sw_extra_ok_>>j&1u)) {
+                    g.views=sw_extra_views_[static_cast<std::size_t>(j)];g.shown_world=sw_extra_shown_[static_cast<std::size_t>(j)];
+                    g.items=real;for(auto& it:g.items) if(it.kind==0) it.views=g.views;
+                    g.stored=stores;g.pool=q;
+                    if(stores) g.game_v=own_.mark_game();else g.ready=cpu_time_ns();
+                    ok=true;
+                }
+                if(!ok) {presenter_generated_busy_(q,false);++pr_gen_failed_;continue;}
+                g.slot=display+static_cast<XrTime>(j)*period;g.base=display;
+                g.blend=end.environmentBlendMode;g.src=alternate_frame;g.id=++pr_gen_seq_;g.on=true;
+                {
+                    std::lock_guard<std::mutex> g2(pr_mutex_);g.busy=false;pr_gen_[q]=g;++pr_gen_posted_;
+                }
             }
         } catch(...) {sw_slot_pool_=-1;if(q>=0) presenter_generated_busy_(q,false);++pr_gen_failed_;}
     }
@@ -4277,6 +4295,7 @@ public:
                 sw_last_end_display_=shown;
                 if(real) {
                     ++pr_shown_real_;sw_last_real_display_=shown;
+                    if(observe_shown) observe_shown(shown,pkt.shown_world,false);
                     if(own_device_active_ && ++own_frames_ended_==own_device_proving_frames) own_device_strikes=0;
                     if(observe_real && pkt.rendered>0) observe_real(pkt.rendered,shown);
                     if(pkt.published_ns>0) pr_age_ns_.add(std::max<std::int64_t>(ended_at-pkt.published_ns,0));
