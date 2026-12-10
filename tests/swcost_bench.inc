@@ -112,7 +112,7 @@ int main() {
             if(i>=30 && !d.Disjoint) ms_.push_back(static_cast<double>(b-a)*1000./static_cast<double>(d.Frequency));
         }
         std::sort(ms_.begin(),ms_.end());
-        std::printf("%-40s median %.3f ms  p10 %.3f  p90 %.3f (one eye)\n",name,ms_[ms_.size()/2],ms_[ms_.size()/10],ms_[ms_.size()*9/10]);
+        std::printf("%-40s median %.3f ms  p10 %.3f  p90 %.3f  p99 %.3f (one eye)\n",name,ms_[ms_.size()/2],ms_[ms_.size()/10],ms_[ms_.size()*9/10],ms_[ms_.size()*99/100]);
     };
     d2vr::SpacewarpV2 v2(device.Get());
     d2vr::SpacewarpV2Params p{};p.source_tan=p.target_tan={-1,1,1,-1};p.m10=0;p.m11=1;p.c={.01,0,0};p.jitter={.3,-.2};
