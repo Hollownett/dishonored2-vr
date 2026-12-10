@@ -4105,7 +4105,7 @@ public:
     bool pr_start_pending_{};
     std::uint64_t pr_packets_{},pr_shown_real_{},pr_shown_generated_{},pr_shown_repeat_{},pr_ring_overwrites_{},pr_pair_bad_{},pr_order_errors_{},pr_begin_fail_{},pr_end_fail_{},pr_wait_fail_{},pr_uncopyable_{},pr_store_fail_{},pr_empty_{},pr_gen_posted_{},pr_gen_skipped_{},pr_gen_failed_{},pr_gen_dropped_{},pr_gen_late_dropped_{};
     /* v1732 G: the game's own packet publish intervals (its free-running rate), the content time last shown, and the G ladder's counters. */
-    slot_schedule::Ring<64> pr_pub_gap_ns_;std::int64_t pr_last_pub_ns_{};XrTime pr_last_content_{};
+    slot_schedule::Ring<64> pr_pub_gap_ns_;std::int64_t pr_last_pub_ns_{};XrTime pr_last_content_{},pr_last_target_{};
     std::uint64_t pr_stale_real_{},pr_gen_budget_skip_{},pr_content_backwards_{},pr_gen_two_pass_{};
     int pr_gen_slots_{};   /* G: the forecast display step (periods) to the next real packet, for the generated content share */
     /* v1733 G: the game's GPU and the compositor's share. The free-running game waits for the previously published packet's
@@ -4118,8 +4118,17 @@ public:
     static constexpr double kPresenterGpuBusyLimitPct=85.;
     /* ponytail: the pass budget is 82 %, not the 80 % target: the busy measurement is a 0.5 s window and the game's own
        frame interval varies, so a few points under the 85 % sleep trigger keep a window from reading throttled on a
-       harmless burst. The governor's sleep still pulls a game that saturates the GPU back to 80 %. */
+       harmless burst. With a snapped fill cadence the budget is raised to that cadence's own busy + 1 % (never past the
+       85 % ceiling): a pass for every gap must be admitted, or the gap the governor paced for becomes a repeat. */
     static constexpr double kPresenterGenBudgetPct=82.;
+    /* v1734 G: the fill rate. With every non-real refresh generated, r*g + (R-r)*p GPU-ms a second is the work; the rate
+       at which that is exactly the busy target is r_fill. The game never runs faster than r_fill, so every gap has a pass.
+       The cadence snaps to R, R/2 or R/3: an uneven real/generated mix reads worse than an even one. */
+    static constexpr double kPresenterFillSnapFull=0.90;
+    static constexpr double kPresenterFillFloorShare=1.0/3.0;
+    double pr_r_fill_{},pr_snapped_rate_{},pr_snapped_busy_pct_{};
+    std::int64_t pr_fill_interval_ns_{},pr_pace_end_ns_{};
+    slot_schedule::Ring<64> pr_pace_work_ns_,pr_pace_tail_ns_;
     std::atomic<int> pr_headroom_pct_{kPresenterHeadroomPct};
     slot_schedule::Ring<64> pr_game_gpu_wait_ns_,pr_headroom_sleep_ns_,pr_wait_gap_ns_;
     std::uint64_t pr_game_wait_timeouts_{},pr_prev_pkt_fence_{};std::int64_t pr_prev_pkt_ready_{};
@@ -4163,6 +4172,8 @@ public:
          <<",\"pinned_k\":"<<(g?0:pacer_.k)<<",\"packets_published\":"<<pr_packets_
          <<",\"refresh_fps\":"<<(pr_last_wait_seen_ns_>pr_first_wait_ns_?static_cast<double>(pr_cycles_.load(std::memory_order_relaxed)-1)*1e9/static_cast<double>(pr_last_wait_seen_ns_-pr_first_wait_ns_):0.)
          <<",\"gpu_busy_pct\":"<<pr_gpu_busy_pct_<<",\"headroom_pct\":"<<pr_headroom_pct_.load(std::memory_order_relaxed)
+         <<",\"r_fill\":"<<pr_r_fill_<<",\"snapped_rate\":"<<pr_snapped_rate_
+         <<",\"gen_coverage_pct\":"<<(pr_shown_generated_+pr_shown_repeat_>0?100.*static_cast<double>(pr_shown_generated_)/static_cast<double>(pr_shown_generated_+pr_shown_repeat_):0.)
          <<",\"throttled_ms\":"<<static_cast<double>(pr_throttled_ns_)/1e6
          <<",\"game_gpu_wait_ms\":["<<ms50(pr_game_gpu_wait_ns_)<<','<<ms90(pr_game_gpu_wait_ns_)<<']'
          <<",\"headroom_sleep_ms\":["<<ms50(pr_headroom_sleep_ns_)<<','<<ms90(pr_headroom_sleep_ns_)<<']'
@@ -4209,9 +4220,25 @@ public:
             {std::lock_guard<std::mutex> l(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) gap=pr_pub_gap_ns_.pct(50);}
             ref_wall=pr_display_wall_.load(std::memory_order_relaxed);
             if(gap<=0) gap=per;
-            const std::int64_t at=cpu_time_ns()+gap;
-            if(d>0 && ref_wall>0) {const auto steps=std::max<std::int64_t>(1,(at-ref_wall+per-1)/per);f.predictedDisplayTime=d+steps*per;}
-            else f.predictedDisplayTime=at+per;
+            const XrTime now_wall=cpu_time_ns();
+            const double rate_hz=1e9/static_cast<double>(per);
+            const bool paced=pr_snapped_rate_>0 && pr_snapped_rate_<0.9*rate_hz;
+            const int cad_mult=paced?std::clamp<int>(static_cast<int>(std::llround(rate_hz/pr_snapped_rate_)),1,3):1;
+            XrTime target=0;
+            /* v1734: at a fill cadence the real target follows its own line (last target + the snapped period), not the
+               rounded publish time: the publish jitter of +/-2 ms otherwise drifts the 22.22 ms line and steps real frames
+               2,2,...,3,1. The presenter's current Wait display is the parity check: once the line is not at least half a
+               period past it, the frame has fallen behind and is re-anchored on the runtime grid below. */
+            if(paced && pr_last_target_>0 && d>0) {
+                const XrTime next=pr_last_target_+static_cast<XrTime>(cad_mult)*per;
+                if(next>=d+per/2) target=next;
+            }
+            if(target<=0) {
+                const std::int64_t at=now_wall+gap-kPresenterDisplaySlack;
+                if(d>0 && ref_wall>0) {const auto steps=std::max<std::int64_t>(1,(at-ref_wall+per-1)/per);target=d+steps*per;}
+                else target=at+per;
+            }
+            f.predictedDisplayTime=target;pr_last_target_=target;
         } else {
             f.predictedDisplayTime=(d>0?d:0)+per;
             if(f.predictedDisplayTime<=0) f.predictedDisplayTime=cpu_time_ns()+per;
@@ -4284,24 +4311,77 @@ public:
             pr_busy_t0_=now;pr_busy_pkts0_=pr_packets_;pr_busy_passes0_=pr_passes_total_;
         } catch(...) {}
     }
-    /* G's only pacing: while the game plus our passes are over 85 % of wall time, the game waits before its next frame for
-       the interval that brings that work to the headroom target (80 %, or 70 % while the runtime throttles): the measured
-       interval is stretched by busy/target. The sleep is added after this Present, so a frame that is already slower is not
-       stretched twice. */
+    /* v1734 G: the real rate r_fill at which the GPU can both render the game and generate every gap. Solving
+       r*g + (R-r)*p = B*1000 for r (g > p) gives r_fill; it is clamped to [R/3, R] and snapped to an even cadence. The
+       snapped interval is the governor's minimum game interval. Below R/3 the game still runs at R/3; R/2 is preferred
+       over R/3 when its whole cadence stays inside the 85 % hard ceiling, so a fill rate a little under half does not
+       collapse the game to a third. */
+    std::int64_t presenter_fill_interval_ns_() noexcept {
+        try {
+            const XrTime per=pr_period_.load(std::memory_order_relaxed);
+            if(!(per>0)) return 0;
+            std::int64_t game_us=-1,pass_us=-1;presenter_gpu_cost_(game_us,pass_us);
+            if(game_us<=0 || pass_us<0) return 0;
+            const double R=1e9/static_cast<double>(per),g=static_cast<double>(game_us)/1e3,p=static_cast<double>(pass_us)/1e3;
+            const double budget=static_cast<double>(std::max(1,pr_headroom_pct_.load(std::memory_order_relaxed)))/100.;
+            const double raw=g>p?(budget*1000.-R*p)/(g-p):R;
+            const double fill=std::clamp(raw,R*kPresenterFillFloorShare,R);
+            double snapped=R;
+            if(fill<kPresenterFillSnapFull*R) {
+                if(raw>=R/2.) snapped=R/2.;
+                else if(raw>=R*kPresenterFillFloorShare) {
+                    /* R/2 over R/3 only if an alternating cadence at R/2 stays under the 85 % hard ceiling. */
+                    const double half_busy=0.5*R*(g+p)/10.;
+                    snapped=half_busy<=kPresenterGpuBusyLimitPct?R/2.:R*kPresenterFillFloorShare;
+                }
+                else snapped=R*kPresenterFillFloorShare;
+            }
+            pr_r_fill_=fill;pr_snapped_rate_=snapped;
+            pr_snapped_busy_pct_=snapped>0?(snapped*g+(R-snapped)*p)/10.:0.;
+            return snapped>0?static_cast<std::int64_t>(1e9/snapped):0;
+        } catch(...) {return 0;}
+    }
+    /* G's pacing: the game's interval is at least 1/r_fill (the rate every gap can be filled at), stretched by the 85 %
+       busy rule as a safety net only. The work part of the last interval (from the end of the previous sleep to this
+       publish) is the estimate the sleep is laid on top of; the p50 keeps the uniform frame-time jitter from turning the
+       real frames' display steps into 2,3,2,3. The sleep is added after this Present, so a slow frame is not stretched. */
     void presenter_headroom_pace_() noexcept {
         if(!pr_free_run_() || lab_pr_legacy_g) return;
         try {
-            if(pr_gpu_busy_pct_<=kPresenterGpuBusyLimitPct) return;
-            std::int64_t gap=pr_period_.load(std::memory_order_relaxed);
-            {std::lock_guard<std::mutex> l(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) gap=pr_pub_gap_ns_.pct(50);}
+            std::int64_t gap=pr_period_.load(std::memory_order_relaxed),last_pub=0;
+            {std::lock_guard<std::mutex> l(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) gap=pr_pub_gap_ns_.pct(50);last_pub=pr_last_pub_ns_;}
             if(gap<=0) return;
-            const int pct=std::max(1,pr_headroom_pct_.load(std::memory_order_relaxed));
-            /* The interval at which the same work is the target share: busy % now, target % -> stretch by busy/target. The
-               sleep goes in now (end of the Present), so the next frame's own work lands on top of it. */
-            const auto target_ns=static_cast<std::int64_t>(static_cast<double>(gap)*pr_gpu_busy_pct_/static_cast<double>(pct));
-            const auto sleep_ns=target_ns-gap;
-            if(sleep_ns>0) {const auto from=cpu_time_ns();sleep_until_(from+sleep_ns);pr_headroom_sleep_ns_.add(cpu_time_ns()-from);
-                if(std::getenv("LAB_G_TRACE")) std::printf("   headroom busy %.1f %% sleep %.2f ms target gap %.2f%c",pr_gpu_busy_pct_,static_cast<double>(cpu_time_ns()-from)/1e6,static_cast<double>(target_ns)/1e6,10);}
+            std::int64_t work=pr_pace_end_ns_>0 && last_pub>pr_pace_end_ns_?last_pub-pr_pace_end_ns_:gap;
+            if(work<=0 || work>4*gap) work=gap;
+            pr_pace_work_ns_.add(work);
+            /* The p50 keeps the display steps smooth, but its ~0.7 s lag after a 16-to-12 ms shift ran the game at ~50 fps
+               and starved a 0.5 s compositor window. Blend in the current sample, capped at +/-1 ms: the interval stays
+               target +/-1 ms (no 0.5 s burst), while the median still absorbs a single frame's jitter. */
+            if(pr_pace_work_ns_.size()>=4) {
+                const std::int64_t med=pr_pace_work_ns_.pct(50);
+                work=med+std::clamp<std::int64_t>(work-med,-1'000'000,1'000'000);
+            }
+            /* The interval also holds this frame's post-publish work (generation, copies) before the sleep starts. It is
+               0.2-0.5 ms and its omission made the publish interval 22.5 ms instead of 22.22, drifting the display target
+               2,2,...,3,1: measure and subtract it too. */
+            std::int64_t tail=cpu_time_ns()-last_pub;
+            if(tail<0 || tail>2*gap) tail=0;
+            pr_pace_tail_ns_.add(tail);
+            if(pr_pace_tail_ns_.size()>=4) tail=pr_pace_tail_ns_.pct(50);
+            std::int64_t target=presenter_fill_interval_ns_();
+            if(target<=0) target=gap;
+            if(pr_gpu_busy_pct_>kPresenterGpuBusyLimitPct) {
+                const int pct=std::max(1,pr_headroom_pct_.load(std::memory_order_relaxed));
+                const auto safe=static_cast<std::int64_t>(static_cast<double>(gap)*pr_gpu_busy_pct_/static_cast<double>(pct));
+                target=std::max(target,safe);
+            }
+            const auto sleep_ns=target-work-tail;
+            if(sleep_ns>0) {
+                const auto from=cpu_time_ns();sleep_until_(from+sleep_ns);pr_headroom_sleep_ns_.add(cpu_time_ns()-from);
+                if(std::getenv("LAB_G_TRACE")) std::printf("   fill r_fill %.2f snapped %.2f target %.2f work %.2f tail %.2f sleep %.2f busy %.1f%c",
+                    pr_r_fill_,pr_snapped_rate_,static_cast<double>(target)/1e6,static_cast<double>(work)/1e6,static_cast<double>(tail)/1e6,static_cast<double>(cpu_time_ns()-from)/1e6,pr_gpu_busy_pct_,10);
+            }
+            pr_pace_end_ns_=cpu_time_ns();
         } catch(...) {}
     }
     bool presenter_publish_(const XrFrameEndInfo& end,XrTime rendered,std::int64_t& blocked_ns) noexcept {
@@ -4432,14 +4512,22 @@ public:
                     const XrTime next_display_p50=forecast_display(base+2*gap);
                     pr_gen_slots_=std::clamp<int>(static_cast<int>((next_display_p50-display+period/2)/period),2,4);
                 } else {
-                    const XrTime next_target=target_of(base+2*gap);
+                    const double rate_hz=1e9/static_cast<double>(period);
+                    /* v1734: at a snapped fill cadence the next real target is the packet's own display + the cadence
+                       period, so exactly the gaps between them need a pass (1 at 45 Hz, 2 at 30 Hz). The p90 hedge and
+                       the forecast are only for the full-rate CPU-bound game, where the real packets themselves are
+                       irregular: a speculative third pass at 30 Hz drove the GPU to 97 % and latched the throttle. */
+                    const bool paced=pr_snapped_rate_>0 && pr_snapped_rate_<0.9*rate_hz;
+                    const int cad_mult=paced?std::clamp<int>(static_cast<int>(std::llround(rate_hz/pr_snapped_rate_)),1,3):1;
+                    const XrTime next_target=paced?display+static_cast<XrTime>(cad_mult)*period:target_of(base+2*gap-kPresenterDisplaySlack);
                     /* The p90 publish interval is the late signal v1732 used for its whole forecast: as a hedge only, a
                        p90 target past the p50 one says the next real can slip beyond the boundary the p50 forecast expects.
                        Hedging only then keeps the spare tokens for the late packets instead of spending them on every slot. */
-                    const XrTime p90_target=target_of(base+2*gap90);
-                    int need=0;for(int j=1;j<=3;++j) if(display+static_cast<XrTime>(j)*period<next_target) ++need;
-                    const bool hedge=p90_target>next_target && next_target>display && next_target<=display+3*static_cast<XrTime>(period);
-                    pr_gen_slots_=std::clamp<int>(static_cast<int>((next_target-display+period/2)/period),2,4);
+                    const XrTime p90_target=paced?next_target:target_of(base+2*gap90-kPresenterDisplaySlack);
+                    int need=paced?std::max(0,cad_mult-1):0;
+                    if(!paced) for(int j=1;j<=3;++j) if(display+static_cast<XrTime>(j)*period<next_target) ++need;
+                    const bool hedge=!paced && pr_snapped_rate_>=0.95*rate_hz && p90_target>next_target && next_target>display && next_target<=display+3*static_cast<XrTime>(period);
+                    pr_gen_slots_=paced?std::max(2,cad_mult):std::clamp<int>(static_cast<int>((next_target-display+period/2)/period),2,4);
                     m=0;
                     if(game_us>=0 && pass_us>0) {
                         /* A token bucket at the pass budget (82 % of wall - the game GPU) / pass GPU, refilled by wall
@@ -4448,9 +4536,12 @@ public:
                            target) are paid first; the hedge at the target takes a spare token only after them, so it
                            never starves a gap. */
                         const int pct=std::max(1,pr_headroom_pct_.load(std::memory_order_relaxed));
-                        /* While the runtime throttles, the target itself (70 %) is the ceiling: no speculation. Otherwise
-                           the hedge may spend up to the pass budget, and the governor's sleep handles the rest. */
-                        const double budget_pct=pct<=kPresenterThrottlePct?static_cast<double>(pct):kPresenterGenBudgetPct;
+                        /* The budget must admit every definite pass of the cadence the governor chose, also while the runtime
+                           throttles: the 30 Hz floor's two passes need 73.8 % of wall, above the 70 % throttle target, and a
+                           70 % admission would turn those gaps into repeats. Speculation stays off below; the 85 % ceiling
+                           still bounds a cadence that cannot fit. */
+                        const double budget_pct=std::clamp(std::max(static_cast<double>(pct),pr_snapped_busy_pct_+1.),
+                            kPresenterGenBudgetPct,kPresenterGpuBusyLimitPct);
                         const auto now=cpu_time_ns();
                         const double per_s=std::max(0.,budget_pct/100.*1e6-static_cast<double>(game_us)*1e9/static_cast<double>(gap))/static_cast<double>(pass_us);
                         if(!pr_token_t_) {pr_token_t_=now;pr_gpu_tokens_=1.;}
@@ -4459,8 +4550,8 @@ public:
                             if(pr_gpu_tokens_<1.) {++pr_gen_budget_skip_;break;}
                             pr_gpu_tokens_-=1.;++m;
                         }
-                        if(m==need && hedge && pr_gpu_tokens_>=2.) {pr_gpu_tokens_-=1.;++m;}
-                    } else m=std::min(need,1);   /* cost not measured yet: one pass per packet tops, so the meters start without a burst */
+                        if(m==need && hedge && pr_gpu_tokens_>=3.) {pr_gpu_tokens_-=1.;++m;}
+                    } else m=0;   /* cost not measured yet: no pass, so the free-running game cannot starve the compositor before the governor starts */
                     if(m>1) ++pr_gen_two_pass_;
                     if(std::getenv("LAB_G_TRACE")) std::printf("   gen gap %.2f need %d hedge %d m %d tokens %.2f game %.0f pass %.0f d %.4f base %.4f target %.4f per %.2f ref %.4f rw %.4f%c",
                         static_cast<double>(gap)/1e6,need,hedge?1:0,m,pr_gpu_tokens_,static_cast<double>(game_us),static_cast<double>(pass_us),static_cast<double>(display)*1e-9,
@@ -4587,10 +4678,11 @@ public:
             std::lock_guard<std::mutex> g(pr_mutex_);
             if(pr_seed_ok_.exchange(false)) {pr_last_items_=pr_seed_items_;pr_last_blend_=pr_seed_blend_;pr_last_on_=!pr_last_items_.empty();}
             pr_last_slot_=0;pr_last_shown_id_=0;pr_last_gen_id_=0;pr_last_world_=SwRigid{};
-            pr_last_content_=0;pr_pub_gap_ns_.clear();pr_last_pub_ns_=0;
+            pr_last_content_=0;pr_last_target_=0;pr_pub_gap_ns_.clear();pr_last_pub_ns_=0;
             pr_prev_pkt_fence_=0;pr_prev_pkt_ready_=0;pr_gpu_busy_pct_=0;pr_gpu_tokens_=0;pr_token_t_=0;
             pr_passes_total_=0;pr_busy_pkts0_=0;pr_busy_passes0_=0;pr_busy_t0_=0;
             pr_headroom_pct_.store(kPresenterHeadroomPct);pr_game_gpu_wait_ns_.clear();pr_headroom_sleep_ns_.clear();
+            pr_r_fill_=0;pr_snapped_rate_=0;pr_snapped_busy_pct_=0;pr_fill_interval_ns_=0;pr_pace_end_ns_=0;pr_pace_work_ns_.clear();pr_pace_tail_ns_.clear();
             pr_wait_gap_ns_.clear();pr_throttled_ns_=0;pr_last_throttle_ns_=0;pr_last_wait_ns_=0;pr_first_wait_ns_=0;pr_last_wait_seen_ns_=0;pr_wait_hist_n_=0;
         }
         if(spacewarp_trace && !afw_capture_dir.empty()) pr_trace_.start(afw_capture_dir+L"\\presenter-trace.csv");
@@ -4619,7 +4711,11 @@ public:
                 const auto valid=static_cast<std::size_t>(std::min<std::uint64_t>(pr_wait_hist_n_,pr_wait_hist_.size()));
                 for(std::size_t i=0;i<valid;++i) {const auto& e=pr_wait_hist_[i];if(e.first>0 && opened-e.first<=500'000'000) recent[rn++]=e.second;}
                 if(rn) {std::nth_element(recent.begin(),recent.begin()+static_cast<std::ptrdiff_t>(rn/2),recent.begin()+static_cast<std::ptrdiff_t>(rn));
-                    if(recent[rn/2]>static_cast<std::int64_t>(1.5*static_cast<double>(T))) {pr_headroom_pct_.store(kPresenterThrottlePct);pr_last_throttle_ns_=opened;pr_throttled_ns_+=gap;}
+                    /* the session's first second is startup (the presenter thread and the GPU meters are not up yet): a stretched
+                       Wait there must not latch the 70 % target and slow the counted run's fill cadence. */
+                    /* 1.8 T, not 1.5: SteamVR's half rate is a 2 T gap, while one stretched Wait among normal ones
+                       leaves the median at about T; 1.5 T turned a transient into a 2 s 70 % hold and a 30 Hz cascade. */
+                    if(opened-pr_first_wait_ns_>=1'000'000'000 && recent[rn/2]>static_cast<std::int64_t>(1.8*static_cast<double>(T))) {pr_headroom_pct_.store(kPresenterThrottlePct);pr_last_throttle_ns_=opened;pr_throttled_ns_+=gap;}
                     else if(pr_headroom_pct_.load(std::memory_order_relaxed)!=kPresenterHeadroomPct && opened-pr_last_throttle_ns_>=2'000'000'000) pr_headroom_pct_.store(kPresenterHeadroomPct);}
             } else pr_first_wait_ns_=opened;
             pr_last_wait_ns_=opened;pr_last_wait_seen_ns_=opened;

@@ -37,7 +37,8 @@ void require(bool ok,const std::string& what) {if(!ok) {std::printf("FAIL %s\n",
 struct Case {double end_block{},hz{72},work{12},jitter{1},gen{1.5},safe_gap{2},grace{0},deadline{.75},far_m{100},walk{0},clock_jitter{.0003};int depth{1};bool resize{},ramp{},switching{},variable{},retarget{true},steamvr{},stalls{},always{true},stress{},authored{},latch{},free{},free_gpu{};double seconds{5},warm_s{0},hitch_at{-1},hitch_ms{40},step_ms{0},step_from{-1},step_to{-1},ms_lo{18},ms_hi{24};const char* name="";};
 struct Result {double real_end_p50{-1},real_end_p95{-1},modal_pct{},mismatch_pct{},late_gen_pct{},after_hitch_ok{-1};int k_end{},modal_step{},flaps{},k_changes{};double recover_s{-1},cost_p50{},cost_p95{},stall_pct{};int excused{};std::uint64_t late_src{},misses{};std::string pin;double real_fps{},shown_fps{},yaw_rms{},yaw_p99{},pos_rms{},pos_p99{},worst_ms{},holes{},late_end{};
     std::array<std::uint64_t,6> block{};double latch_off{-1},latch_back{-1},passes_per_real{};std::array<std::uint64_t,5> src{};std::uint64_t q_queued{},q_cancel{},q_press{},q_pdt{},q_same{},overlap_other{};std::array<std::uint64_t,5> q_wait{};std::string overlap_text;std::uint64_t generated{},submitted{},claimed{},late{},errors{},failures{},stuck{},finish_us{};std::size_t backwards{};std::uint64_t owner_violations{},ends_close{},ends_close_counted{},overlap_frame{};std::string gt;std::string real_warp;std::string presenter;std::string failures_json;std::string skip,slots;
-    std::uint64_t shown_real{},shown_gen{},ends_n{},q_gen_drop{};std::size_t adjacent{},content_backwards{};std::string presenter0;double run_s{};};
+    std::uint64_t shown_real{},shown_gen{},ends_n{},q_gen_drop{};std::size_t adjacent{},content_backwards{};std::string presenter0;double run_s{};
+    double regularity{-1},gen_coverage{-1};int modal_real_step{};std::uint64_t real_steps{};std::string pattern;};
 double dbg_w_sum=0,dbg_w_min=1e9,dbg_w_max=0,dbg_over_sum=0,dbg_over_max=0,dbg_gap_sum=0,dbg_pres_sum=0,dbg_gap_max=0;std::uint64_t dbg_w_n=0;std::int64_t dbg_prev_post=0;
 std::mutex hooks;std::vector<std::pair<XrTime,std::int64_t>> ends;std::map<XrTime,std::pair<int,XrTime>> choice_at;std::vector<char> end_main,end_real;std::vector<std::int64_t> wait_rets;std::thread::id main_thread;struct Call {char what;std::int64_t at;XrTime display;bool main;};std::vector<Call> calls;   // display time, when it was ended
 std::vector<std::pair<std::int64_t,std::int64_t>> rt_hitches;   // LAB_STEAM_COST: the injected runtime End hitches (wall from, to)
@@ -647,6 +648,27 @@ Result run(const Case& k) {
             const auto what=shown.find(at);slots[slot]=what==shown.end()?nullptr:&what->second;
         }
         out.late_end=n?static_cast<double>(late)/static_cast<double>(n):0;out.ends_n=n;
+        {   /* v1734: the shown choice sequence and the real-to-real display step. The share of real steps equal to the
+               modal step is the pattern regularity: an even real/generated mix can hide an irregular sequence otherwise. */
+            std::vector<std::pair<XrTime,int>> seq;
+            for(std::size_t i=ends0;i<ends.size();++i) {
+                const auto at=ends[i].first;int kind=-1;
+                if(i<end_real.size() && end_real[i]) kind=0;
+                else {const auto it=choice_at.find(at);if(it!=choice_at.end()) kind=it->second.first;}
+                seq.push_back({at,kind});
+            }
+            std::uint64_t ngen=0,nrepeat=0;XrTime prev=0;std::map<long,int> steps;
+            const std::size_t from=seq.size()>90?seq.size()-90:0;
+            for(std::size_t i=0;i<seq.size();++i) {
+                const int kind=seq[i].second;
+                if(i>=from) out.pattern+=kind==0?'R':kind==1?'g':kind==2?'.':'?';
+                if(kind==0) {if(prev>0) {const long step=static_cast<long>((seq[i].first-prev+period/2)/period);++steps[step];++out.real_steps;}prev=seq[i].first;}
+                else if(kind==1) ++ngen;else if(kind==2) ++nrepeat;
+            }
+            int tot=0,best=0;for(const auto& [stepv,c]:steps) {tot+=c;if(c>best) {best=c;out.modal_real_step=static_cast<int>(stepv);}}
+            out.regularity=tot?100.*static_cast<double>(best)/static_cast<double>(tot):-1.;
+            out.gen_coverage=(ngen+nrepeat)>0?100.*static_cast<double>(ngen)/static_cast<double>(ngen+nrepeat):-1.;
+        }
         {   // the display step between real frames (periods): modal step, its share, and after a hitch the last wall time a step was not the modal one
             // a step whose span (from a k-step before the previous real End to this one) holds an injected runtime hitch is the runtime's: excused from modal and recovery
             const auto excused=[&](std::size_t i) {const std::int64_t a=real_ends[i-1].second-static_cast<std::int64_t>(xr.pacer().k)*period,b=real_ends[i].second;
@@ -955,7 +977,7 @@ int lab(int argc,char** argv) {
         lab_gpu_model=true;lab_comp_gpu_ms=1.5;
         const auto num=[](const std::string& j,const char* key) {const auto at=j.find(std::string("\"")+key+"\":");if(at==std::string::npos) return -1.;return std::atof(j.c_str()+at+std::strlen(key)+3);};
         const auto first=[](const std::string& j,const char* key) {const auto at=j.find(std::string("\"")+key+"\":[");if(at==std::string::npos) return -1.;return std::atof(j.c_str()+at+std::strlen(key)+4);};
-        struct Row {double refresh{},real_fps{},real_pct{},gen_pct{},repeat_pct{},throttled_ms{},busy{},sleep_p50{},wait_p50{},skip{},run_s{};std::uint64_t refreshes{};};
+        struct Row {double refresh{},real_fps{},real_pct{},gen_pct{},repeat_pct{},throttled_ms{},busy{},sleep_p50{},wait_p50{},skip{},run_s{},r_fill{},snapped{},gen_cov{},regularity{};int modal_step{};std::uint64_t refreshes{};std::string pattern;};
         std::array<Row,2> rows{};
         const char* const labels[2]{"v1732 G","new G"};
         for(int i=0;i<2;++i) {
@@ -970,28 +992,37 @@ int lab(int argc,char** argv) {
             row.real_pct=100.*delta("shown_real")/shown_n;row.gen_pct=100.*delta("shown_generated")/shown_n;row.repeat_pct=100.*delta("shown_repeat")/shown_n;
             row.throttled_ms=delta("throttled_ms");row.busy=num(r.presenter,"gpu_busy_pct");
             row.sleep_p50=first(r.presenter,"headroom_sleep_ms");row.wait_p50=first(r.presenter,"game_gpu_wait_ms");row.skip=delta("gen_budget_skip");
+            row.r_fill=num(r.presenter,"r_fill");row.snapped=num(r.presenter,"snapped_rate");
+            row.gen_cov=r.gen_coverage;row.regularity=r.regularity;row.modal_step=r.modal_real_step;row.pattern=r.pattern;
             if(i==1) safe(c,r);
         }
         const auto& old=rows[0];const auto& g=rows[1];
         const auto pct_of_run=[](const Row& r) {return r.run_s>0?100.*r.throttled_ms/(r.run_s*1e3):0.;};
-        std::printf("free_gpu %3.0f Hz game CPU %.0f-%.0f ms GPU %.1f ms, pass %.1f ms, compositor %.1f ms/refresh | v1732 G refresh %5.1f/s real %5.1f fps real %5.1f%% gen %5.1f%% repeat %5.1f%% throttled %6.1f ms (%4.1f%%) busy %5.1f%% | new G refresh %5.1f/s real %5.1f fps real %5.1f%% gen %5.1f%% repeat %5.1f%% throttled %5.1f ms (%4.1f%%) busy %5.1f%% sleep p50 %.2f wait p50 %.2f budget_skip %llu%c",
+        std::printf("free_gpu %3.0f Hz game CPU %.0f-%.0f ms GPU %.1f ms, pass %.1f ms, compositor %.1f ms/refresh | v1732 G refresh %5.1f/s real %5.1f fps real %5.1f%% gen %5.1f%% repeat %5.1f%% throttled %6.1f ms (%4.1f%%) busy %5.1f%% | new G refresh %5.1f/s real %5.1f fps real %5.1f%% gen %5.1f%% repeat %5.1f%% throttled %5.1f ms (%4.1f%%) busy %5.1f%% r_fill %5.2f snapped %5.1f gen_cov %5.1f%% sleep p50 %.2f wait p50 %.2f budget_skip %llu%c",
             hz,lo,hi,game_gpu,pass_gpu,lab_comp_gpu_ms,old.refresh,old.real_fps,old.real_pct,old.gen_pct,old.repeat_pct,old.throttled_ms,
             pct_of_run(old),old.busy,
             g.refresh,g.real_fps,g.real_pct,g.gen_pct,g.repeat_pct,g.throttled_ms,
-            pct_of_run(g),g.busy,g.sleep_p50,g.wait_p50,
+            pct_of_run(g),g.busy,g.r_fill,g.snapped,g.gen_cov,g.sleep_p50,g.wait_p50,
             static_cast<unsigned long long>(g.skip),10);
+        std::printf("   free_gpu pattern (last 90 refreshes): %s | modal real step %d, regularity %.1f %%%c",g.pattern.c_str(),g.modal_step,g.regularity,10);
         const std::string n="free_gpu: ";
-        const double st=1000./hz,target=.8;
-        (void)st;
-        const double fill=game_gpu>pass_gpu?(target*1000.-hz*pass_gpu)/(game_gpu-pass_gpu):hz;
-        const double own=1000./((lo+hi)/2.),allowed=std::min(own,fill);
-        std::printf("   free_gpu budget: 80 %% allows %.1f fps (CPU %.1f, full gap fill %.1f) -> gate %.1f; stretches %llu%c",allowed,own,fill,.9*allowed,
+        const double own=1000./((lo+hi)/2.);
+        const double fill=game_gpu>pass_gpu?(.8*1000.-hz*pass_gpu)/(game_gpu-pass_gpu):hz;
+        std::printf("   free_gpu budget: 80 %% fill %.1f fps, game's own CPU %.1f fps, snapped %.1f fps; stretches %llu%c",fill,own,g.snapped,
             static_cast<unsigned long long>(lab_gpu_stretches),10);
+        /* the game is slower than r_fill on its own: nothing to pace, no cadence to check (the generation forecast still
+           fills its gaps, but the fill governor's coverage/cadence rules do not apply) */
+        const bool paced=own>g.snapped+2.;
         require(old.refresh<88.||old.throttled_ms>.02*old.run_s*1e3,n+"v1732 G degrades in the cell ("+std::to_string(old.refresh)+" /s, "+std::to_string(old.throttled_ms)+" ms)");
         require(g.refresh>=88.,n+"presenter refreshes/s >= 88 ("+std::to_string(g.refresh)+")");
-        require(g.repeat_pct<=5.,n+"repeat <= 5 % ("+std::to_string(g.repeat_pct)+" %)");
-        require(g.throttled_ms<=.02*g.run_s*1e3,n+"throttled_ms under 2 % of the run ("+std::to_string(g.throttled_ms)+" ms)");
-        require(g.real_fps>=.9*allowed,n+"real fps >= 0.9 x the 80 % budget ("+std::to_string(g.real_fps)+" vs "+std::to_string(.9*allowed)+")");
+        require(g.repeat_pct<=(paced?3.:5.),n+std::string("repeat <= ")+(paced?"3":"5")+" % ("+std::to_string(g.repeat_pct)+" %)");
+        require(g.throttled_ms<=1e-6,n+"throttled 0 ("+std::to_string(g.throttled_ms)+" ms)");
+        if(paced) {
+            require(g.gen_cov>=95.,n+"gen_coverage >= 95 % ("+std::to_string(g.gen_cov)+" %)");
+            require(g.snapped>0 && std::abs(g.real_fps-g.snapped)<=2.,n+"real fps equals the snapped rate ("+std::to_string(g.real_fps)+" vs "+std::to_string(g.snapped)+")");
+            require(g.regularity>=90.,n+"real-to-real pattern regularity >= 90 % ("+std::to_string(g.regularity)+" %)");
+        }
+        if(g.snapped>0) std::printf("   free_gpu G snaps to %.1f fps (r_fill %.2f); %s%c",g.snapped,g.r_fill,paced?"paced":"the game's own CPU rate is lower, unchanged",10);
         d2vr::GameXr::lab_pr_legacy_g=false;lab_gpu_model=false;
         _putenv_s("LAB_PRESENTER","");_putenv_s("LAB_GPU_TAIL","");_putenv_s("LAB_GEN_MS","");_putenv_s("LAB_ONE_THREAD","");_putenv_s("LAB_STRICT","");
         std::puts(failures?"FAILED":"PASS");return failures?1:0;
