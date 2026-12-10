@@ -19,6 +19,7 @@
 #include "spacewarp_v2.hpp"
 #include "spacewarp_variable.hpp"
 #include "slot_schedule.hpp"
+#include "steamvr_meter.hpp"
 #include "warp_play_space.hpp"
 #include "afw_vsh.hpp"
 #include "vr_menu_imgui.hpp"
@@ -2678,7 +2679,7 @@ public:
          <<",\"real_hold\":{\"held\":"<<sw_hold_n_<<",\"hold_ms_mean\":"<<(sw_hold_n_?static_cast<double>(sw_hold_ns_sum_)/1e6/static_cast<double>(sw_hold_n_):0.)<<",\"hold_ms_max\":"<<static_cast<double>(sw_hold_ns_max_)/1e6<<",\"direct\":"<<sw_direct_n_<<",\"queue_half\":"<<(steamvr_queue_half?"true":"false")<<"}"
          <<",\"queue\":{\"on\":"<<(steamvr_queued_real && !sw_q_off_.load()?"true":"false")<<",\"queued\":"<<spacewarp_q_queued<<",\"same_slot\":"<<spacewarp_q_same_slot<<",\"wait_hist\":["<<spacewarp_q_wait_hist[0]<<','<<spacewarp_q_wait_hist[1]<<','<<spacewarp_q_wait_hist[2]<<','<<spacewarp_q_wait_hist[3]<<','<<spacewarp_q_wait_hist[4]
          <<"],\"pdt_miss\":"<<spacewarp_q_pdt_miss<<",\"backpressure\":"<<spacewarp_q_backpressure<<",\"cancelled\":"<<spacewarp_q_cancelled<<",\"gen_dropped\":"<<spacewarp_q_gen_dropped<<",\"end_failed\":"<<spacewarp_q_end_failed<<",\"uncopyable\":"<<spacewarp_q_uncopyable<<",\"off\":"<<(sw_q_off_.load()?"true":"false")<<"}"
-         <<",\"steamvr_game_thread_end\":"<<gt_json_()<<",\"slots\":"<<slot_json_()<<",\"slot_src\":["<<spacewarp_slot_src[0]<<','<<spacewarp_slot_src[1]<<','<<spacewarp_slot_src[2]<<','<<spacewarp_slot_src[3]<<','<<spacewarp_slot_src[4]<<"]"
+         <<",\"steamvr_meter\":"<<SteamVrMeter::get().meter_json()<<",\"stale\":"<<stale_json_()<<",\"vsync\":"<<SteamVrMeter::get().vsync_json()<<",\"steamvr_game_thread_end\":"<<gt_json_()<<",\"slots\":"<<slot_json_()<<",\"slot_src\":["<<spacewarp_slot_src[0]<<','<<spacewarp_slot_src[1]<<','<<spacewarp_slot_src[2]<<','<<spacewarp_slot_src[3]<<','<<spacewarp_slot_src[4]<<"]"
          <<",\"real_us\":["<<[&] {std::string t;for(std::size_t k=0;k<3;++k) {const auto& c=spacewarp_real_call_us[k];t+=(k?",[":"[")+std::to_string(c[1]/std::max<std::uint64_t>(1,c[0]))+","+std::to_string(c[2])+"]";}return t;}()<<"]}"<<",\"thread_frames\":"<<spacewarp_thread_frames<<",\"own_device\":"<<own_device_json_()
          <<",\"thread_lead_us\":"<<spacewarp_thread_lead_us<<",\"stuck\":"<<spacewarp_stuck<<",\"steam\":{\"aimed\":"<<spacewarp_steam_aimed<<",\"gone\":"<<spacewarp_steam_gone<<",\"resets\":"<<spacewarp_steam_resets<<",\"known\":"<<(sw_steam_open_.n>=8?"true":"false")
          <<",\"begin_us\":["<<spacewarp_steam_begin_us[0]/std::max<std::uint64_t>(1,spacewarp_steam_calls)<<','<<spacewarp_steam_begin_us[1]<<"]"
@@ -2828,6 +2829,45 @@ std::int64_t sw_prev_ret_{};
         const std::int64_t period=pacer_.base>0?pacer_.base:(frame_.predictedDisplayPeriod>0?frame_.predictedDisplayPeriod:11'111'111);
         const auto prev=gt_last_end_ns_.exchange(at);if(prev && at-prev<period*3/4) ++gt_ends_close_;
     }
+    /* v1720: SteamVR presentation meter, stale-cycle renewal, vsync-grid End timing (docs: knobs build/steamvr-frame-meter, steamvr-stale-renew, steamvr-vsync-grid, steamvr-vsync-lead-us).
+       steamvr_frame_meter is off here: the product sets it from its knob (default on); the lab leaves it off so no lab run ever loads OpenVR. */
+    inline static bool steamvr_frame_meter{},steamvr_stale_renew{},steamvr_vsync_grid{},steamvr_late_gen_skip{};inline static int steamvr_vsync_lead_us{1000};
+    std::atomic<std::uint64_t> st_checked_{},st_renewed_{},st_e_{},st_discarded_{},st_gen_skipped_late_{};
+    /* build/steamvr-late-gen-skip: a generated frame whose End would land later than its cycle's deadline (wait return + one period - 0.5 ms; headset v1719: the generated Ends 11-13 ms after the
+       slot opened, after a real End 5+ ms late, are the SteamVR skips that remain) is begun and left unended: SteamVR repeats the last frame instead of skipping a refresh, and the next
+       xrBeginFrame answers XR_FRAME_DISCARDED (a success). The real frame that follows takes its own Wait's display time; its own late End is stale-cycle renewal's (pre_end_), not a second rule. */
+    inline static std::int64_t lab_fill_ns{-1},lab_tail_ns{-1};   /* lab: the WARP device's generation pass is not the headset's; the fill rule reads this when set */
+    bool gen_late_skip_(std::int64_t wait_ret) noexcept {
+        if(!steamvr_late_gen_skip || !sw_full_ || wait_ret<=0) return false;
+        if(cpu_time_ns()-wait_ret<=st_period_()-500'000) return false;
+        ++st_gen_skipped_late_;return true;}std::atomic<std::int64_t> st_last_end_{};slot_schedule::Ring<32> st_bias_;
+    std::int64_t st_period_() const noexcept {return pacer_.base>0?pacer_.base:(frame_.predictedDisplayPeriod>0?frame_.predictedDisplayPeriod:11'111'111);}
+    /* frame thread, just before an xrEndFrame (kind 0 real, 1 generated, 2 repeat). wait_ret: when the frame's xrWaitFrame returned (0: unknown), updated on a renewal. 1) the meter's poll
+       (<= every 250 ms); 2) vsync-grid: a generated or repeat frame waits for lead before the next vsync edge; 3) a cycle one period old, or a display time already past (the xr time against
+       the steady clock is learned from the waits: the largest wait-return minus display time), runs xrWaitFrame + xrBeginFrame again (XR_FRAME_DISCARDED is the success of that Begin) and the End
+       carries the new display time, never closer than 3/4 period to the last End. */
+    void pre_end_(XrFrameEndInfo& end,std::int64_t& wait_ret,int kind) noexcept {
+        try {
+            const auto per=st_period_();
+            if(steamvr_frame_meter || steamvr_vsync_grid) {auto& mt=SteamVrMeter::get();const auto line=mt.poll(cpu_time_ns(),steamvr_vsync_grid,per);if(!line.empty()) refresh_log_(line.c_str());
+                if(steamvr_vsync_grid && kind>0) mt.sleep_to_edge(static_cast<std::int64_t>(steamvr_vsync_lead_us)*1000,per);}
+            if(steamvr_stale_renew && wait_ret>0 && per>0) {
+                ++st_checked_;st_bias_.add(wait_ret-end.displayTime);
+                const auto now=cpu_time_ns();
+                if(now-wait_ret>=per || now-(end.displayTime+st_bias_.pct(100))>per) {
+                    XrFrameWaitInfo w{XR_TYPE_FRAME_WAIT_INFO};XrFrameState f{XR_TYPE_FRAME_STATE};
+                    if(XR_FAILED(xrWaitFrame(session_,&w,&f))) {st_last_end_=cpu_time_ns();return;}
+                    wait_ret=cpu_time_ns();
+                    XrFrameBeginInfo b{XR_TYPE_FRAME_BEGIN_INFO};const XrResult br=xrBeginFrame(session_,&b);
+                    if(br==XR_FRAME_DISCARDED) ++st_discarded_;
+                    end.displayTime=f.predictedDisplayTime;++st_renewed_;
+                    const auto last=st_last_end_.load();if(last>0 && wait_ret-last<per*3/4) SteamVrMeter::sleep_until(last+per*3/4);
+                }
+            }
+            st_last_end_=cpu_time_ns();
+        } catch(...) {}
+    }
+    std::string stale_json_() const {std::ostringstream o;o<<"{\"on\":"<<(steamvr_stale_renew?1:0)<<",\"checked\":"<<st_checked_.load()<<",\"renewed\":"<<st_renewed_.load()<<",\"stale_e\":"<<st_e_.load()<<",\"renew_discarded\":"<<st_discarded_.load()<<",\"gen_skipped_late\":"<<st_gen_skipped_late_.load()<<'}';return o.str();}
     std::string gt_json_() const {
         std::ostringstream o;o<<"{\"on\":"<<(gt_active_()?1:0)<<",\"ends\":"<<gt_ends_.load()<<",\"begins\":"<<gt_begins_.load()<<",\"discarded\":"<<gt_discarded_.load()<<",\"order_errors\":"<<gt_order_errors_.load()
          <<",\"short_waits\":"<<gt_short_waits_.load()<<",\"tripped\":"<<(gt_tripped_.load()?1:0)<<",\"trip_reason\":\""<<gt_trip_reason_.load()<<"\",\"ends_close\":"<<gt_ends_close_.load()<<",\"gen_dropped\":"<<gt_gen_dropped_.load()<<'}';
@@ -2837,7 +2877,7 @@ std::int64_t sw_prev_ret_{};
         std::lock_guard<std::mutex> g(sw_gt_mutex_);
         if(!gt_logged_.exchange(true)) try {std::ostringstream t;t<<"steamvr game-thread submit on: game thread "<<std::this_thread::get_id()<<", frame thread "<<sw_thread_id_;refresh_log_(t.str().c_str());} catch(...) {}
         const std::int64_t period=pacer_.base>0?pacer_.base:(frame_.predictedDisplayPeriod>0?frame_.predictedDisplayPeriod:11'111'111);
-        const auto from=cpu_time_ns();if(kind==2) gt_note_end_(from);
+        const auto from=cpu_time_ns();if(kind==2) {gt_note_end_(from);if(sw_real_wait_ns_>0 && from-sw_real_wait_ns_>=period) ++st_e_;st_last_end_=from;}   /* v1720: an E End whose cycle is a period old (not renewed here) */
         const XrResult r=f();const auto d=cpu_time_ns()-from;
         if(kind==2) ++gt_ends_;else ++gt_begins_;
         if(r==XR_FRAME_DISCARDED) {++gt_discarded_;gt_trip_("XR_FRAME_DISCARDED");}
@@ -4850,6 +4890,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             job.result=rt_timed_([&] {return xrBeginFrame(session_,&begin);});
             // a waited frame that could not be begun leaves the runtime waiting on it: a session fault (as v1393 for the real frame)
             if(XR_FAILED(job.result)) {job.fault=true;job.what="begin failed";}
+            else if(gen_late_skip_(job.waited_ns)) {job.submitted=false;job.ended_ns=cpu_time_ns();}   /* v1720 */
             else {
                 XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
                 projection.space=job.space;projection.viewCount=2;projection.views=job.views.data();
@@ -4858,6 +4899,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 for(const auto& q:job.layers) if(n<list.size()) list[n++]=q.header();
                 XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=job.slot.predictedDisplayTime;end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
                 end.layerCount=n;end.layers=list.data();
+                if(sw_full_) {pre_end_(end,job.waited_ns,1);job.slot.predictedDisplayTime=end.displayTime;}   /* v1720 */
                 if(gt_active_()) gt_note_end_(cpu_time_ns());
                 job.result=rt_timed_([&] {return xrEndFrame(session_,&end);});job.ended_ns=cpu_time_ns();
                 if(XR_SUCCEEDED(job.result)) {job.submitted=true;sw_last_end_display_=job.slot.predictedDisplayTime;job.at_safe_point=!at_present;if(job.pose_only) ++spacewarp_pose_shown;if(observe_shown) observe_shown(job.slot.predictedDisplayTime,job.shown,true);}
@@ -4966,6 +5008,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 for(const auto& q:last.layers) if(n<list.size()) list[n++]=q.header();
                 XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=f.predictedDisplayTime;end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
                 end.layerCount=n;end.layers=list.data();
+                {auto wr=ret;if(sw_full_) {pre_end_(end,wr,2);f.predictedDisplayTime=end.displayTime;}}   /* v1720 */
                 if(gt_active_()) gt_note_end_(cpu_time_ns());
                 ok=XR_SUCCEEDED(rt_timed_([&] {return xrEndFrame(session_,&end);}));
                 if(ok && observe_shown) observe_shown(f.predictedDisplayTime,shown,true);
@@ -4992,7 +5035,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     }
     // Begin and End of one queued slot under the runtime-call lock (the Present's swapchain calls take it once a payload is out): the payload, or with
     // none the last frame again. `began`: the Begin worked.
-    XrResult queue_begin_end_(const XrFrameState& f,std::vector<SwQItem>* items,XrEnvironmentBlendMode blend,const SwJob& last,bool& began,std::array<bool,2> release={}) noexcept {
+    XrTime qbe_display_{};   /* v1720: the display time the End really carried (a renewal moves it) */
+    XrResult queue_begin_end_(const XrFrameState& f,std::vector<SwQItem>* items,XrEnvironmentBlendMode blend,const SwJob& last,bool& began,std::array<bool,2> release={},std::int64_t wait_ret=0) noexcept {
         std::lock_guard<std::mutex> rt(sw_rt_mutex_);
         std::lock_guard<std::mutex> gt(sw_gt_mutex_);
         try {
@@ -5013,6 +5057,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 for(const auto& q:last.layers) if(n<12) list[n++]=q.header();
             }
             XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=f.predictedDisplayTime;end.environmentBlendMode=items?blend:XR_ENVIRONMENT_BLEND_MODE_OPAQUE;end.layerCount=n;end.layers=list.data();
+            if(sw_full_) pre_end_(end,wait_ret,items?0:2);
+            qbe_display_=end.displayTime;
             if(gt_active_()) gt_note_end_(cpu_time_ns());
             return rt_timed_([&] {sl_end_call_=cpu_time_ns();return xrEndFrame(session_,&end);});   // sl_end_call_: the slot spacing's reference (v1688)
         } catch(...) {return XR_ERROR_RUNTIME_FAILURE;}
@@ -5029,16 +5075,16 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(payload) {items=std::move(sw_q_.items);sw_q_.items.clear();blend=sw_q_.blend;}
         else {if(sw_q_.state==1) sw_q_.state=3;++spacewarp_q_cancelled;}
         l.unlock();
-        bool began=false;const XrResult r=queue_begin_end_(f,payload?&items:nullptr,blend,last,began);
-        const auto at=cpu_time_ns();
+        bool began=false;qbe_display_=f.predictedDisplayTime;const XrResult r=queue_begin_end_(f,payload?&items:nullptr,blend,last,began,{},ret);
+        const auto at=cpu_time_ns();const XrTime shown_d=qbe_display_;
         l.lock();
         const bool ok=XR_SUCCEEDED(r);
         if(!ok) {sw_fail_(4680);if(!began || xr_result_session_fatal(r)) try {sw_inline_fault_=std::string(began?"queued real frame ":"queued slot begin ")+std::to_string(r);} catch(...) {}}   // a waited slot that could not be begun: a session fault, as 4318
         if(payload) {
-            if(ok) {sw_last_real_display_=f.predictedDisplayTime;if(observe_real && sw_q_.rendered) observe_real(sw_q_.rendered,f.predictedDisplayTime);sw_q_.end_fail_run=0;if(ready) ++spacewarp_q_same_slot;const auto ms=static_cast<double>(at-ret)/1e6;++spacewarp_q_wait_hist[ms<.5?0u:ms<2?1u:ms<4?2u:ms<8?3u:4u];}
+            if(ok) {sw_last_real_display_=shown_d;if(observe_real && sw_q_.rendered) observe_real(sw_q_.rendered,shown_d);sw_q_.end_fail_run=0;if(ready) ++spacewarp_q_same_slot;const auto ms=static_cast<double>(at-ret)/1e6;++spacewarp_q_wait_hist[ms<.5?0u:ms<2?1u:ms<4?2u:ms<8?3u:4u];}
             else {++spacewarp_q_end_failed;if(++sw_q_.end_fail_run>=3) sw_q_off_=true;}   // three rejected Ends in a row: the old one-thread path for the rest of the session
-        } else if(ok && observe_shown) observe_shown(f.predictedDisplayTime,last.shown,true);
-        if(ok) sw_last_end_display_=f.predictedDisplayTime;
+        } else if(ok && observe_shown) observe_shown(shown_d,last.shown,true);
+        if(ok) sw_last_end_display_=shown_d;
         queue_close_();sw_pre_state_=0;sw_job_cv_.notify_all();
     }
     // The Present (take=true) and drain/stop (take=false): no hold from here on. A held slot goes to the real frame (sw_handed_, as a late
@@ -6034,6 +6080,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         // Begin/End time out, and its down rule reads the GPU-inclusive cost of the Present before this one (max(arrival, GPU done) - the slot before; not done yet: now, a lower bound)
         pacer_.thread_paced=sw_full_;pacer_.pin_k1=steamvr_pin_k1;pacer_.pin_rt_stall=sw_rt_max_ns_.exchange(0);
         pacer_.pin_sample=gameplay && !authored_camera && state==XR_SESSION_STATE_FOCUSED && !resolution_change_;
+        pacer_.pin_tail_p95_ns=lab_tail_ns>=0?lab_tail_ns:(gm_game_us_.size()>=8?gm_game_us_.pct(95):0)*1000;
+        pacer_.pin_fill_ns=lab_fill_ns>=0?lab_fill_ns:(gm_game_us_.size()>=8?gm_game_us_.pct(50):0)*1000+(gm_gen_us_.size()>=8?gm_gen_us_.pct(50):0)*1000;   /* v1720: the fill rule's tail + generation pass */
         pacer_.pin_gpu_cost=0;
         if(sw_pinned_) if(const auto& m=gpu_marks_[(present_count_-1)%gpu_marks_.size()];m.present==present_count_-1 && m.prev_ret>0) {
             std::int64_t done=m.lab_done?m.lab_done:gpu_clock_?gpu_clock_->done_at(m.value):0;
@@ -6906,7 +6954,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         else if(queued_real) {   // 2026-12-05 (step 2): the End as a payload; no frame call here
             sw_q_.rendered=timing.rendered_display_times[0];
             if(!queue_real_(end)) {queue_dropped=true;queue_cancel_();}
-        } else {lab_real_end.store(true);ended=frame_call_(2,[&] {return rt_timed_([&] {return xrEndFrame(session_,&end);});});lab_real_end.store(false);}
+        } else {lab_real_end.store(true);ended=frame_call_(2,[&] {if(sw_full_ && std::this_thread::get_id()==sw_thread_id_) {auto wr=sw_real_wait_ns_;pre_end_(end,wr,0);frame_.predictedDisplayTime=end.displayTime;}   /* v1720: stale-cycle renewal runs on the frame thread only (an E End on the game thread is only counted) */
+            return rt_timed_([&] {return xrEndFrame(session_,&end);});});lab_real_end.store(false);}
         if(queue_dropped) {}   // the thread repeats the last frame in the promised slot; nothing of this frame is shown
         else if(XR_SUCCEEDED(ended)) {
             real_frame_ended=true;if(!queued_real) {sw_last_end_display_=sw_last_real_display_=frame_.predictedDisplayTime;if(observe_real && timing.rendered_display_times[0]) observe_real(timing.rendered_display_times[0],frame_.predictedDisplayTime);}

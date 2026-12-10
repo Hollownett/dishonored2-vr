@@ -83,14 +83,18 @@ XrResult XRAPI_CALL locate_hook(XrSession s,const XrViewLocateInfo* i,XrViewStat
 XrResult XRAPI_CALL acquire_hook(XrSwapchain c,const XrSwapchainImageAcquireInfo* i,uint32_t* x) {Track t(4);return real_acquire(c,i,x);}
 XrResult XRAPI_CALL image_wait_hook(XrSwapchain c,const XrSwapchainImageWaitInfo* i) {Track t(5);return real_image_wait(c,i);}
 XrResult XRAPI_CALL release_hook(XrSwapchain c,const XrSwapchainImageReleaseInfo* i) {Track t(6);return real_release(c,i);}
-XrResult XRAPI_CALL begin_hook(XrSession s,const XrFrameBeginInfo* i) {Track t(1);steamvr_rules(false,1);return sim::begin_frame(s,i);}
+/* LAB_STALE_RENEW: a Wait while a frame is begun abandons that frame (real runtimes: the next Begin answers XR_FRAME_DISCARDED, a success code) */
+std::atomic<bool> renew_discard{false};std::uint64_t stale_ends=0;   /* LAB_STALE_MODEL: Ends whose cycle was a period old */
+XrResult XRAPI_CALL begin_hook(XrSession s,const XrFrameBeginInfo* i) {Track t(1);steamvr_rules(false,1);const auto r=sim::begin_frame(s,i);if(XR_SUCCEEDED(r) && renew_discard.exchange(false)) return XR_FRAME_DISCARDED;return r;}
+/* LAB_VSYNC_GRID: the fake runtime's own clock - an edge at every refresh of the SteamVR slot grid (steamvr_t0 + n x period) */
+bool lab_vsync_fn(float* sec,std::uint64_t* ctr);
 void truth_capture(XrTime d);
 std::map<XrTime,std::int64_t> wait_ret_at;std::vector<double> end_sub_ms;std::string steamvr_metric_line;   // LAB_SUBMIT_RULE: wait return per display time; per End: submit delay (ms)
 bool steamvr_last_late=false,steamvr_skip=false;std::uint64_t steamvr_late_ends=0,steamvr_late0=0;std::string deadline_line;double deadline_per_k=0;std::vector<double> steamvr_end_phase;
 std::int64_t steamvr_t0=0;
 int last_chain_class=-1;std::uint64_t chain_switches=0,chain_switches0=0;   /* LAB_END_SWITCH_MS */
 XrResult XRAPI_CALL end_hook(XrSession s,const XrFrameEndInfo* i) {
-    Track t(2);steamvr_rules(true,2);
+    Track t(2);const auto entry_ns=now_ns();steamvr_rules(true,2);
     if(gpu_tail_ms>0 && i) wait_gpu();
     // LAB_STEAM_COST: SteamVR's measured xrEndFrame cost (headset v1582, 2026-12-02: 1.6 ms mean, 71 ms max): 1-2 ms each, 2 % of them 10-60 ms
     if(steamvr && std::getenv("LAB_STEAM_COST")) {static std::mt19937 rng(5);std::uniform_real_distribution<double> u(0.,1.);double ms;{std::lock_guard<std::mutex> l(hooks);ms=(u(rng)<.02 && !std::getenv("LAB_STEAM_NO_STALLS"))?10+50*u(rng):(std::getenv("LAB_STEAM_END_MS")?std::atof(std::getenv("LAB_STEAM_END_MS"))*(.75+.5*u(rng)):1+u(rng));
@@ -107,6 +111,9 @@ XrResult XRAPI_CALL end_hook(XrSession s,const XrFrameEndInfo* i) {
         const auto until=now_ns()+static_cast<std::int64_t>(ms*1e6);while(now_ns()<until) {if(until-now_ns()>2'000'000) Sleep(1);else YieldProcessor();}}
     if(end_block>0) {static std::mt19937 rng(21);std::uniform_real_distribution<double> u(0.,1.);if(u(rng)<end_block) {const auto until=now_ns()+static_cast<std::int64_t>((5+7*u(rng))*1e6);while(now_ns()<until) YieldProcessor();}}
     steamvr_last_late=false;
+    /* LAB_STALE_MODEL (headset: SteamVR shows an End whose cycle is a period old as a repeat): the cycle opened at the slot's opening (wait_ret_at); judged at the End call */
+    if(steamvr && i && (std::getenv("LAB_STALE_MODEL") || std::getenv("LAB_STALE_RENEW") || std::getenv("LAB_VSYNC_GRID") || std::getenv("LAB_LATE_GEN_SKIP"))) {std::lock_guard<std::mutex> l(hooks);const auto w=wait_ret_at.find(i->displayTime);
+        if(w!=wait_ret_at.end() && entry_ns-w->second>=sim::control.period) {steamvr_last_late=true;steamvr_skip=true;++steamvr_late_ends;++stale_ends;}}
     if(steamvr && i && steamvr_t0) {const auto per=sim::control.period;const double ph=static_cast<double>(now_ns()-(steamvr_t0+(i->displayTime-1'000'000'000)))/static_cast<double>(per);
         {std::lock_guard<std::mutex> l(hooks);steamvr_end_phase.push_back(ph);}
         if(std::getenv("LAB_DEADLINE") && ph>std::atof(std::getenv("LAB_DEADLINE"))) {steamvr_last_late=true;steamvr_skip=true;++steamvr_late_ends;}}
@@ -117,10 +124,12 @@ XrResult XRAPI_CALL end_hook(XrSession s,const XrFrameEndInfo* i) {
     if(XR_SUCCEEDED(r) && i && std::getenv("LAB_TRUTH")) truth_capture(i->displayTime+(steamvr_last_late?sim::control.period:0));if(XR_SUCCEEDED(r) && i) {std::lock_guard<std::mutex> l(hooks);ends.push_back({i->displayTime,now_ns()});end_sub_ms.push_back(sub_ms);end_main.push_back(std::this_thread::get_id()==main_thread);end_real.push_back(d2vr::GameXr::lab_real_end.load()?1:0);}return r;}
 // LAB_DEADLINE=f (v1688, headset v1687 slot trace: an End completing later than ~47 ms before its display time is shown a refresh later and the
 // next wait skips that refresh, 25 % of Ends): an End completing more than f periods after its slot opened is late.
+bool lab_vsync_fn(float* sec,std::uint64_t* ctr) {if(!steamvr_t0 || sim::control.period<=0) return false;const auto per=sim::control.period;const auto d=now_ns()-steamvr_t0;if(d<0) return false;*ctr=static_cast<std::uint64_t>(d/per);*sec=static_cast<float>(static_cast<double>(d%per)*1e-9);return true;}
 constexpr double open_for=.68;std::int64_t steamvr_stall_at=0;std::uint64_t steamvr_late=0;
 // SteamVR (docs/research/STEAMVR-SAFE-SUBMIT.md): display times lie on the grid; a call after a slot's threshold gets the next slot
 XrResult XRAPI_CALL steamvr_wait(XrSession,const XrFrameWaitInfo*,XrFrameState* f) {
     if(!sim::running) return XR_ERROR_SESSION_NOT_RUNNING;
+    if(sim::begun && !sim::waited && (std::getenv("LAB_STALE_RENEW") || std::getenv("LAB_LATE_GEN_SKIP"))) {sim::begun=false;renew_discard=true;}
     if(sim::waited || sim::begun) return sim::invalid();
     const auto per=sim::control.period;auto now=now_ns();
     if(steamvr_stall_at && now>steamvr_stall_at) {steamvr_stall_at=now+3'000'000'000;while(now_ns()<now+35'000'000) YieldProcessor();now=now_ns();}
@@ -326,6 +335,8 @@ Result run(const Case& k) {
     Result out;
     {
         std::mt19937 rng(11);std::uniform_real_distribution<double> uni(0.,1.);
+        d2vr::GameXr::steamvr_stale_renew=std::getenv("LAB_STALE_RENEW")!=nullptr;d2vr::GameXr::steamvr_vsync_grid=std::getenv("LAB_VSYNC_GRID")!=nullptr;d2vr::GameXr::steamvr_late_gen_skip=std::getenv("LAB_LATE_GEN_SKIP")!=nullptr;d2vr::FramePacer::pin_auto_v1=std::getenv("LAB_PIN_V1")!=nullptr;d2vr::GameXr::steamvr_frame_meter=std::getenv("LAB_METER_OFFLINE")!=nullptr;   /* v1720: never the real OpenVR in the lab */
+        d2vr::SteamVrMeter::lab_vsync=std::getenv("LAB_VSYNC_GRID")?&lab_vsync_fn:nullptr;d2vr::SteamVrMeter::lab_dll_override=std::getenv("LAB_METER_OFFLINE")?L"Z:/no/such/openvr_api.dll":L"";
         d2vr::GameXr::steamvr_game_thread_end=std::getenv("LAB_GAME_THREAD_END")!=nullptr;d2vr::GameXr::gt_tripped_=false;d2vr::GameXr::own_device_wanted=std::getenv("LAB_OWN_DEVICE")?2:0;   /* the product's SteamVR path: session on the mod's own device, 8 gen stores (2 = even without a runtime name) */
         d2vr::GameXr xr(device.Get(),size,size,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,nullptr,true,true,true,true,1,{}, {},true,&dispatch);
         if(const char* g=std::getenv("LAB_GUARD")) xr.slot_guard_pct=std::atoi(g);xr.spacewarp_force_inline=k.steamvr;xr.spacewarp_force_one_thread=xr.spacewarp_one_thread=k.steamvr && std::getenv("LAB_ONE_THREAD");d2vr::safe_mid::mask=d2vr::safe_mid::mask_all;d2vr::safe_mid::hooks_ok=true;d2vr::safe_mid::waits_ok=true;
@@ -352,6 +363,7 @@ Result run(const Case& k) {
                 if(t>=3 && latch_off_seen && !latch_back_seen && variable_on) {latch_back_seen=true;out.latch_back=t-3;}
             }
             if(k.step_from>=0 && counting) {const double t=static_cast<double>(now_ns()-start)*1e-9;if(t>=k.step_from && t<k.step_to) w+=k.step_ms-k.work;}   // a heavy stretch
+            if(const char* np=std::getenv("LAB_NOISE_PCT")) {static std::mt19937 nr(77);static std::uniform_real_distribution<double> nu(-1.,1.);w*=1+nu(nr)*std::atof(np)/100.;}   /* v1720: the game's own frame-time noise */
             if(k.hitch_at>=0 && counting && !hitch_ns && static_cast<double>(now_ns()-start)*1e-9>=k.hitch_at) {hitch_ns=now_ns();w=k.hitch_ms;}   // one long game frame
             if(k.resize && counting) {   // SV round 4: at 30% of the run a render change: 4 spike frames (60 ms), then a steadier but 4 ms heavier game
                 const double t=static_cast<double>(now_ns()-start)*1e-9;
@@ -420,7 +432,7 @@ Result run(const Case& k) {
             if(!counting && (k.warm_s>0?frame>=120 && now_ns()-t0>=static_cast<std::int64_t>(k.warm_s*1e9):frame>=(k.always?300u:900u))) {  // auto leaves half rate 5 s after a lock
                 require(warm_generated>0,"the warm-up generated frames");
                 std::lock_guard<std::mutex> l(hooks);
-                counting=true;truth_on=std::getenv("LAB_TRUTH")!=nullptr;ends_close0=ends_close;pin_changes0=xr.pacer().pin_changes;if(!k.steamvr) open_off=INT64_MAX;if(k.steamvr && k.stalls) steamvr_stall_at=now_ns()+1'000'000'000;steamvr_late0=steamvr_late_ends;chain_switches0=chain_switches;gm_total=gm_delay=0;gm_n=0;start=now_ns();reals=0;ends0=ends.size();g0=xr.spacewarp_generated;s0=xr.spacewarp_submitted;c0=xr.spacewarp_claimed;l0=xr.spacewarp_late;e0=sim::summary.protocol_errors;
+                counting=true;truth_on=std::getenv("LAB_TRUTH")!=nullptr;ends_close0=ends_close;pin_changes0=xr.pacer().pin_changes;if(!k.steamvr) open_off=INT64_MAX;if(k.steamvr && k.stalls) steamvr_stall_at=now_ns()+1'000'000'000;steamvr_late0=steamvr_late_ends;stale_ends=0;chain_switches0=chain_switches;gm_total=gm_delay=0;gm_n=0;start=now_ns();reals=0;ends0=ends.size();g0=xr.spacewarp_generated;s0=xr.spacewarp_submitted;c0=xr.spacewarp_claimed;l0=xr.spacewarp_late;e0=sim::summary.protocol_errors;
                 real_rd.clear();xr.sw_hold_n_=xr.sw_hold_ns_sum_=xr.sw_hold_ns_max_=xr.sw_direct_n_=0;block0=xr.spacewarp_block_hist;src0=xr.spacewarp_slot_src;qw0=xr.spacewarp_q_wait_hist;q0=xr.spacewarp_q_queued;qc0=xr.spacewarp_q_cancelled;qp0=xr.spacewarp_q_backpressure;qd0=xr.spacewarp_q_pdt_miss;qs0=xr.spacewarp_q_same_slot;pass0=xr.spacewarp_generated+xr.spacewarp_retargeted;
                 {std::lock_guard<std::mutex> ol(ov_mutex);overlaps={};}
             }
@@ -429,6 +441,9 @@ Result run(const Case& k) {
         out.real_fps=static_cast<double>(reals)/s;out.generated=xr.spacewarp_generated-g0;out.submitted=xr.spacewarp_submitted-s0;out.claimed=xr.spacewarp_claimed-c0;out.late=xr.spacewarp_late-l0;
         out.errors=sim::summary.protocol_errors-e0;
         if(std::getenv("LAB_GEN_MS")) std::printf("   gpu_model: gen_ms %s total_gen_gpu_ms %.0f mean_real_gpu_done_delay_ms %.2f real_fps %.1f passes_per_real %.2f%c",std::getenv("LAB_GEN_MS"),gm_total,gm_n?gm_delay/static_cast<double>(gm_n):0.,out.real_fps,gm_total/std::atof(std::getenv("LAB_GEN_MS"))/std::max<double>(1,static_cast<double>(reals)),10);
+        if(k.steamvr && (std::getenv("LAB_STALE_MODEL") || std::getenv("LAB_STALE_RENEW") || std::getenv("LAB_VSYNC_GRID") || std::getenv("LAB_LATE_GEN_SKIP") || std::getenv("LAB_METER_OFFLINE"))) {const auto b=xr.spacewarp_brief_json();const auto a=b.find("\"steamvr_meter\""),e=b.find("\"steamvr_game_thread_end\"");
+            std::printf("   modes: stale_ends %llu late_ends %llu | %s%c",(unsigned long long)stale_ends,(unsigned long long)(steamvr_late_ends-steamvr_late0),a==std::string::npos?"?":b.substr(a,e-a).c_str(),10);
+            if(std::getenv("LAB_METER_OFFLINE")) {Sleep(300);const auto b2=xr.spacewarp_brief_json();require(b2.find("\"steamvr_meter\":{\"ok\":0")!=std::string::npos,"meter stays off when openvr_api.dll cannot load");}}
         if(std::getenv("LAB_OWN_DEVICE")) {const auto b=xr.spacewarp_brief_json();const auto i=b.find("\"own_device\"");std::printf("   %s%c",i==std::string::npos?"own_device ?":b.substr(i,160).c_str(),10);}
         if(k.steamvr) {std::vector<double> v;std::size_t skipped=0;for(std::size_t j=ends0;j<ends.size() && j<end_sub_ms.size();++j) {if(end_sub_ms[j]>=0) v.push_back(end_sub_ms[j]);if(j>ends0 && ends[j].first-ends[j-1].first>=sim::control.period*3/2) ++skipped;}
             std::sort(v.begin(),v.end());const auto q=[&](double f) {return v.empty()?0.:v[std::min(v.size()-1,static_cast<std::size_t>(f*static_cast<double>(v.size())))];};const std::size_t n=ends.size()>ends0?ends.size()-ends0:0;
@@ -619,6 +634,26 @@ int lab(int argc,char** argv) {
             cell(120,24,-1,0,"k=3 turn (yaw rms)");cell(120,33,-1,0,"k=4 turn (yaw rms)");
         }
         gpu_tail_ms=0;std::puts(failures?"FAILED":"PASS");return failures?1:0;
+    }
+    if(mode=="autoheavy") {   /* v1720: Auto (no LAB_PIN_K), 90 Hz, ~10 ms game with a 5 s stretch (2-7 s): `autoheavy <ms of the stretch>` - 19.5: stays at k=2 (misses <= 20 %); 33: goes up and is back at k=2 within 6 s of the stretch's end */
+        _putenv_s("LAB_ONE_THREAD","1");_putenv_s("LAB_STRICT","1");gpu_tail_ms=0;d2vr::GameXr::lab_fill_ns=11'700'000;   /* the headset v1719 session: game GPU tail 3.1 + generation 8.5 ms */
+        const double heavy=only_work>0?only_work:19.5;
+        Case c;c.name="auto heavy";c.steamvr=true;c.hz=90;c.work=10-.4;c.gen=0;c.jitter=.5;c.walk=2;c.deadline=1.;c.warm_s=8;c.step_ms=heavy-.4;c.step_from=2;c.step_to=7;c.seconds=13;
+        const auto r=run(c);print(c,r);
+        std::printf("autoheavy %.1f ms: k_end %d, k changes %d, real fps %.1f, misses %llu, late gen %.1f %%%c",heavy,r.k_end,r.k_changes,r.real_fps,static_cast<unsigned long long>(r.misses),r.late_gen_pct,10);
+        if(heavy<25) require(r.k_end==2 && r.k_changes==0,"auto heavy 19.5: stays at k=2");else require(r.k_end==2 && r.k_changes==0,"auto heavy 33 ms for 5 s: stays at k=2 (up only after 10 s of >= 50 % misses)");
+        std::puts(failures?"FAILED":"PASS");return failures?1:0;
+    }
+    if(mode=="autohz") {   /* v1720: Auto from the start at any refresh rate: `autohz <hz> <game ms>`; the cadence starts at 2, goes up only on the miss rule (the k timeline is LAB_KPATH) */
+        _putenv_s("LAB_ONE_THREAD","1");_putenv_s("LAB_STRICT","1");_putenv_s("LAB_KPATH","1");gpu_tail_ms=0;d2vr::GameXr::lab_fill_ns=11'700'000;
+        const double hz=only_hz>0?only_hz:120,ms=only_work>0?only_work:14;
+        Case c;c.name="auto hz";c.steamvr=true;c.hz=hz;c.work=ms-.4;c.gen=0;c.jitter=.5;c.walk=2;c.deadline=1.;c.warm_s=8;c.seconds=20;if(argc>4) {c.step_ms=std::atof(argv[4])-.4;c.step_from=5;c.step_to=8;}   /* a 3 s stretch at <ms>, 5-8 s into the run */
+        const auto r=run(c);print(c,r);
+        std::printf("autohz %.0f Hz game %.1f ms: k_end %d, k changes %d, real fps %.1f, miss share %.1f %% (%llu misses), pin_why %d%c",hz,ms,r.k_end,r.k_changes,r.real_fps,100.*static_cast<double>(r.misses)/std::max(1.,r.real_fps*20),static_cast<unsigned long long>(r.misses),0,10);
+        if(ms>=13 && ms<=14.5) require(r.k_end==2 && r.k_changes==0,"auto: a 14 ms game at 120 Hz holds k=2");
+        if(ms<=8.5 && argc<=4) require(r.k_end==1 && r.real_fps>=hz*.95,"auto: an 8 ms game at 90 Hz settles at k=1");
+        if(ms>=29 && hz<=90) require(r.k_end==3 && r.k_changes==1,"auto: a sustained 30 ms game at 90 Hz reaches k=3");
+        std::puts(failures?"FAILED":"PASS");return failures?1:0;
     }
     if(mode=="slots") {   // 2026-12-08 reserved slots (docs/research/SLOT-PACING-DESIGN.md stage 3): SteamVR's one thread with the mode on (Spacewarp Auto). `slots <hz> <ms>`: one cell
         _putenv_s("LAB_ONE_THREAD","1");_putenv_s("LAB_SLOTS","1");

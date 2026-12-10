@@ -53,7 +53,8 @@ struct FramePacer {
     // runtime's period, not a fixed 2. The smallest k >= 2 whose k periods cover a ~20 ms real frame (19.5 ms: 100 Hz keeps 2): 60/72/80/90/100 Hz -> 2 (30-50 fps),
     // 120/144 -> 3 (40/48 fps), 240 -> 5. A function of the runtime period alone, so it is as steady as the old fixed 2 (a rate switch re-bases the period, see rebase).
     static constexpr std::int64_t pinned_budget_ns=19'500'000;
-    static int pinned_cadence(std::int64_t period) noexcept {return period>0?static_cast<int>(std::max<std::int64_t>(2,(pinned_budget_ns+period-1)/period)):2;}
+    static int pinned_cadence(std::int64_t period) noexcept {if(!pin_auto_v1) return 2;   /* v1720 (user): the start is 2 at any refresh rate; the miss rule moves it */
+        return period>0?static_cast<int>(std::max<std::int64_t>(2,(pinned_budget_ns+period-1)/period)):2;}
     // 2026-12-07 (user): the pinned cadence follows the GAME's sustained frame time too (a 30 fps area at 120 Hz must not break a k=3 rhythm). pin_auto: pinned_k is chosen here and stays
     // perfectly fixed within one k. Cross-review rule (PLAN-pacing-crossreview-2026-12-07 item 3), asymmetric so a work time on a boundary cannot flap:
     //   samples: one per real frame, focused gameplay only (pin_sample; the selector freezes otherwise), measured at this k only; work = present-to-present minus every pacing wait and every
@@ -69,6 +70,12 @@ struct FramePacer {
     //        90th percentile within 0.9 x the lower budget (the plan), or median within 1.01 x it and 95th percentile within it + 0.3 T (1 % under the up test's median; a 22.3 ms D2 frame at 90 Hz is k=2) (so 22 ms at 90 Hz comes back to k=2 after a
     //        heavy moment). Down to the smallest k that passes, in one change. k=1 (the native rate) only with pin_k1 (default off) and the GPU-inclusive cost known for the last 10 s, 95th percentile <= 0.8 T.
     //   k_max = max(2, floor(50 ms / T)): a 20 fps floor. For the first 1.5 s (>= 12 samples) k is pinned_cadence(base); then that first window picks it (by the cost), either way, without a dwell.
+    /* v1720 (headset v1719: 2 -> 3 on a 5 s heavy stretch of 11-13 % misses, then 23.7 s at 3 because the GPU-inclusive cost gate blocked the way down): the Auto rule goes up on misses only
+       (>= 50 % in 0.75 s, >= 25 % in three 1.5 s windows; the fit and step tests need >= 25 % misses too) and comes down on the CPU work alone (p90 <= 0.9 x the lower budget over 3 s) plus
+       the fill rule: the game's GPU tail after its Present plus the generation pass (pin_fill_ns, set before update()) <= the lower k's budget - 2 ms. build/pin-auto-v1 (pin_auto_v1) = the rule before. */
+    inline static bool pin_auto_v1{},pin_forbid_k1{};   /* pin_forbid_k1 (build/steamvr-no-pin-k1): the new rule never goes to k=1 */
+    std::int64_t pin_tail_p95_ns{};   /* set before update(): the game's GPU tail after its Present, 95th percentile (0: unknown) */
+    std::int64_t pin_fill_ns{};
     bool pin_auto{},pin_k1{};
     bool pin_frozen{};                // lab (LAB_PIN_K): pin_auto measures (status, cost) but never changes pinned_k
     bool pin_sample{true};            // set before update(): this frame is focused gameplay (false: the selector freezes; the miss/display tracking goes on)
@@ -98,10 +105,15 @@ struct FramePacer {
     static constexpr std::int64_t pin_up_window_ns=750'000'000,pin_fit_window_ns=1'500'000'000,pin_up_dwell_ns=500'000'000,pin_down_window_ns=3'000'000'000,pin_down_dwell_min_ns=4'000'000'000,pin_down_dwell_max_ns=60'000'000'000,
         pin_flap_ns=10'000'000'000,pin_k1_window_ns=10'000'000'000,pin_floor_ns=50'000'000,
         pin_step_base_ns=3'000'000'000,pin_quick_ns=1'500'000'000;
+    /* v1720 Auto: down after 2 s (window 2 s), the flap doubling capped at 10 s; the old rule 4 s / 3 s / 60 s */
+    static std::int64_t dmin_() noexcept {return pin_auto_v1?pin_down_dwell_min_ns:2'000'000'000;}
+    static std::int64_t dmax_() noexcept {return pin_auto_v1?pin_down_dwell_max_ns:10'000'000'000;}
+    std::int64_t dwin_() const noexcept {return pin_auto_v1?pin_down_window_ns:(pinned_k==2 && !pin_forbid_k1)?3'000'000'000:2'000'000'000;}   /* 2 -> 1 reads 3 s */
+    std::int64_t dwell_() const noexcept {return std::max(pin_down_dwell_ns_,dmin_());}
     static int pin_k_max(std::int64_t period) noexcept {return period>0?std::max<int>(2,static_cast<int>(pin_floor_ns/period)):2;}
     static constexpr unsigned pin_ring=1024;
     struct PinSample {std::int64_t at,work,cost;bool miss,gpu,rt;};
-    std::array<PinSample,pin_ring> pin_{};unsigned pin_next_{},pin_count_{};std::int64_t pin_changed_at_{},pin_prev_display_{},pin_last_down_{},pin_last_up_{},pin_down_dwell_ns_{pin_down_dwell_min_ns};
+    std::array<PinSample,pin_ring> pin_{};unsigned pin_next_{},pin_count_{};std::int64_t pin_changed_at_{},pin_prev_display_{},pin_last_down_{},pin_last_up_{},pin_down_dwell_ns_{0};
     unsigned pin_changes{},pin_flaps{},pin_misses{};int pin_why{};   // pin_why: the last up's reason (status): 1 half the window missed, 2 a quarter missed three windows running, 3 two windows did not fit, 4 the load stepped up (the step test)
    int pin_last_dir_{},pin_strikes_{},pin_miss_strikes_{},pin_rt_left_{};unsigned pin_rt_skips{};std::int64_t pin_last_change_{},pin_win_from_{},pin_fit_from_{};bool pin_init_{};std::int64_t pin_init_at_{};bool pin_quick_down_{};unsigned pin_steps{},pin_quick_downs{};
     static std::int64_t pin_pct(std::int64_t* v,unsigned n,unsigned pct) noexcept {   // interpolated percentile (n >= 1)
@@ -110,17 +122,17 @@ struct FramePacer {
     // step: an up by the step test (the load itself rose): not a sign that the last down was wrong
     void pin_set_(int nk,std::int64_t now,bool step=false) noexcept {
         const int dir=nk>pinned_k?1:-1;
-        if(dir>0 && !step && pin_last_down_ && now-pin_last_down_<pin_flap_ns) {++pin_flaps;pin_down_dwell_ns_=std::min(pin_down_dwell_ns_*2,pin_down_dwell_max_ns);}   // a flap: a down that an up (not a step of the load) undid within 10 s was wrong: wait longer next time
+        if(dir>0 && !step && pin_last_down_ && now-pin_last_down_<pin_flap_ns) {++pin_flaps;pin_down_dwell_ns_=std::min(dwell_()*2,dmax_());}   // a flap: a down that an up (not a step of the load) undid within 10 s was wrong: wait longer next time
         // 2026-12-07 (D2 v1668: a 4 s spike held k=3 for 18 s): a short spike must not cost a long dwell. With no backoff running, an up may come down after a 1.5 s dwell (not 4 s) when the
         // 3 s window since the up fits the lower k by the usual test; a down an up then undoes doubles the dwell as before
-        pin_quick_down_=dir>0 && pin_down_dwell_ns_==pin_down_dwell_min_ns;
+        pin_quick_down_=dir>0 && pin_auto_v1 && dwell_()==pin_down_dwell_min_ns;   /* v1720: no quick down in the new rule */
         if(dir<0) pin_last_down_=now;else pin_last_up_=now;
         pin_last_dir_=dir;pin_last_change_=now;pinned_k=nk;pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;++pin_changes;
     }
     // work <= 0: no sample (frozen); miss: this real frame did not take its k-th slot
     void pin_update(std::int64_t now,std::int64_t work,bool miss) noexcept {
         if(!base) return;
-        const int kmax=pin_k_max(base),kmin=pin_k1?1:2;
+        const int kmax=pin_k_max(base),kmin=pin_auto_v1?(pin_k1?1:2):(pin_forbid_k1?2:1);   /* v1720: k=1 is in the new rule by default */
         if(pinned_k<kmin || pinned_k>kmax) {pinned_k=std::clamp(pinned_cadence(base),kmin,kmax);pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;}
         if(work<=0) return;
         if(pin_rt_stall>std::max<std::int64_t>(4'000'000,base/3)) pin_rt_left_=2;
@@ -129,45 +141,52 @@ struct FramePacer {
         work=std::min<std::int64_t>(work,(kmax+1)*base);   // a hitch counts (as a miss), but a load screen's second does not outweigh the window
         pin_[pin_next_]={now,work,std::max(work,pin_gpu_cost),miss,pin_gpu_cost>0,rt};pin_next_=(pin_next_+1)%pin_ring;if(pin_count_<pin_ring) ++pin_count_;
         if(pin_frozen) return;
-        if(pin_down_dwell_ns_>pin_down_dwell_min_ns && now-pin_last_change_>pin_down_dwell_max_ns) pin_down_dwell_ns_=pin_down_dwell_min_ns;   // a minute on one k: the scene really is steady
+        if(pin_down_dwell_ns_>0 && now-pin_last_change_>dmax_()) pin_down_dwell_ns_=0;   // a minute on one k: the scene really is steady
         const auto budget=[&](int kk) {return static_cast<std::int64_t>(kk)*base;};
         const auto fits=[&](std::int64_t p50,std::int64_t p95,int kk) {return p50*50<=budget(kk)*51 && p95<=budget(kk)+base*2/5;};
-        unsigned rt_n=0,rt_all=0;for(unsigned i=1;i<=pin_count_;++i) {const auto& q=pin_[(pin_next_+pin_ring-i)%pin_ring];if(now-q.at>pin_down_window_ns) break;++rt_all;rt_n+=q.rt;}
+        unsigned rt_n=0,rt_all=0;for(unsigned i=1;i<=pin_count_;++i) {const auto& q=pin_[(pin_next_+pin_ring-i)%pin_ring];if(now-q.at>dwin_()) break;++rt_all;rt_n+=q.rt;}
         const bool rt_norm=rt_n*3>rt_all;   // stalls on a third of the frames: the runtime's steady cost, measured like the game's
-        std::array<std::int64_t,pin_ring> all{},win{},cost{};unsigned up_n=0,win_n=0,win_all=0,fit_n=0,misses=0,down_n=0;std::array<std::int64_t,pin_ring> fit{};std::int64_t oldest=now;
+        std::array<std::int64_t,pin_ring> all{},win{},cost{};unsigned up_n=0,win_n=0,win_all=0,fit_n=0,fit_miss=0,misses=0,down_n=0;std::array<std::int64_t,pin_ring> fit{};std::int64_t oldest=now;
         std::array<std::int64_t,pin_ring> before{};unsigned before_n=0,recent_all=0,recent_miss=0;   // the step test: the last 0.75 s against the 3 s before it
         std::array<std::int64_t,pin_ring> wk{},gc{};unsigned gpu_n=0;   // the down test: the work, and the GPU-inclusive cost where it is known
         for(unsigned i=1;i<=pin_count_;++i) {const auto& q=pin_[(pin_next_+pin_ring-i)%pin_ring];
             if(now-q.at>pin_up_window_ns+pin_step_base_ns) break;
             if(q.rt && !rt_norm) continue;
             if(now-q.at>pin_up_window_ns) before[before_n++]=q.work;   // the step test's base: the work at any k (the game's own, the same at any k)
-            if(q.at<pin_changed_at_ || now-q.at>pin_down_window_ns) continue;   // the rest: only samples taken at this k
+            if(q.at<pin_changed_at_ || now-q.at>dwin_()) continue;   // the rest: only samples taken at this k
             if(now-q.at<=pin_up_window_ns) {++recent_all;recent_miss+=q.miss;}
             wk[down_n++]=q.work;if(q.gpu) gc[gpu_n++]=q.cost>q.work+base*3/20?q.cost:0;oldest=q.at;   // the GPU test: frames whose GPU finished > 0.15 T after their CPU (else the CPU test covers them)
             if(now-q.at<=pin_up_window_ns) all[up_n++]=q.work;
             if(q.at>=pin_win_from_) {++win_all;misses+=q.miss;if(q.work<=2*budget(pinned_k)) win[win_n++]=pin_init_?q.work:q.cost;}
-            if(q.at>=pin_fit_from_ && q.work<=2*budget(pinned_k)) fit[fit_n++]=q.work;}
+            if(q.at>=pin_fit_from_ && q.work<=2*budget(pinned_k)) {fit[fit_n++]=q.work;fit_miss+=q.miss;}}
         if(!pin_init_) {   // the first window picks the k (either way, by the cost), the rule takes over from there
             if(win_n<12 || now-pin_win_from_<pin_fit_window_ns) return;
             pin_init_=true;pin_init_at_=now;const auto p50=pin_pct(win.data(),win_n,50),p95=pin_pct(win.data(),win_n,95);int nk=kmin;
-            while(nk<kmax && !fits(p50,p95,nk)) ++nk;
+            if(pin_auto_v1) while(nk<kmax && !fits(p50,p95,nk)) ++nk;else nk=std::clamp(pinned_k,kmin,kmax);   /* v1720: the first window keeps the start; the miss rule goes up */
             if(nk!=pinned_k) {pinned_k=nk;++pin_changes;}
             pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;return;}
         if(pinned_k<kmax && now-pin_changed_at_>=pin_up_dwell_ns) {
             bool up=false;
+            if(!pin_auto_v1) {   /* v1720 (user: a couple of seconds of fewer frames is fine): up only when >= 50 % of the real frames miss their slot in every 1.5 s window for 10 s in a row (7 windows) */
+                if(win_all>=8 && now-pin_win_from_>=pin_fit_window_ns) {
+                    if(pinned_k==1) {up=misses*10>=win_all;if(up) pin_why=1;}   /* k=1 has no generated frame: every miss is a repeat, leave fast */
+                    else {pin_miss_strikes_=misses*2>=win_all?pin_miss_strikes_+1:0;up=pin_miss_strikes_>=7;if(up) pin_why=1;}
+                    pin_win_from_=now;}
+                else if(now-pin_win_from_>=pin_fit_window_ns*2) {pin_miss_strikes_=0;pin_win_from_=now;}   /* a window with too few frames breaks the run */
+            } else
             if(win_all>=8 && now-pin_win_from_>=pin_up_window_ns) {   // a disjoint miss window is complete
                 pin_miss_strikes_=misses>=3 && misses*4>=win_all?pin_miss_strikes_+1:0;
                 up=misses*2>=win_all || pin_miss_strikes_>=3;if(up) pin_why=misses*2>=win_all?1:2;pin_win_from_=now;}
             // 2026-12-07 (D2 v1668: the game's CPU stepped from ~9 to ~18 ms; a quarter to half the slots missed for 2.7 s before the window rules went up): the last 0.75 s missed
             // on >= 25 % (>= 3) of its frames and its median work is >= 1.2 x the median of the 3 s before it (at any k: the work is the game's): the load stepped up, the misses are it (not a boundary's noise,
             // whose median does not move): up now. Any k, checked every frame.
-            if(!up && now-pin_init_at_>=pin_up_window_ns+pin_step_base_ns && recent_all>=8 && recent_miss>=3 && recent_miss*4>=recent_all && before_n>=12) {   // (its base all past the start-up)
+            if(pin_auto_v1 && !up && now-pin_init_at_>=pin_up_window_ns+pin_step_base_ns && recent_all>=8 && recent_miss>=3 && recent_miss*4>=recent_all && before_n>=12) {   // (its base all past the start-up)
                 std::array<std::int64_t,pin_ring> recent{};unsigned n=0;for(unsigned i=0;i<up_n;++i) recent[n++]=all[i];
                 const auto b50=pin_pct(before.data(),before_n,50);   // from a load that fit with room (90 % of the budget): a load at the boundary is the window rules' (its noise is not a step)
                 const auto r50=n?pin_pct(recent.data(),n,50):0;   // and by >= 0.25 T (a light game's noise is no step)
                 if(n && b50*10<=budget(pinned_k)*9 && r50*100>=b50*120 && r50-b50>=base/4) {up=true;pin_why=4;++pin_steps;}}
-            if(!up && fit_n>=12 && now-pin_fit_from_>=pin_fit_window_ns) {   // a disjoint fit window is complete
-                pin_strikes_=fits(pin_pct(fit.data(),fit_n,50),pin_pct(fit.data(),fit_n,95),pinned_k)?0:pin_strikes_+1;
+            if(pin_auto_v1 && !up && fit_n>=12 && now-pin_fit_from_>=pin_fit_window_ns) {   // a disjoint fit window is complete
+                pin_strikes_=(fits(pin_pct(fit.data(),fit_n,50),pin_pct(fit.data(),fit_n,95),pinned_k) || (!pin_auto_v1 && fit_miss*4<fit_n))?0:pin_strikes_+1;   /* v1720: a non-fit without 25 % misses is no reason to go up */
                 up=pin_strikes_>=2;if(up) pin_why=3;pin_fit_from_=now;}
             if(up) {
                 const auto p50=pin_pct(all.data(),up_n,50),p95=pin_pct(all.data(),up_n,95);int nk=pinned_k+1;
@@ -175,17 +194,20 @@ struct FramePacer {
                 while(nk<kmax && !(pin_why==4?fits(p75,p75,nk):fits(p50,p95,nk))) ++nk;   // a step: by its 75th percentile (the new level once a quarter of the 0.75 s is past the step; one hitch in it must not jump k)
                 pin_set_(nk,now,pin_why==4);return;}
         }
-        const bool quick=pin_quick_down_ && now-pin_changed_at_<pin_down_dwell_ns_;   // inside the normal dwell: a quick down (status count)
-        if(pinned_k>kmin && down_n>=24 && now-pin_changed_at_>=(pin_quick_down_?pin_quick_ns:pin_down_dwell_ns_) && now-oldest>=pin_down_window_ns*9/10) {
+        const bool quick=pin_quick_down_ && now-pin_changed_at_<dwell_();   // inside the normal dwell: a quick down (status count)
+        if(pinned_k>kmin && down_n>=24 && now-pin_changed_at_>=(pin_quick_down_?pin_quick_ns:dwell_()) && now-oldest>=dwin_()*9/10) {
             // the CPU work: as the up test, with its slack (a real frame up to 0.4 T late still takes its held slot). The GPU-inclusive cost (known on >= 24 samples of the window): its
             // frames whose GPU finished after the Present (the others count as 0: the CPU test covers them): 90th percentile done 0.15 T before the lower k's slot opens and its 95th by the opening (D2 v1668 at k=2, with the fitted tail above: no misses at a GPU-inclusive p90 of ~19 ms, ~4 % at ~21, 14 % at ~25: the real frame's
             // End and the compositor need the GPU done before the slot, there is no hold slack on that side). Quick downs (after a short spike: 1.5 s dwell) take the same test.
             const auto p50=pin_pct(wk.data(),down_n,50),p90=pin_pct(wk.data(),down_n,90),p95=pin_pct(wk.data(),down_n,95);
             const auto g90=gpu_n>=24?pin_pct(gc.data(),gpu_n,90):0,g95=gpu_n>=24?pin_pct(gc.data(),gpu_n,95):0;
-            const auto down_fits=[&](int kk) {return (p90*10<=budget(kk)*9 || (p50*100<=budget(kk)*101 && p95<=budget(kk)+base*3/10)) && g90<=budget(kk)-base*3/20 && g95<=budget(kk);};
-            int lower=pinned_k-1;while(lower-1>=std::max(kmin,2) && down_fits(lower-1)) --lower;   // the smallest that passes (a first pick made in a heavy moment comes down at once)
+            const auto down_fits=[&](int kk) {
+                if(pin_auto_v1) return (p90*10<=budget(kk)*9 || (p50*100<=budget(kk)*101 && p95<=budget(kk)+base*3/10)) && g90<=budget(kk)-base*3/20 && g95<=budget(kk);
+                if(kk==1) return p90*10<=budget(1)*9 && pin_tail_p95_ns*10<=budget(1)*8;   /* 2 -> 1: 3 s of work p90 <= 0.9 T and the GPU tail p95 <= 0.8 T */
+                return p90*10<=budget(kk)*9 && pin_fill_ns<=budget(kk)-2'000'000;};   /* v1720: the work, and the fill rule instead of the GPU-inclusive cost */
+            int lower=pinned_k-1;while(lower-1>=(pin_auto_v1?std::max(kmin,2):kmin) && down_fits(lower-1)) --lower;   // the smallest that passes (a first pick made in a heavy moment comes down at once)
             bool ok=down_fits(lower);
-            if(ok && lower==1) {   // k=1: the GPU-inclusive cost, known for 10 s, p95 <= 0.8 T
+            if(ok && lower==1 && pin_auto_v1) {   // k=1: the GPU-inclusive cost, known for 10 s, p95 <= 0.8 T
                 unsigned n=0;bool known=true;std::int64_t first=now;
                 for(unsigned i=1;i<=pin_count_ && known;++i) {const auto& q=pin_[(pin_next_+pin_ring-i)%pin_ring];
                     if(q.at<pin_changed_at_ || now-q.at>pin_k1_window_ns) break;
