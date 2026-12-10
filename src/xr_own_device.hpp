@@ -109,11 +109,34 @@ public:
             game_ctx4_->Wait(own_fence_on_game_.Get(),image.last_copy);}
     }
     // The oldest waited image is complete on the game device: copy it into the runtime's image (call before xrReleaseSwapchainImage).
-    void released(std::uintptr_t chain) noexcept {
+    // copy false: the caller already queued its own work into the runtime image (the late warp) and `warp_value` is that work's
+    // fence value: the next draw into this image waits for it, the plain copy is skipped.
+    void released(std::uintptr_t chain,bool copy_image=true,std::uint64_t warp_value=0) noexcept {
         const auto at=chains_.find(chain);if(at==chains_.end()) return;
         Chain& c=at->second;if(!c.waited || c.acquired.empty()) return;
         c.last=c.acquired.front();Image& image=c.images[c.acquired.front()];c.acquired.pop_front();--c.waited;
-        copy(image);
+        if(copy_image) copy(image);else if(warp_value) image.last_copy=warp_value;
+    }
+    // The late warp (src/late_warp.hpp, on the own device): the runtime image of an acquired image of `chain`, and the game-side
+    // mirror of it opened on the own device (the rendered frame, already finished by the game's fence the caller waited for).
+    ID3D11Texture2D* runtime_image(std::uintptr_t chain,std::uint32_t index) const noexcept {
+        const auto at=chains_.find(chain);
+        return at==chains_.end() || index>=at->second.images.size()?nullptr:at->second.images[index].runtime.Get();
+    }
+    ID3D11Texture2D* game_mirror(std::uintptr_t chain,std::uint32_t index) const noexcept {
+        const auto at=chains_.find(chain);
+        return at==chains_.end() || index>=at->second.images.size()?nullptr:at->second.images[index].game_on_own.Get();
+    }
+    ID3D11DeviceContext* context() const noexcept {return own_ctx_.Get();}
+    // Queues a GPU wait for the game device's fence on the own device (the caller then dispatches its work on context()).
+    bool wait_game(std::uint64_t value) noexcept {
+        if(!own_ctx4_ || !game_fence_on_own_ || !value) return false;
+        own_ctx4_->Wait(game_fence_on_own_.Get(),value);return true;
+    }
+    // The caller's work is queued on context(): signal the fence the runtime image's next draw waits on (released(...,false,v)).
+    std::uint64_t signal_work() noexcept {
+        if(!own_ctx_ || !own_ctx4_ || !own_fence_) return 0;
+        const auto v=++own_value_;own_ctx4_->Signal(own_fence_.Get(),v);own_ctx_->Flush();queued_.store(v,std::memory_order_release);return v;
     }
     // v1695: the last released image's mirror was drawn again after its release (the real frame corrected for its slot, SteamVR slot mode): one
     // more copy into the same runtime image, queued after the first (the own device runs them in order); last_copy_value() then covers it

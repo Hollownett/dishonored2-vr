@@ -170,7 +170,7 @@ struct FramePacer {
             if(!pin_auto_v1) {   /* v1720 (user: a couple of seconds of fewer frames is fine): up only when >= 50 % of the real frames miss their slot in every 1.5 s window for 10 s in a row (7 windows) */
                 if(win_all>=8 && now-pin_win_from_>=pin_fit_window_ns) {
                     if(pinned_k==1) {up=misses*10>=win_all;if(up) pin_why=1;}   /* k=1 has no generated frame: every miss is a repeat, leave fast */
-                    else {pin_miss_strikes_=misses*2>=win_all?pin_miss_strikes_+1:0;up=pin_miss_strikes_>=7;if(up) pin_why=1;}
+                    else {pin_miss_strikes_=misses*4>=win_all?pin_miss_strikes_+1:0;up=pin_miss_strikes_>=7;if(up) pin_why=1;}   /* v1722 (headset v1721 D2 at 120 Hz: 35 % misses all session kept k=2, 60/40 alternation, 15 % repeats): >= 25 % per window, still 10 s in a row */
                     pin_win_from_=now;}
                 else if(now-pin_win_from_>=pin_fit_window_ns*2) {pin_miss_strikes_=0;pin_win_from_=now;}   /* a window with too few frames breaks the run */
             } else

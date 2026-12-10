@@ -22350,6 +22350,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
                     std::string mv;{std::ifstream mf(root/L"build"/L"steamvr-frame-meter");if(mf) mf>>mv;}
                     d2vr::GameXr::steamvr_frame_meter=!(fs::exists(root/L"build"/L"steamvr-frame-meter") && (mv=="0" || mv=="off"));
                     d2vr::GameXr::steamvr_stale_renew=fs::exists(root/L"build"/L"steamvr-stale-renew");
+                    d2vr::GameXr::real_late_warp=fs::exists(root/L"build"/L"real-late-warp");   /* step a (docs/research/PRESENTER-DESIGN.md), default off */
                     d2vr::GameXr::steamvr_late_gen_skip=fs::exists(root/L"build"/L"steamvr-late-gen-skip");   /* default set after the lab (v1720) */
                     d2vr::GameXr::steamvr_vsync_grid=fs::exists(root/L"build"/L"steamvr-vsync-grid");
                     int lead=1000;{std::ifstream lf(root/L"build"/L"steamvr-vsync-lead-us");int v=0;if(lf>>v && v>=0 && v<=5000) lead=v;}

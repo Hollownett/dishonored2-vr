@@ -13,6 +13,7 @@
 #include "frame_pacer.hpp"
 #include "spacewarp_safe_mid.hpp"
 #include "xr_own_device.hpp"
+#include "late_warp.hpp"
 #include "refresh_rate_policy.hpp"
 #include "stale_eye_warp.hpp"
 #include "spacewarp_math.hpp"
@@ -775,7 +776,7 @@ std::function<XrResult()> sw_call_;int sw_call_state_{};XrResult sw_call_result_
             try {std::lock_guard<std::mutex> o(sl_ov_mutex_);sl_overlays_.push_back({chain,own_.last_copy_value()});++sl_ov_held_;} catch(...) {}
             return XR_SUCCESS;
         }
-        if(own_device_active_) own_.released(chain_key_(chain));  // v1453: the mirror's content into the runtime's image, across the fences
+        if(own_device_active_) {std::uint64_t warp=0;if(chain==chains_[0]) {warp=real_warp_release_[0];real_warp_release_[0]=0;}else if(chain==chains_[1]) {warp=real_warp_release_[1];real_warp_release_[1]=0;}own_.released(chain_key_(chain),warp==0,warp);}  /* v1453: the mirror's content into the runtime's image, across the fences; step a: the late warp already wrote it (skip the plain copy) */
         XrResult result;{std::unique_lock<std::mutex> rt(sw_rt_mutex_,std::defer_lock);if(sw_q_mine_ || sw_q_sent_ || sl_mode_) rt.lock();result=raw_release_image_(chain,info);}   // step 2: the raw call only
         if(XR_SUCCEEDED(result)) if(auto* lease=find_lease_(chain)) {if(lease->waited) --lease->waited;if(lease->acquired) --lease->acquired;}
         if(XR_SUCCEEDED(result) && chain && (chain==chains_[0] || chain==chains_[1])) eye_released_since_capture_=true;
@@ -1336,6 +1337,7 @@ public:
     inline static bool slot_lazy_copies=true;inline static bool slot_retarget=false;inline static bool slot_late_bind=false;inline static bool slot_gen_flush=false;   /* v1712: a flush between stage groups */   /* v1712: no pass straddles a slot opening; a flush between stage groups */inline static bool slot_early_real{true};inline static bool slot_hold_move{false};   /* v1709: off (headset v1708 at 120 Hz: ghosting, every repeat moved even standing still; the lab truth models only the stick turn) */inline static int slot_hold_move_from{1};std::uint64_t sl_early_shown_{};int sl_rep_run_{};   /* v1708: early_real = a finished real shows a slot early rather than a second repeat; hold_move = late reals and repeats 2+ move by the game's turn and walk even without replace */ inline static bool slot_gen_cover=true;inline static bool slot_gen_full=false;inline static int slot_gen_cover_pct=90;std::uint64_t sl_gen_covered_{};   /* V1704 design step 1: a finished real frame shows in the first open slot, not held for its reservation */   // v1695 build/slot-no-retarget: real frames as drawn (v1694)
     inline static bool slot_real_via_out=true;   /* v1713 (headset v1712: SteamVR End 4 ms when the layer names another chain than the last End, 1 ms for the same): every End names gen_out_; the real frame's eyes are copied into it first (LAB_OLD_CHAINS=1: off) */
     inline static bool slot_legacy_send=false;   // v1698: knob, the pre-v1698 in-slot wait + spacing sleep
+    inline static bool real_late_warp=false;   /* step a (docs/research/PRESENTER-DESIGN.md): knob build/real-late-warp, default off: a real frame at pinned k=2 is warped to a fresh head pose located at its End */
     inline static bool slot_fresh_repeats=true;   // v1697 build/slot-old-repeats: a repeated real frame names its held eye chains again (v1696)
 inline static bool slot_far_first=false;   // v1693 build/slot-far-first: generated passes far slot first (before v1693)   // v1689 (build/slot-eager-copies: off): own-device copies queued once the game's fence passed   // v1688 (lab A/B: LAB_OLD_SPACING)
     bool slot_late_move=true;inline static double slot_late_reach=4.;   // how far (in the lines' own spans) a late or repeated frame is moved on (lab LAB_TRUTH: 4 after SteamVR End stalls)
@@ -2694,7 +2696,7 @@ public:
          <<"],\"claim_hist\":["<<spacewarp_claim_hist[0]<<','<<spacewarp_claim_hist[1]<<','<<spacewarp_claim_hist[2]<<','<<spacewarp_claim_hist[3]<<','<<spacewarp_claim_hist[4]<<','<<spacewarp_claim_hist[5]
          <<"],\"due_hist\":[["<<spacewarp_due_hist[0][0]<<','<<spacewarp_due_hist[0][1]<<','<<spacewarp_due_hist[0][2]<<','<<spacewarp_due_hist[0][3]<<','<<spacewarp_due_hist[0][4]<<','<<spacewarp_due_hist[0][5]<<"],["
          <<spacewarp_due_hist[1][0]<<','<<spacewarp_due_hist[1][1]<<','<<spacewarp_due_hist[1][2]<<','<<spacewarp_due_hist[1][3]<<','<<spacewarp_due_hist[1][4]<<','<<spacewarp_due_hist[1][5]<<"]]}"
-         <<",\"safe_frames\":"<<spacewarp_safe_frames<<",\"fallback_frames\":"<<spacewarp_fallback_frames<<",\"due_us_last\":"<<spacewarp_due_us_last<<",\"due_us_max\":"<<spacewarp_due_us_max<<'}';
+         <<",\"safe_frames\":"<<spacewarp_safe_frames<<",\"fallback_frames\":"<<spacewarp_fallback_frames<<",\"due_us_last\":"<<spacewarp_due_us_last<<",\"due_us_max\":"<<spacewarp_due_us_max<<",\"real_warp\":"<<real_warp_json_()<<'}';
         return o.str();
     }
     // Spacewarp (docs/SPACEWARP-PLAN-2026-11-19.md section 10; knob build/spacewarp, true stereo only, set by dxgi_probe.cpp every
@@ -3607,7 +3609,7 @@ public:
         if(width==width_ && height==height_ && format==format_) return false;
         const bool format_changed=format!=format_;
         if(frame_open_) throw std::runtime_error("Cannot resize an open XR frame");
-        drain_spacewarp_();release_spacewarp_images_();sw_pending_=false;spacewarp_inline_pending.store(false,std::memory_order_relaxed);sw_colour_={};sw_colour_srv_={};  // spacewarp: a generated frame would name the old swapchains
+        drain_spacewarp_();release_spacewarp_images_();sw_pending_=false;spacewarp_inline_pending.store(false,std::memory_order_relaxed);sw_colour_={};sw_colour_srv_={};real_warp_release_={};  // spacewarp: a generated frame would name the old swapchains
         if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}  // v1450
         sw_settle_until_=GetTickCount64()+1000;sw_settle_min_=GetTickCount64()+250;++spacewarp_resizes;note_render_change();  // v1438: a second without generated frames (the skip above)
         for(auto& prev:sw_prev_) prev.valid=false;
@@ -3625,8 +3627,12 @@ public:
             for(UINT eye=0;eye<2;++eye) {
                 XrSwapchainCreateInfo info{};info.type=XR_TYPE_SWAPCHAIN_CREATE_INFO;
                 info.usageFlags=XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT|XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+                if(real_late_warp && real_warp_uav_ok_) info.usageFlags|=XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT;   /* step a: the late warp writes the runtime image */
                 info.format=format;info.width=width;info.height=height;info.sampleCount=1;info.faceCount=1;info.arraySize=1;info.mipCount=1;
-                checked(create_chain(session_,&info,&next[eye]),"Create game eye swapchain");
+                XrResult created=create_chain(session_,&info,&next[eye]);
+                if(XR_FAILED(created) && (info.usageFlags&XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT)) {   /* a runtime without UAV images: the plain copy, never a failed session */
+                    info.usageFlags&=~XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT;real_warp_uav_ok_=false;created=create_chain(session_,&info,&next[eye]);}
+                checked(created,"Create game eye swapchain");
                 log_chain_event_(true,"Create game eye swapchain",width,height,next[eye]);
                 uint32_t count{};checked(enumerate_images(next[eye],0,&count,nullptr),"Get eye images");
                 images[eye].resize(count);for(auto& image:images[eye]) image.type=XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR;
@@ -3963,6 +3969,96 @@ public:
             gen_images_[q][eye].clear();gen_w_[q][eye]=gen_h_[q][eye]=0;}
         sw_extra_ok_=0;
     }
+    // ---- step a (docs/research/PRESENTER-DESIGN.md): late warp on real frames at the pinned cadence k=2 ----
+    // The real image is rendered for a pose located well before its End. With the knob on, the frame's own images (mirrors on
+    // the own device) and its depth are warped to a fresh locate at the End's display time, on the own device, into the runtime
+    // images the End names; the projection views carry the fresh pose. Any missing input leaves the plain copy (counted).
+    std::unique_ptr<LateWarp> real_warp_;
+    struct RealWarpDepth {Microsoft::WRL::ComPtr<ID3D11Texture2D> game,on_own;Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;UINT w{},h{};DXGI_FORMAT format{};};
+    std::array<RealWarpDepth,2> real_warp_depth_{};std::array<XrView,2> real_warp_views_{};
+    std::uint64_t real_warp_frame_{},real_warp_warped_{},real_warp_fallbacks_{};std::array<std::uint64_t,2> real_warp_release_{};
+    const char* real_warp_why_="";std::int64_t real_warp_sample_ns_{};bool real_warp_frame_ok_{},real_warp_uav_ok_{true};double real_warp_ms_p50_{},real_warp_ms_p90_{};std::array<bool,2> real_warp_eye_ok_{};
+    slot_schedule::Ring<64> real_warp_age_before_us_,real_warp_age_after_us_;
+    bool real_warp_applicable_() const noexcept {
+        return real_late_warp && sw_full_ && sw_pinned_ && pacer_.active && pacer_.k==2 && !pacer_.variable && !slot_pacing && !sl_mode_;
+    }
+    void real_warp_fallback_(const char* why) noexcept {++real_warp_fallbacks_;real_warp_why_=why?why:"?";}
+    bool real_warp_decide_(XrTime display,bool gameplay,bool world_scene,bool authored) noexcept {
+        try {
+            if(!real_warp_applicable_()) return false;
+            if(!own_device_active_) {real_warp_fallback_("own device off");return false;}
+            if(!real_warp_uav_ok_) {real_warp_fallback_("swapchain uav unsupported");return false;}
+            if(steamvr_stale_renew) {real_warp_fallback_("stale renewal");return false;}
+            if(!gameplay || !world_scene || authored || settings_.open() || !tracked_pair_()) {real_warp_fallback_("not a real gameplay frame");return false;}
+            for(UINT e=0;e<2;++e) if(rendered_camera_frame_[e]!=alternate_frame || stale_depth_frame_[e]!=alternate_frame || !stale_depth_[e]) {
+                real_warp_fallback_(rendered_camera_frame_[e]!=alternate_frame?"no rendered camera":"no depth");return false;}
+            XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};locate.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+            locate.displayTime=display;locate.space=local_;
+            XrViewState view_state{XR_TYPE_VIEW_STATE};for(auto& v:real_warp_views_) {v={};v.type=XR_TYPE_VIEW;}
+            uint32_t count{};
+            if(XR_FAILED(xrLocateViews(session_,&locate,&view_state,2,&count,real_warp_views_.data())) || count!=2 ||
+               (view_state.viewStateFlags&(XR_VIEW_STATE_ORIENTATION_VALID_BIT|XR_VIEW_STATE_POSITION_VALID_BIT))!=(XR_VIEW_STATE_ORIENTATION_VALID_BIT|XR_VIEW_STATE_POSITION_VALID_BIT)) {
+                real_warp_fallback_("locate failed");return false;}
+            real_warp_sample_ns_=cpu_time_ns();
+            if(display>rendered_locate_cpu_times_[0] && display-rendered_locate_cpu_times_[0]<2'000'000'000)
+                real_warp_age_before_us_.add((display-rendered_locate_cpu_times_[0])/1000);
+            if(display>=real_warp_sample_ns_ && display-real_warp_sample_ns_<2'000'000'000)
+                real_warp_age_after_us_.add((display-real_warp_sample_ns_)/1000);
+            real_warp_frame_=alternate_frame;
+            real_warp_eye_ok_={false,false};
+            return true;
+        } catch(...) {real_warp_fallback_("exception");return false;}
+    }
+    bool real_warp_depth_ready_(UINT eye) noexcept {
+        try {
+            if(stale_depth_frame_[eye]!=alternate_frame || !stale_depth_[eye]) {real_warp_fallback_("no depth");return false;}
+            D3D11_TEXTURE2D_DESC d{};stale_depth_[eye]->GetDesc(&d);
+            if(d.SampleDesc.Count!=1 || !d.Width || !d.Height) {real_warp_fallback_("depth description");return false;}
+            if(d.Format!=DXGI_FORMAT_R32_TYPELESS && d.Format!=DXGI_FORMAT_R32_FLOAT) {real_warp_fallback_("depth format");return false;}
+            auto& slot=real_warp_depth_[eye];
+            if(!slot.game || slot.w!=d.Width || slot.h!=d.Height || slot.format!=d.Format) {
+                slot={};slot.w=d.Width;slot.h=d.Height;slot.format=d.Format;
+                if(!own_.make_store(d,slot.game,slot.on_own)) {slot={};real_warp_fallback_("depth store");return false;}
+                D3D11_SHADER_RESOURCE_VIEW_DESC sv{};sv.Format=DXGI_FORMAT_R32_FLOAT;sv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;sv.Texture2D.MipLevels=1;
+                if(!own_.device() || FAILED(own_.device()->CreateShaderResourceView(slot.on_own.Get(),&sv,&slot.srv))) {slot={};real_warp_fallback_("depth view");return false;}
+            }
+            context_->CopyResource(slot.game.Get(),stale_depth_[eye].Get());
+            return true;
+        } catch(...) {real_warp_fallback_("depth exception");return false;}
+    }
+    std::uint64_t real_warp_eye_(UINT eye,UINT index,XrCompositionLayerProjectionView& layer) noexcept {
+        try {
+            if(!real_warp_frame_ok_ || real_warp_frame_!=alternate_frame) return 0;
+            if(!real_warp_depth_ready_(eye)) return 0;
+            const auto chain=chain_key_(chains_[eye]);
+            auto* mirror=own_.game_mirror(chain,index);
+            auto* target=own_.runtime_image(chain,index);
+            if(!mirror || !target) {real_warp_fallback_("no image");return 0;}
+            if(!real_warp_) real_warp_=std::make_unique<LateWarp>();
+            LateWarp::Eye data{};
+            if(!LateWarp::build_eye(rendered_views_[eye].pose,rendered_views_[eye].fov,rendered_cameras_[eye].m10,rendered_cameras_[eye].m11,real_warp_views_[eye].pose,data)) {
+                real_warp_fallback_("view-projection");return 0;}
+            const auto game_value=own_.mark_game();
+            if(!own_.wait_game(game_value)) {real_warp_fallback_("game fence");return 0;}
+            if(!real_warp_->run(own_.context(),target,mirror,real_warp_depth_[eye].srv.Get(),data)) {real_warp_fallback_(real_warp_->error());return 0;}
+            const auto value=own_.signal_work();
+            if(!value) {real_warp_fallback_("warp fence");return 0;}
+            real_warp_ms_p50_=real_warp_->p50_ms();real_warp_ms_p90_=real_warp_->p90_ms();
+            layer.pose=real_warp_views_[eye].pose;
+            real_warp_release_[eye]=value;
+            real_warp_eye_ok_[eye]=true;
+            if(real_warp_eye_ok_[0] && real_warp_eye_ok_[1]) ++real_warp_warped_;
+            return value;
+        } catch(...) {real_warp_fallback_("exception");return 0;}
+    }
+    std::string real_warp_json_() const {
+        std::ostringstream o;o<<"{\"on\":"<<(real_late_warp?1:0)<<",\"warped\":"<<real_warp_warped_<<",\"fallback\":"<<real_warp_fallbacks_
+         <<",\"fallback_reason\":\""<<real_warp_why_<<"\",\"warp_gpu_ms\":[";
+        if(real_late_warp) o<<real_warp_ms_p50_<<','<<real_warp_ms_p90_;else o<<"0,0";
+        o<<"],\"pose_age_before_ms\":"<<static_cast<double>(real_warp_age_before_us_.pct(50))/1000.0
+         <<",\"pose_age_after_ms\":"<<static_cast<double>(real_warp_age_after_us_.pct(50))/1000.0<<'}';
+        return o.str();}
+
     // 2026-12-07 (PLAN-pacing-crossreview item 4): extra = j (2..3): the j-th in-between slot of a pinned k >= 3, its own extrapolation (display + j T, its own predicted head and
     // grips) into its own swapchains (gen_chains_[j-2]); like a retarget pass it changes nothing the next pass starts from (the caller restores the play history) and posts nothing
     void generate_spacewarp_(const XrFrameEndInfo& real,bool retarget=false,int extra=0) noexcept {
@@ -5853,6 +5949,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(own_device_active_ && own_frames_ended_<own_device_proving_frames && ++own_device_strikes>=2 && own_device_blocked.empty())
             try {own_device_blocked="2 sessions in a row closed before "+std::to_string(own_device_proving_frames)+" frames";} catch(...) {}  // v1453
         sl_stamps_.reset();sl_fence_.Reset();   // reserved slots: before the own device
+        real_warp_.reset();real_warp_depth_={};real_warp_release_={};   // step a: before the own device its textures came from
         own_.reset();own_device_active_=false;  // v1453: the own device and the mirrors go with the session, never before it
         if(action_set_ && xrDestroyActionSet) {xrDestroyActionSet(action_set_);action_set_=XR_NULL_HANDLE;}
         if(instance_ && xrDestroyInstance) {xrDestroyInstance(instance_);instance_=XR_NULL_HANDLE;}
@@ -6792,6 +6889,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 if(observe_final_eye && world_scene)observe_final_eye(eye,images_[eye].at(index).texture);
                 if(eye==0 && !world_scene) gates.band_ready=menu_band_ready=copy_menu_band(images_[0].at(index).texture);
                 if(sw_keep_ && !spacewarp_overlays) keep_spacewarp_eye_(eye,images_[eye].at(index).texture,layers[eye]);  // v1431: the final image, overlays included
+                if(real_late_warp) {if(eye==0) real_warp_frame_ok_=real_warp_decide_(frame_.predictedDisplayTime,gameplay,world_scene,authored_camera);
+                    if(real_warp_frame_ok_) real_warp_eye_(eye,index,layers[eye]);}
                 if(eye==0 && sw_capture_next_ui_>=0) {  // v1432 `spacewarp capture`: the next real frame as submitted (overlays included)
                     wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-next-ui",sw_capture_next_ui_);afw_capture_save_(images_[eye].at(index).texture,n);sw_capture_next_ui_=-1;}
                 } catch(...) {xrReleaseSwapchainImage(chains_[eye],&release);throw;}
