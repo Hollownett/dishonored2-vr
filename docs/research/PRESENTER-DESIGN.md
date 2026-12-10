@@ -1,7 +1,8 @@
 # Presenter: free-running game, per-refresh retarget, generation only where needed (design, 2026-12-10)
 
-Status: design only. Nothing here is built. Baseline and fallback: the fixed cadence pacer (`src/frame_pacer.hpp`, k=1/2/3),
-which at 90 Hz k=2 is user-confirmed as smooth as the Virtual Desktop path.
+Status: step b is built as delivery F (`delivery_variant 5`, experimental, off by default); everything else here is design only.
+Baseline and fallback: the fixed cadence pacer (`src/frame_pacer.hpp`, k=1/2/3), which at 90 Hz k=2 is user-confirmed as
+smooth as the Virtual Desktop path.
 
 ## 1. Goal and the lesson it starts from
 
@@ -76,9 +77,9 @@ measured 7-8.5 ms under load. It cannot start after Wait(N) and still make End(N
 
 ### 2.4 The degradation ladder
 
-Per refresh, best first: fresh real + warp; generated; stale real + warp (what Virtual Desktop does, world correct, animation
-held); staged repeat. Each is a counter in the status file, next to the existing ones (`slots`, `slot_src`, `sl_pc_` pair
-check, `steamvr_meter`).
+Per refresh, best first: fresh real, submitted as-is (the runtime reprojects orientation); generated; stale real, submitted
+as-is (world correct, animation held); staged repeat. Each is a counter in the status file, next to the existing ones (`slots`,
+`slot_src`, `sl_pc_` pair check, `steamvr_meter`).
 
 ## 3. Seams
 
@@ -162,6 +163,13 @@ Step 0 measures this before anything is built; if p99 wait exceeds 0.3 T the who
 early (v1698 staged store), which costs one period of head-pose age.
 
 ## 6. Plan in D2, smallest first
+
+### Decision 2026-12-10: step a is dropped
+
+Step a (late warp on real frames) is dropped. The runtimes already reproject a held frame to the head pose; on the headset the
+mod's late warp corrected only 0.1-0.3 deg and added visible artefacts. The late-warp code stays in the tree, off by default
+and unused; the frame packet still carries the depth reference it would have needed. Step b's presenter therefore submits the
+fresh real frame as-is and lets the runtime's rotation correction cover orientation.
 
 Each step: knob-gated, default off, fixed k=2 on SteamVR at 90 Hz as the baseline. A lab gate comes before any headset run.
 

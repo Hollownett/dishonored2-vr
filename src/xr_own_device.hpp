@@ -211,6 +211,9 @@ public:
     // v1697 fresh repeats: the own device's view of the mirror of `chain`'s last released image (the render thread, right after released())
     ID3D11Texture2D* last_mirror(std::uintptr_t chain) const noexcept {
         const auto at=chains_.find(chain);return at==chains_.end() || at->second.last>=at->second.images.size()?nullptr:at->second.images[at->second.last].game_on_own.Get();}
+    // 2026-12-10 (delivery F): the game device's mirror of `chain`'s last released image, for a copy on the game's own context
+    ID3D11Texture2D* last_game_mirror(std::uintptr_t chain) const noexcept {
+        const auto at=chains_.find(chain);return at==chains_.end() || at->second.last>=at->second.images.size()?nullptr:at->second.images[at->second.last].game.Get();}
     // src into dst at (x,0) on the own device (the frame thread); the value store_done() checks
     std::uint64_t copy_region(ID3D11Texture2D* dst,UINT x,ID3D11Texture2D* src) noexcept {
         if(!own_ctx_ || !dst || !src) return 0;
