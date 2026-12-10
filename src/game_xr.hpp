@@ -4082,6 +4082,7 @@ public:
         std::int64_t ready{};
     };
     static constexpr int kPresenterRing=3;
+    static constexpr XrTime kPresenterDisplaySlack=2'000'000;   /* v1730: packet and refresh display times differ by 0-3 us (rounding); a packet for this refresh counted as future cost 1129 of 1526 headset repeats */
     std::array<PresenterPacket,kPresenterRing> pr_pkt_{};
     std::array<PresenterGenerated,kPresenterRing> pr_gen_{};
     std::mutex pr_mutex_;
@@ -4216,7 +4217,7 @@ public:
         try {
             std::lock_guard<std::mutex> g(pr_mutex_);
             int best=-1;
-            for(int i=0;i<kPresenterRing;++i) {const auto& p=pr_pkt_[i];if(p.on && !p.shown && !p.busy && p.display<=d && p.id>pr_last_shown_id_) {if(best<0 || p.id>pr_pkt_[best].id) best=i;}}
+            for(int i=0;i<kPresenterRing;++i) {const auto& p=pr_pkt_[i];if(p.on && !p.shown && !p.busy && p.display<=d+kPresenterDisplaySlack && p.id>pr_last_shown_id_) {if(best<0 || p.id>pr_pkt_[best].id) best=i;}}
             if(best<0) return false;
             auto& p=pr_pkt_[best];p.busy=true;out=p;idx=best;return true;
         } catch(...) {return false;}
@@ -4298,7 +4299,7 @@ public:
             std::lock_guard<std::mutex> g(pr_mutex_);
             for(const auto& p:pr_pkt_) {
                 if(p.on && !p.shown && p.id>s.newest_pkt_id) {s.newest_pkt_id=p.id;s.newest_pkt_display=p.display;}
-                if(p.on && !p.shown) {if(p.display<=d) s.pkt_due=true;else s.pkt_future=true;}
+                if(p.on && !p.shown) {if(p.display<=d+kPresenterDisplaySlack) s.pkt_due=true;else s.pkt_future=true;}
             }
             for(const auto& o:pr_gen_) if(o.on && !o.shown && o.slot>0 && o.slot<=d) {
                 if(o.slot+T/2>=d) {s.gen_for_slot=true;if(o.slot>s.gen_slot) s.gen_slot=o.slot;}
@@ -4486,7 +4487,7 @@ public:
                 } else if(gen_ok) {
                     if(gen_i>=0) {pr_gen_[gen_i].busy=false;pr_gen_[gen_i].shown=true;}
                     pr_last_gen_id_=gen.id;
-                    for(auto& p:pr_pkt_) if(p.on && !p.shown && p.display<=d) p.on=false;   /* a generated frame newer than a late packet: the packet is never shown */
+                    for(auto& p:pr_pkt_) if(p.on && !p.shown && p.display<=d+kPresenterDisplaySlack) p.on=false;   /* a generated frame newer than a late packet: the packet is never shown */
                 }
             }
             if(ok) {
