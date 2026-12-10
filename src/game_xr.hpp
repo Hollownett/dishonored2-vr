@@ -106,6 +106,84 @@ inline std::optional<Vec3> head_locked_art_point(const XrPosef& left,const XrPos
         return point;
     }catch(...){return {};}
 }
+// v1729 F diagnostics: presenter-trace.csv. One text row per refresh in a fixed ring (the last 60 s), rewritten every 5 s and at close,
+// by a writer thread, the same way slot-trace.csv is written (mutex, ostringstream-style rows, a detached write outside the frame path).
+class PresenterTraceWriter {
+public:
+    static constexpr unsigned cap=9000,row_len=256;
+    ~PresenterTraceWriter() {stop();}
+    void start(const std::wstring& path) noexcept {
+        bool expected=false;
+        if(!running_.compare_exchange_strong(expected,true)) return;
+        try {
+            path_=path;
+            rows_.reset(new Row[cap]());
+            {std::lock_guard<std::mutex> g(m_);head_=0;count_=0;}
+            if(!write_all_()) {running_.store(false);return;}
+            worker_=std::thread([this] {run();});
+        } catch(...) {running_.store(false);}
+    }
+    bool on() const noexcept {return running_.load(std::memory_order_acquire);}
+    void push(std::int64_t qpc_us,const char* text) noexcept {
+        if(!running_.load(std::memory_order_relaxed) || !text || !rows_) return;
+        try {
+            std::lock_guard<std::mutex> g(m_);
+            while(count_>0 && rows_[head_].qpc_us<qpc_us-60'000'000) {head_=(head_+1)%cap;--count_;}
+            if(count_==cap) {head_=(head_+1)%cap;--count_;}
+            Row& r=rows_[(head_+count_)%cap];r.qpc_us=qpc_us;
+            const std::size_t n=std::strlen(text);const std::size_t k=n<row_len-1?n:row_len-1;
+            std::memcpy(r.text,text,k);r.text[k]=0;
+            ++count_;
+        } catch(...) {}
+    }
+    void stop() noexcept {
+        try {
+            if(!running_.exchange(false)) return;
+            cv_.notify_all();
+            if(worker_.joinable()) worker_.join();
+            write_all_();
+        } catch(...) {}
+    }
+private:
+    struct Row {std::int64_t qpc_us{};char text[row_len]{};};
+    static const char* header() noexcept {
+        return
+            "qpc_us,wait_return_us,predicted_display,choice,reason,newest_pkt_id,newest_pkt_display,packet_fence,packet_wait_us,gen_target,gen_fence,gen_wait_us,end_us,end_call_ms,gen_pass_gpu_ms,pinned_k\n"
+            "# reason: 1 drop_ring_ready 2 drop_ring_late 3 drop_real_ready 4 drop_real_late 5 drop_slot_ended 6 drop_store_failed"
+            " 11 repeat_nothing_shown 12 repeat_gen_store_busy 13 repeat_gen_not_finished 14 repeat_gen_wrong_slot"
+            " 15 repeat_no_real_complete 16 repeat_no_real_yet 17 repeat_no_packet 18 repeat_no_gen\n"
+            "# packet_fence: 0 none 1 ready 2 fence pending 3 future (display > refresh) 4 due but not picked;"
+            " gen_fence: 0 none 1 ready 2 fence pending 3 store failed 4 wrong slot 5 due but not picked\n";
+    }
+    void run() noexcept {
+        try {
+            std::unique_lock<std::mutex> l(m_);
+            while(running_.load(std::memory_order_acquire)) {
+                if(cv_.wait_for(l,std::chrono::seconds(5),[this] {return !running_.load(std::memory_order_acquire);})) break;
+                l.unlock();write_all_();l.lock();
+            }
+        } catch(...) {}
+    }
+    bool write_all_() noexcept {
+        try {
+            snapshot_.clear();
+            {
+                std::lock_guard<std::mutex> g(m_);
+                snapshot_.reserve(count_);
+                for(unsigned i=0;i<count_;++i) snapshot_.push_back(rows_[(head_+i)%cap]);
+            }
+            std::ofstream out(path_,std::ios::trunc);
+            if(!out.is_open()) return false;
+            out<<header();
+            for(const auto& r:snapshot_) out<<r.text<<'\n';
+            out.flush();
+            return static_cast<bool>(out);
+        } catch(...) {return false;}
+    }
+    std::mutex m_;std::condition_variable cv_;std::thread worker_;
+    std::unique_ptr<Row[]> rows_;unsigned head_{},count_{};
+    std::vector<Row> snapshot_;std::wstring path_;std::atomic<bool> running_{false};
+};
 class GameXr {
     ContextState graphics_state_;
     std::unique_ptr<EyeAntialiasing> antialiasing_;
@@ -3992,7 +4070,7 @@ public:
         std::int64_t ready_ns{};   /* lab: the packet's GPU completion time (0: the real fence decides) */
     };
     struct PresenterGenerated {
-        bool on{},busy{},shown{},stored{};
+        bool on{},busy{},shown{},stored{},store_failed{};
         std::uint64_t id{};
         XrTime slot{},base{};
         std::array<XrCompositionLayerProjectionView,2> views{};
@@ -4016,6 +4094,21 @@ public:
     std::atomic<bool> pr_on_{false},pr_live_{false},pr_fault_{false};
     bool pr_start_pending_{};
     std::uint64_t pr_packets_{},pr_shown_real_{},pr_shown_generated_{},pr_shown_repeat_{},pr_ring_overwrites_{},pr_pair_bad_{},pr_order_errors_{},pr_begin_fail_{},pr_end_fail_{},pr_wait_fail_{},pr_uncopyable_{},pr_store_fail_{},pr_empty_{},pr_gen_posted_{},pr_gen_skipped_{},pr_gen_failed_{},pr_gen_dropped_{},pr_gen_late_dropped_{};
+    /* v1729: every generated frame the presenter drops gets exactly one final reason (the two drop sites), and every repeat one primary
+       reason plus co-occurring causes; the lab sums each reason object back to its total. */
+    enum PrDropReason {pr_drop_ring_ready=0,pr_drop_ring_late,pr_drop_real_ready,pr_drop_real_late,pr_drop_slot_ended,pr_drop_store_failed,pr_drop_count};
+    enum PrRepeatReason {pr_repeat_nothing_shown=0,pr_repeat_gen_store_busy,pr_repeat_gen_not_finished,pr_repeat_gen_wrong_slot,pr_repeat_no_real_complete,pr_repeat_no_real_yet,pr_repeat_no_packet,pr_repeat_no_gen,pr_repeat_count};
+    enum PrRepeatCause {pr_cause_no_real_complete=0,pr_cause_no_gen,pr_cause_gen_not_finished,pr_cause_gen_wrong_slot,pr_cause_gen_store_busy,pr_cause_no_packet,pr_cause_no_real_yet,pr_cause_count};
+    std::array<std::uint64_t,pr_drop_count> pr_drop_reason_{};
+    std::array<std::uint64_t,pr_repeat_count> pr_repeat_reason_{};
+    std::array<std::uint64_t,pr_cause_count> pr_repeat_cause_{};
+    slot_schedule::Ring<256> pr_gen_target_us_;
+    PresenterTraceWriter pr_trace_;
+    static const char* pr_drop_name(int i) noexcept {static const char* const n[pr_drop_count]{"ring_ready","ring_late","real_ready","real_late","slot_ended","store_failed"};return i>=0&&i<pr_drop_count?n[i]:"?";}
+    static const char* pr_repeat_name(int i) noexcept {static const char* const n[pr_repeat_count]{"nothing_shown","gen_store_busy","gen_not_finished","gen_wrong_slot","no_real_complete","no_real_yet","no_packet","no_gen"};return i>=0&&i<pr_repeat_count?n[i]:"?";}
+    static const char* pr_cause_name(int i) noexcept {static const char* const n[pr_cause_count]{"no_real_complete","no_gen","gen_not_finished","gen_wrong_slot","gen_store_busy","no_packet","no_real_yet"};return i>=0&&i<pr_cause_count?n[i]:"?";}
+    void presenter_drop_(int why) noexcept {++pr_gen_dropped_;if(why>=0&&why<pr_drop_count) ++pr_drop_reason_[static_cast<std::size_t>(why)];}
+    void presenter_target_(XrTime target,XrTime slot) noexcept {if(target>0&&slot>0) pr_gen_target_us_.add((target-slot)/1000);}
     slot_schedule::Ring<64> pr_game_block_ns_,pr_age_ns_;
     bool presenter_selected_() const noexcept {
         return delivery_variant==5 && sw_full_ && spacewarp_enabled && !alternate_enabled && !spacewarp_truth && !sl_mode_ && !pr_fault_.load(std::memory_order_relaxed);
@@ -4031,7 +4124,15 @@ public:
          <<",\"packet_age_at_end_ms\":["<<ms50(pr_age_ns_)<<','<<ms90(pr_age_ns_)<<']'
          <<",\"order_errors\":"<<pr_order_errors_<<",\"wait_fail\":"<<pr_wait_fail_<<",\"begin_fail\":"<<pr_begin_fail_<<",\"end_fail\":"<<pr_end_fail_
          <<",\"uncopyable\":"<<pr_uncopyable_<<",\"store_fail\":"<<pr_store_fail_<<",\"empty\":"<<pr_empty_
-         <<",\"generated\":{\"posted\":"<<pr_gen_posted_<<",\"skipped\":"<<pr_gen_skipped_<<",\"failed\":"<<pr_gen_failed_<<",\"dropped\":"<<pr_gen_dropped_<<",\"late_dropped\":"<<pr_gen_late_dropped_<<"}}";
+         <<",\"generated\":{\"posted\":"<<pr_gen_posted_<<",\"skipped\":"<<pr_gen_skipped_<<",\"failed\":"<<pr_gen_failed_<<",\"dropped\":"<<pr_gen_dropped_<<",\"late_dropped\":"<<pr_gen_late_dropped_<<'}'
+         <<",\"dropped_reasons\":{";
+        for(int i=0;i<pr_drop_count;++i) o<<(i?",":"")<<'"'<<pr_drop_name(i)<<"\":"<<pr_drop_reason_[static_cast<std::size_t>(i)];
+        o<<"},\"repeat_reasons\":{";
+        for(int i=0;i<pr_repeat_count;++i) o<<(i?",":"")<<'"'<<pr_repeat_name(i)<<"\":"<<pr_repeat_reason_[static_cast<std::size_t>(i)];
+        o<<"},\"repeat_causes\":{";
+        for(int i=0;i<pr_cause_count;++i) o<<(i?",":"")<<'"'<<pr_cause_name(i)<<"\":"<<pr_repeat_cause_[static_cast<std::size_t>(i)];
+        o<<"},\"gen_target_vs_slot_ms\":["<<(pr_gen_target_us_.size()?static_cast<double>(pr_gen_target_us_.pct(50))/1e3:0.)
+         <<','<<(pr_gen_target_us_.size()?static_cast<double>(pr_gen_target_us_.pct(90))/1e3:0.)<<"]}";
         return o.str();
     }
     void presenter_block_(std::int64_t ns) noexcept {if(ns>0) pr_game_block_ns_.add(ns);}
@@ -4152,7 +4253,13 @@ public:
                     std::lock_guard<std::mutex> g(pr_mutex_);
                     for(int k=0;k<kPresenterRing;++k) {const int i=(pr_gen_next_+k)%kPresenterRing;const auto& o=pr_gen_[i];if(!o.busy && (!o.on || o.shown)) {q=i;break;}}
                     if(q<0) q=pr_gen_next_;
-                    auto& o=pr_gen_[q];if(o.on && !o.shown) {if(o.stored?!(o.game_v && own_.game_done(o.game_v)):o.ready>cpu_time_ns()) ++pr_gen_late_dropped_;o.on=false;++pr_gen_dropped_;}
+                    auto& o=pr_gen_[q];
+                    if(o.on && !o.shown) {
+                        const bool late=o.stored?!(o.game_v && own_.game_done(o.game_v)):o.ready>cpu_time_ns();
+                        if(late) ++pr_gen_late_dropped_;
+                        presenter_drop_(o.store_failed?pr_drop_store_failed:late?pr_drop_ring_late:pr_drop_ring_ready);
+                        o.on=false;
+                    }
                     o.on=false;o.busy=true;pr_gen_next_=(q+1)%kPresenterRing;
                 }
                 if(!stores) {   /* no own device (the lab): the existing generated pool chain, released as it is drawn */
@@ -4179,6 +4286,28 @@ public:
             }
         } catch(...) {sw_slot_pool_=-1;if(q>=0) presenter_generated_busy_(q,false);++pr_gen_failed_;}
     }
+    struct PresenterSnap {
+        std::uint64_t newest_pkt_id{};
+        XrTime newest_pkt_display{};
+        bool pkt_due{},pkt_future{},gen_for_slot{},gen_wrong_slot{};
+        XrTime gen_slot{};
+    };
+    PresenterSnap presenter_snapshot_(XrTime d,XrTime T) noexcept {
+        PresenterSnap s;
+        try {
+            std::lock_guard<std::mutex> g(pr_mutex_);
+            for(const auto& p:pr_pkt_) {
+                if(p.on && !p.shown && p.id>s.newest_pkt_id) {s.newest_pkt_id=p.id;s.newest_pkt_display=p.display;}
+                if(p.on && !p.shown) {if(p.display<=d) s.pkt_due=true;else s.pkt_future=true;}
+            }
+            for(const auto& o:pr_gen_) if(o.on && !o.shown && o.slot>0 && o.slot<=d) {
+                if(o.slot+T/2>=d) {s.gen_for_slot=true;if(o.slot>s.gen_slot) s.gen_slot=o.slot;}
+                else s.gen_wrong_slot=true;
+            }
+        } catch(...) {}
+        return s;
+    }
+    bool presenter_gen_ready_(const PresenterGenerated& g) const noexcept {return g.stored?(g.game_v && own_.game_done(g.game_v)):g.ready<=cpu_time_ns();}
     void presenter_seed_(const XrFrameEndInfo& end) noexcept {
         try {
             std::vector<SwQItem> items;
@@ -4198,6 +4327,7 @@ public:
             sw_job_cv_.wait_for(l,std::chrono::seconds(1),[&] {return !pr_live_.load(std::memory_order_acquire) || !sw_thread_alive_;});
             l.unlock();
         } catch(...) {}
+        pr_trace_.stop();
         std::lock_guard<std::mutex> g(pr_mutex_);
         for(auto& p:pr_pkt_) {p.on=false;p.busy=false;p.shown=false;}
         for(auto& p:pr_gen_) {p.on=false;p.busy=false;p.shown=false;}
@@ -4232,6 +4362,7 @@ public:
             if(pr_seed_ok_.exchange(false)) {pr_last_items_=pr_seed_items_;pr_last_blend_=pr_seed_blend_;pr_last_on_=!pr_last_items_.empty();}
             pr_last_slot_=0;pr_last_shown_id_=0;pr_last_gen_id_=0;pr_last_world_=SwRigid{};
         }
+        if(spacewarp_trace && !afw_capture_dir.empty()) pr_trace_.start(afw_capture_dir+L"\\presenter-trace.csv");
         std::int64_t last_end=0;unsigned fail_run=0;
         while(pr_on_.load(std::memory_order_acquire) && !sw_quit_) {
             l.unlock();
@@ -4251,15 +4382,21 @@ public:
             const auto deadline=opened+std::max<std::int64_t>(T*4/5,200'000);
             PresenterPacket pkt;int pkt_i=-1;bool pkt_ok=false;
             PresenterGenerated gen;int gen_i=-1;bool gen_ok=false;
+            bool pkt_seen=false,pkt_waiting=false,pkt_was_ready=false,gen_seen=false,gen_waiting=false,gen_was_ready=false,gen_store_failed=false;
+            std::int64_t pkt_ready_ns=0,gen_ready_ns=0;
             for(;;) {
                 bool pending=false;
                 if(!pkt_ok && presenter_pick_packet_(d,pkt,pkt_i)) {
+                    pkt_seen=true;
                     const bool ready=pkt.ready_ns?cpu_time_ns()>=pkt.ready_ns:(!pkt.fence || own_.game_done(pkt.fence));
-                    if(ready) pkt_ok=true;else {presenter_packet_busy_(pkt_i,false);pending=true;}
+                    if(ready) {pkt_ok=true;pkt_was_ready=true;pkt_ready_ns=cpu_time_ns();}
+                    else {presenter_packet_busy_(pkt_i,false);pending=true;pkt_waiting=true;}
                 }
                 if(!gen_ok && presenter_pick_generated_(d,T,gen,gen_i)) {
-                    const bool ready=gen.stored?(gen.game_v && own_.game_done(gen.game_v)):gen.ready<=cpu_time_ns();
-                    if(ready) gen_ok=true;else presenter_generated_busy_(gen_i,false);
+                    gen_seen=true;
+                    const bool ready=presenter_gen_ready_(gen);
+                    if(ready) {gen_ok=true;gen_was_ready=true;gen_ready_ns=cpu_time_ns();}
+                    else {presenter_generated_busy_(gen_i,false);gen_waiting=true;}
                 }
                 if(pkt_ok) {
                     /* a packet for an earlier slot than a ready generated frame for this one is older content */
@@ -4270,7 +4407,9 @@ public:
                 const auto now=cpu_time_ns();if(now>=deadline) break;
                 nap_(std::min<std::int64_t>(200'000,deadline-now));
             }
-            if(pkt_ok && gen_ok) {presenter_generated_busy_(gen_i,false);gen=PresenterGenerated{};gen_i=-1;gen_ok=false;}
+            const auto decision_ns=cpu_time_ns();
+            const PresenterSnap snap=presenter_snapshot_(d,T);
+            if(pkt_ok && gen_ok) {presenter_generated_busy_(gen_i,false);gen_i=-1;gen_ok=false;}
             std::vector<SwQItem> items;XrEnvironmentBlendMode blend=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;bool real=false;
             if(pkt_ok) {items=pkt.items;blend=pkt.blend;real=true;}
             else if(gen_ok) {items=gen.items;blend=gen.blend;}
@@ -4286,8 +4425,40 @@ public:
                 if(gen.views[0].subImage.swapchain!=gen.views[1].subImage.swapchain) ++pr_pair_bad_;
                 if(gen.stored) {
                     if(gen.pool>=0 && gen.pool<kPools && send_store_(gen_store_[static_cast<std::size_t>(gen.pool)],gen.src)) items=gen.items;
-                    else {gen_ok=false;items=pr_last_items_;blend=pr_last_blend_;++pr_store_fail_;}
+                    else {
+                        gen_ok=false;gen_store_failed=true;items=pr_last_items_;blend=pr_last_blend_;++pr_store_fail_;
+                        if(gen_i>=0) {std::lock_guard<std::mutex> g(pr_mutex_);pr_gen_[gen_i].store_failed=true;}
+                    }
                 }
+            }
+            /* v1729 reasons: one primary repeat reason (the lab sums it back to shown_repeat) and co-occurring causes, for the trace. */
+            int repeat_reason=pr_repeat_no_gen;unsigned repeat_mask=0;int row_drop_reason=0;
+            if(!real && !gen_ok) {
+                const bool empty=items.empty();
+                const bool no_real_complete=pkt_waiting || (snap.pkt_due && !pkt_was_ready);
+                const bool no_gen=!snap.gen_for_slot && !snap.gen_wrong_slot;
+                const bool gen_not_finished=gen_waiting;
+                const bool gen_wrong_slot=snap.gen_wrong_slot && !snap.gen_for_slot;
+                const bool no_packet=!snap.pkt_due && !snap.pkt_future;
+                const bool no_real_yet=snap.pkt_future && !snap.pkt_due;
+                if(no_real_complete) repeat_mask|=1u<<pr_cause_no_real_complete;
+                if(no_gen) repeat_mask|=1u<<pr_cause_no_gen;
+                if(gen_not_finished) repeat_mask|=1u<<pr_cause_gen_not_finished;
+                if(gen_wrong_slot) repeat_mask|=1u<<pr_cause_gen_wrong_slot;
+                if(gen_store_failed) repeat_mask|=1u<<pr_cause_gen_store_busy;
+                if(no_packet) repeat_mask|=1u<<pr_cause_no_packet;
+                if(no_real_yet) repeat_mask|=1u<<pr_cause_no_real_yet;
+                if(empty) repeat_reason=pr_repeat_nothing_shown;
+                else if(gen_store_failed) repeat_reason=pr_repeat_gen_store_busy;
+                else if(gen_not_finished) repeat_reason=pr_repeat_gen_not_finished;
+                else if(gen_wrong_slot) repeat_reason=pr_repeat_gen_wrong_slot;
+                else if(no_real_complete) repeat_reason=pr_repeat_no_real_complete;
+                else if(no_real_yet) repeat_reason=pr_repeat_no_real_yet;
+                else if(no_packet) repeat_reason=pr_repeat_no_packet;
+                if(gen_seen) presenter_target_(gen.slot,d);
+                else if(snap.gen_for_slot) presenter_target_(snap.gen_slot,d);
+            } else if(gen_ok) {
+                presenter_target_(gen.slot,d);
             }
             if(real && pr_last_slot_>0 && pkt.display+std::max<std::int64_t>(T,1)<d) ++pr_empty_;   /* an old packet is still a real frame: shown when it is complete */
             const auto now=cpu_time_ns();
@@ -4303,7 +4474,15 @@ public:
                 if(real) {
                     if(pkt_i>=0) {pr_pkt_[pkt_i].busy=false;pr_pkt_[pkt_i].shown=true;}
                     pr_last_shown_id_=pkt.id;
-                    for(auto& o:pr_gen_) if(o.on && !o.shown && o.slot<=d) {if(presenter_gen_late_(o,d,opened)) ++pr_gen_late_dropped_;o.on=false;o.busy=false;++pr_gen_dropped_;}
+                    for(auto& o:pr_gen_) if(o.on && !o.shown && o.slot<=d) {
+                        const bool late=presenter_gen_late_(o,d,opened);
+                        if(late) ++pr_gen_late_dropped_;
+                        const int why=o.store_failed?pr_drop_store_failed:o.slot+T/2<d?pr_drop_slot_ended:late?pr_drop_real_late:pr_drop_real_ready;
+                        presenter_drop_(why);
+                        presenter_target_(o.slot,d);
+                        if(!row_drop_reason) row_drop_reason=why;
+                        o.on=false;o.busy=false;
+                    }
                 } else if(gen_ok) {
                     if(gen_i>=0) {pr_gen_[gen_i].busy=false;pr_gen_[gen_i].shown=true;}
                     pr_last_gen_id_=gen.id;
@@ -4325,6 +4504,8 @@ public:
                     pr_last_items_=items;pr_last_blend_=blend;pr_last_world_=gen.shown_world;pr_last_slot_=shown;pr_last_on_=!items.empty();
                 } else {
                     ++pr_shown_repeat_;
+                    if(repeat_reason>=0 && repeat_reason<pr_repeat_count) ++pr_repeat_reason_[static_cast<std::size_t>(repeat_reason)];
+                    for(int i=0;i<pr_cause_count;++i) if(repeat_mask&(1u<<i)) ++pr_repeat_cause_[static_cast<std::size_t>(i)];
                     if(observe_shown && pr_last_on_) observe_shown(shown,pr_last_world_,true);
                 }
                 fail_run=0;
@@ -4335,6 +4516,32 @@ public:
                 if(real) {if(pkt_i>=0) {pr_pkt_[pkt_i].busy=false;pr_pkt_[pkt_i].shown=true;}pr_last_shown_id_=pkt.id;}
                 else if(gen_ok) {if(gen_i>=0) {pr_gen_[gen_i].busy=false;pr_gen_[gen_i].shown=true;}pr_last_gen_id_=gen.id;}
             }
+            if(pr_trace_.on()) try {
+                int pkt_state=0;
+                if(pkt_was_ready) pkt_state=1;
+                else if(pkt_waiting) pkt_state=2;
+                else if(snap.pkt_due) pkt_state=4;
+                else if(snap.pkt_future) pkt_state=3;
+                int gen_state=0;
+                if(gen_store_failed) gen_state=3;
+                else if(gen_was_ready) gen_state=1;
+                else if(gen_waiting) gen_state=2;
+                else if(snap.gen_wrong_slot && !snap.gen_for_slot) gen_state=4;
+                else if(snap.gen_for_slot) gen_state=5;
+                const char* choice=real?"real":gen_ok?"gen":items.empty()?"empty":"repeat";
+                const int trace_reason=real?row_drop_reason:gen_ok?0:repeat_reason;
+                const XrTime gen_target=gen_seen?gen.slot:(snap.gen_for_slot?snap.gen_slot:0);
+                const std::int64_t pkt_wait_us=pkt_seen?std::max<std::int64_t>(0,(pkt_ready_ns?pkt_ready_ns:decision_ns)-opened)/1000:0;
+                const std::int64_t gen_wait_us=gen_seen?std::max<std::int64_t>(0,(gen_ready_ns?gen_ready_ns:decision_ns)-opened)/1000:0;
+                const double gpu_ms=sw_gen_gpu_.pass_us.size()?static_cast<double>(sw_gen_gpu_.pass_us.back(0))/1e3:-1.;
+                char row[PresenterTraceWriter::row_len];
+                std::snprintf(row,sizeof row,"%lld,%lld,%lld,%s,%d,%llu,%lld,%d,%lld,%lld,%d,%lld,%lld,%.3f,%.3f,%d",
+                    static_cast<long long>(cpu_time_ns()/1000),static_cast<long long>(opened/1000),static_cast<long long>(d/1000),choice,trace_reason,
+                    static_cast<unsigned long long>(snap.newest_pkt_id),static_cast<long long>(snap.newest_pkt_display/1000),pkt_state,static_cast<long long>(pkt_wait_us),
+                    static_cast<long long>(gen_target/1000),gen_state,static_cast<long long>(gen_wait_us),
+                    static_cast<long long>(ended_at/1000),(ended_at>call_from?static_cast<double>(ended_at-call_from)/1e6:0.),gpu_ms,pacer_.k);
+                pr_trace_.push(cpu_time_ns()/1000,row);
+            } catch(...) {}
             l.lock();
         }
         } catch(...) {
@@ -6325,6 +6532,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     }
     void close() noexcept {
         stop_spacewarp_thread_();  // v1420: before the session and its swapchains go
+        pr_trace_.stop();          /* v1729: the presenter trace's last 60 s go to presenter-trace.csv */
         spacewarp_inline_pending.store(false,std::memory_order_relaxed);if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}  // v1450: no mid point sends into a closing session
         safe_mid::own_device.store(false,std::memory_order_release);  // v1456: the game's device rules again until a new session says otherwise
         PalmSaver::process().flush_for(200); // a fit confirmed just before stop reaches the disk (bounded wait)

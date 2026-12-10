@@ -22,6 +22,7 @@
 #include <atomic>
 #include <map>
 #include <set>
+#include <initializer_list>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -688,6 +689,31 @@ void safe(const Case& k,const Result& r) {
         if(at!=std::string::npos) std::sscanf(std::strchr(r.presenter.c_str()+at,'[')+1,"%lf,%lf",&p50,&p90);
         require(p90>=0 && p90<1.,n+": game Present block p90 < 1 ms ("+std::to_string(p90)+")");
         if(k.hz==90) require(r.real_fps>=43. && r.real_fps<=47.,n+": real fps about 45 ("+std::to_string(r.real_fps)+")");
+        {   /* v1729: every dropped / repeated refresh has exactly one reason in its object (the counters sum back to the totals) */
+            const auto object=[&](const char* key) -> std::string {
+                const std::string pat=std::string("\"")+key+"\":{";
+                const auto at=r.presenter.find(pat);
+                if(at==std::string::npos) return {};
+                int depth=0;std::size_t z=at+pat.size()-1;
+                for(;z<r.presenter.size();++z) {if(r.presenter[z]=='{') ++depth;else if(r.presenter[z]=='}' && --depth==0) {++z;break;}}
+                return r.presenter.substr(at,z-at);
+            };
+            const auto value=[](const std::string& o,const char* key) -> double {
+                const std::string pat=std::string("\"")+key+"\":";
+                const auto at=o.find(pat);if(at==std::string::npos) return -1.;
+                return std::atof(o.c_str()+at+pat.size());
+            };
+            const auto sums=[&](const char* key,std::initializer_list<const char*> names,double total,bool& ok) -> double {
+                const auto o=object(key);ok=!o.empty() && total>=0.;double sum=0.;
+                for(const char* name:names) {const double v=value(o,name);if(v<0) ok=false;else sum+=v;}
+                return sum;
+            };
+            bool dok=false,rok=false;
+            const double dsum=sums("dropped_reasons",{"ring_ready","ring_late","real_ready","real_late","slot_ended","store_failed"},num("dropped"),dok);
+            const double rsum=sums("repeat_reasons",{"nothing_shown","gen_store_busy","gen_not_finished","gen_wrong_slot","no_real_complete","no_real_yet","no_packet","no_gen"},num("shown_repeat"),rok);
+            require(dok && std::llround(dsum)==std::llround(num("dropped")),n+": dropped = sum of dropped reasons ("+std::to_string(dsum)+" vs "+std::to_string(num("dropped"))+")");
+            require(rok && std::llround(rsum)==std::llround(num("shown_repeat")),n+": repeat = sum of repeat reasons ("+std::to_string(rsum)+" vs "+std::to_string(num("shown_repeat"))+")");
+        }
     }
     if(lab_real_warp_check) {
         std::printf("   real-warp check: %llu frames (%llu canted), pose err max %.2e (%llu over 1e-4), delta max %.3f deg (%llu over 0.05), image max %llu (%llu bad, %llu pixels)%c",
