@@ -2891,7 +2891,7 @@ std::int64_t sw_prev_ret_{};
     // v1690 delivery A/B (VR menu row Frame delivery; vr-command.txt: slots variant N):
     // 0 as configured (v1692 default: layer pose = render pose, no replace / late / hole moves), 1 v1689's pose moves, 2 no generated frames (a missing
     // refresh repeats the last real frame), 3 reserved slots off (the pinned pacer). Status "delivery_ab".
-    int delivery_variant{3};std::uint64_t delivery_switches{};   // v1703: D (the pinned pacer) by default: headset v1702 slot mode showed real frames 1-6+ refreshes apart (judder, lag then snap); v1700's liked session was the pinned pacer
+    int delivery_variant{4};   /* v1721: E by default (headset v1720: E + Auto as smooth as VD); only the SteamVR one-thread path (sw_full_) reads it */std::uint64_t delivery_switches{};   // v1703: D (the pinned pacer) by default: headset v1702 slot mode showed real frames 1-6+ refreshes apart (judder, lag then snap); v1700's liked session was the pinned pacer
 bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
     bool slot_gen_on{true};
     // v1690 prediction drift: the head and grips located for a display time, located again one Present later for the SAME display time.

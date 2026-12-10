@@ -71,7 +71,7 @@ class VrSettings {
     unsigned upscaler_generation_{3}; // Actual runtime backend; preferences retain the existing quality modes.
     bool performance_mode_{};
     int renderer_{};          // the Renderer row's selection: 0 native stereo, 1 alternate eye (built-in warp), 2 AFW (vr_preferences.hpp v12)
-    int delivery_{3};   // v1703: D, the pinned pacer
+    int delivery_{4};   /* v1721: E by default */   // v1703: D, the pinned pacer
     int cadence_{};     /* v1719: SteamVR cadence, session only: 0 Auto, 2, 3 (the pinned k) */
     int renderer_applied_{};  // what renders now (and is saved); the selection takes effect only on Apply (A on the row)
     bool renderer_capable_{}; // this session started alternate-capable, so every renderer switches live
