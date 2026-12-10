@@ -2799,6 +2799,8 @@ public:
 std::int64_t sw_prev_ret_{};
     inline static std::int64_t (*lab_gpu_done_ns)()=nullptr;
     inline static std::int64_t (*lab_gpu_ours_done_ns)()=nullptr;   // lab: the GPU-done time of the mod's own tail of this Present (stands in for the second fence mark)   // lab: the GPU-done time of the work queued before this Present (stands in for the fence)
+    inline static std::int64_t (*lab_pr_packet_ns)()=nullptr;   /* lab: delivery F packet's GPU completion (the game's fence) */
+    inline static std::int64_t (*lab_pr_gen_ns)()=nullptr;      /* lab: delivery F generated pass's GPU completion (the own device's pass) */
     std::int64_t sw_call_spent_ns_{};   // Begin/End time of this Present's frame calls (runtime time, not the scene's work: plan item 3)
     std::int64_t gpu_cost_ns_{},gpu_ours_stall_ns_{};std::uint64_t gpu_cost_known_{};   // status: the last GPU-inclusive cost handed to the pacer, how many were known
     bool spacewarp_per_slot{};   // 2026-12-07 (plan item 4): fresh extrapolation per in-between slot at pinned k >= 3 (knob build/spacewarp-per-slot)
@@ -3987,6 +3989,7 @@ public:
         GenStore store{};
         std::uint64_t fence{};
         std::int64_t published_ns{};
+        std::int64_t ready_ns{};   /* lab: the packet's GPU completion time (0: the real fence decides) */
     };
     struct PresenterGenerated {
         bool on{},busy{},shown{},stored{};
@@ -4012,7 +4015,7 @@ public:
     std::atomic<std::uint64_t> pr_cycles_{};
     std::atomic<bool> pr_on_{false},pr_live_{false},pr_fault_{false};
     bool pr_start_pending_{};
-    std::uint64_t pr_packets_{},pr_shown_real_{},pr_shown_generated_{},pr_shown_repeat_{},pr_ring_overwrites_{},pr_pair_bad_{},pr_order_errors_{},pr_begin_fail_{},pr_end_fail_{},pr_wait_fail_{},pr_uncopyable_{},pr_store_fail_{},pr_empty_{},pr_gen_posted_{},pr_gen_skipped_{},pr_gen_failed_{},pr_gen_dropped_{};
+    std::uint64_t pr_packets_{},pr_shown_real_{},pr_shown_generated_{},pr_shown_repeat_{},pr_ring_overwrites_{},pr_pair_bad_{},pr_order_errors_{},pr_begin_fail_{},pr_end_fail_{},pr_wait_fail_{},pr_uncopyable_{},pr_store_fail_{},pr_empty_{},pr_gen_posted_{},pr_gen_skipped_{},pr_gen_failed_{},pr_gen_dropped_{},pr_gen_late_dropped_{};
     slot_schedule::Ring<64> pr_game_block_ns_,pr_age_ns_;
     bool presenter_selected_() const noexcept {
         return delivery_variant==5 && sw_full_ && spacewarp_enabled && !alternate_enabled && !spacewarp_truth && !sl_mode_ && !pr_fault_.load(std::memory_order_relaxed);
@@ -4028,7 +4031,7 @@ public:
          <<",\"packet_age_at_end_ms\":["<<ms50(pr_age_ns_)<<','<<ms90(pr_age_ns_)<<']'
          <<",\"order_errors\":"<<pr_order_errors_<<",\"wait_fail\":"<<pr_wait_fail_<<",\"begin_fail\":"<<pr_begin_fail_<<",\"end_fail\":"<<pr_end_fail_
          <<",\"uncopyable\":"<<pr_uncopyable_<<",\"store_fail\":"<<pr_store_fail_<<",\"empty\":"<<pr_empty_
-         <<",\"generated\":{\"posted\":"<<pr_gen_posted_<<",\"skipped\":"<<pr_gen_skipped_<<",\"failed\":"<<pr_gen_failed_<<",\"dropped\":"<<pr_gen_dropped_<<"}}";
+         <<",\"generated\":{\"posted\":"<<pr_gen_posted_<<",\"skipped\":"<<pr_gen_skipped_<<",\"failed\":"<<pr_gen_failed_<<",\"dropped\":"<<pr_gen_dropped_<<",\"late_dropped\":"<<pr_gen_late_dropped_<<"}}";
         return o.str();
     }
     void presenter_block_(std::int64_t ns) noexcept {if(ns>0) pr_game_block_ns_.add(ns);}
@@ -4080,7 +4083,7 @@ public:
             }
             auto& p=pr_pkt_[q];
             p.id=++pr_pkt_seq_;p.frame=alternate_frame;p.display=end.displayTime;p.rendered=rendered;p.blend=end.environmentBlendMode;
-            p.items=std::move(items);p.src={alternate_frame,alternate_frame};p.published_ns=cpu_time_ns();p.shown=false;p.fence=0;
+            p.items=std::move(items);p.src={alternate_frame,alternate_frame};p.published_ns=cpu_time_ns();p.shown=false;p.fence=0;p.ready_ns=lab_pr_packet_ns?lab_pr_packet_ns():0;
             p.shown_world=presenter_real_world_();
             for(UINT e=0;e<2;++e) {p.depth_ok[e]=stale_depth_frame_[e]==alternate_frame && stale_depth_[e]!=nullptr;p.depth[e]=p.depth_ok[e]?stale_depth_[e].Get():nullptr;}
             if(p.store.game && p.store.on_own && own_device_active_) {
@@ -4103,6 +4106,10 @@ public:
     void presenter_generated_busy_(int i,bool busy) noexcept {
         if(i<0 || i>=kPresenterRing) return;
         try {std::lock_guard<std::mutex> g(pr_mutex_);pr_gen_[i].busy=busy;} catch(...) {}
+    }
+    bool presenter_gen_late_(const PresenterGenerated& o,XrTime d,std::int64_t slot_open) const noexcept {
+        if(o.stored) return !(o.game_v && own_.game_done(o.game_v));   /* not finished now: it would miss its slot */
+        return o.ready>slot_open+(o.slot-d);                          /* the wall time of its slot */
     }
     bool presenter_pick_packet_(XrTime d,PresenterPacket& out,int& idx) noexcept {
         try {
@@ -4134,7 +4141,7 @@ public:
             std::vector<SwQItem> real;
             if(!copy_layers_(end,real) || real.empty()) {++pr_uncopyable_;return;}
             const XrTime period=pacer_.base>0?pacer_.base:frame_.predictedDisplayPeriod;
-            const XrTime display=frame_.predictedDisplayTime;
+            const XrTime display=end.displayTime;
             if(!(period>0) || !(display>0)) {++pr_gen_failed_;return;}
             const int m=sw_pinned_ && !pacer_.variable && pacer_.k>=3?std::min(pacer_.k-1,3):1;
             if(!stores && gen_fmt_!=format_) for(auto& w:gen_w_) w={};
@@ -4145,7 +4152,7 @@ public:
                     std::lock_guard<std::mutex> g(pr_mutex_);
                     for(int k=0;k<kPresenterRing;++k) {const int i=(pr_gen_next_+k)%kPresenterRing;const auto& o=pr_gen_[i];if(!o.busy && (!o.on || o.shown)) {q=i;break;}}
                     if(q<0) q=pr_gen_next_;
-                    auto& o=pr_gen_[q];if(o.on && !o.shown) {o.on=false;++pr_gen_dropped_;}
+                    auto& o=pr_gen_[q];if(o.on && !o.shown) {if(o.stored?!(o.game_v && own_.game_done(o.game_v)):o.ready>cpu_time_ns()) ++pr_gen_late_dropped_;o.on=false;++pr_gen_dropped_;}
                     o.on=false;o.busy=true;pr_gen_next_=(q+1)%kPresenterRing;
                 }
                 if(!stores) {   /* no own device (the lab): the existing generated pool chain, released as it is drawn */
@@ -4160,7 +4167,7 @@ public:
                     g.views=sw_extra_views_[static_cast<std::size_t>(j)];g.shown_world=sw_extra_shown_[static_cast<std::size_t>(j)];
                     g.items=real;for(auto& it:g.items) if(it.kind==0) it.views=g.views;
                     g.stored=stores;g.pool=q;
-                    if(stores) g.game_v=own_.mark_game();else g.ready=cpu_time_ns();
+                    if(stores) g.game_v=own_.mark_game();else g.ready=lab_pr_gen_ns?lab_pr_gen_ns():cpu_time_ns();
                     ok=true;
                 }
                 if(!ok) {presenter_generated_busy_(q,false);++pr_gen_failed_;continue;}
@@ -4239,20 +4246,31 @@ public:
             if(XR_FAILED(b)) {++pr_begin_fail_;if(b==XR_ERROR_CALL_ORDER_INVALID) ++pr_order_errors_;if(++fail_run>=3) {pr_fault_.store(true);pr_on_.store(false);}l.lock();continue;}
             fail_run=0;
             const XrTime d=f.predictedDisplayTime;const XrTime T=f.predictedDisplayPeriod>0?f.predictedDisplayPeriod:(pacer_.base>0?pacer_.base:11'111'111);
-            PresenterPacket pkt;int pkt_i=-1;bool pkt_ok=false;const auto cutoff=opened+std::max<std::int64_t>(T/4,200'000);
-            for(;;) {
-                if(presenter_pick_packet_(d,pkt,pkt_i)) {
-                    if(!pkt.fence || own_.game_done(pkt.fence)) {pkt_ok=true;break;}
-                    presenter_packet_busy_(pkt_i,false);
-                }
-                if(cpu_time_ns()>=cutoff) break;
-                nap_(200'000);
-            }
+            /* v1728: the real packet and the generated pass are waited for up to the safe End deadline (0.8 T after the wait
+               returned), as delivery E's slot loop waits for its pending frame. Both are polled; a complete packet wins. */
+            const auto deadline=opened+std::max<std::int64_t>(T*4/5,200'000);
+            PresenterPacket pkt;int pkt_i=-1;bool pkt_ok=false;
             PresenterGenerated gen;int gen_i=-1;bool gen_ok=false;
-            if(!pkt_ok && presenter_pick_generated_(d,T,gen,gen_i)) {
-                const bool ready=gen.stored?(gen.game_v && own_.game_done(gen.game_v)):gen.ready<=cpu_time_ns();
-                if(ready) gen_ok=true;else presenter_generated_busy_(gen_i,false);
+            for(;;) {
+                bool pending=false;
+                if(!pkt_ok && presenter_pick_packet_(d,pkt,pkt_i)) {
+                    const bool ready=pkt.ready_ns?cpu_time_ns()>=pkt.ready_ns:(!pkt.fence || own_.game_done(pkt.fence));
+                    if(ready) pkt_ok=true;else {presenter_packet_busy_(pkt_i,false);pending=true;}
+                }
+                if(!gen_ok && presenter_pick_generated_(d,T,gen,gen_i)) {
+                    const bool ready=gen.stored?(gen.game_v && own_.game_done(gen.game_v)):gen.ready<=cpu_time_ns();
+                    if(ready) gen_ok=true;else presenter_generated_busy_(gen_i,false);
+                }
+                if(pkt_ok) {
+                    /* a packet for an earlier slot than a ready generated frame for this one is older content */
+                    if(!gen_ok || pkt.display+T/2>=d) break;
+                    presenter_packet_busy_(pkt_i,false);pkt_i=-1;pkt_ok=false;break;
+                }
+                if(gen_ok && !pending) break;   /* nothing real is on its way: the finished generated frame goes now */
+                const auto now=cpu_time_ns();if(now>=deadline) break;
+                nap_(std::min<std::int64_t>(200'000,deadline-now));
             }
+            if(pkt_ok && gen_ok) {presenter_generated_busy_(gen_i,false);gen=PresenterGenerated{};gen_i=-1;gen_ok=false;}
             std::vector<SwQItem> items;XrEnvironmentBlendMode blend=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;bool real=false;
             if(pkt_ok) {items=pkt.items;blend=pkt.blend;real=true;}
             else if(gen_ok) {items=gen.items;blend=gen.blend;}
@@ -4285,10 +4303,11 @@ public:
                 if(real) {
                     if(pkt_i>=0) {pr_pkt_[pkt_i].busy=false;pr_pkt_[pkt_i].shown=true;}
                     pr_last_shown_id_=pkt.id;
-                    for(auto& o:pr_gen_) if(o.on && !o.shown && o.slot<=d) {o.on=false;o.busy=false;++pr_gen_dropped_;}
+                    for(auto& o:pr_gen_) if(o.on && !o.shown && o.slot<=d) {if(presenter_gen_late_(o,d,opened)) ++pr_gen_late_dropped_;o.on=false;o.busy=false;++pr_gen_dropped_;}
                 } else if(gen_ok) {
                     if(gen_i>=0) {pr_gen_[gen_i].busy=false;pr_gen_[gen_i].shown=true;}
                     pr_last_gen_id_=gen.id;
+                    for(auto& p:pr_pkt_) if(p.on && !p.shown && p.display<=d) p.on=false;   /* a generated frame newer than a late packet: the packet is never shown */
                 }
             }
             if(ok) {
