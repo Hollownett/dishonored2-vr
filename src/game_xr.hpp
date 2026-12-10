@@ -4226,7 +4226,7 @@ public:
         try {
             std::lock_guard<std::mutex> g(pr_mutex_);
             int best=-1;
-            for(int i=0;i<kPresenterRing;++i) {const auto& p=pr_gen_[i];if(p.on && !p.shown && !p.busy && p.id>pr_last_gen_id_ && p.slot<=d && p.slot+T/2>=d && p.slot>pr_last_slot_) {if(best<0 || p.id>pr_gen_[best].id) best=i;}}
+            for(int i=0;i<kPresenterRing;++i) {const auto& p=pr_gen_[i];if(p.on && !p.shown && !p.busy && p.id>pr_last_gen_id_ && p.slot<=d+kPresenterDisplaySlack && p.slot+T/2>=d && p.slot>pr_last_slot_) {if(best<0 || p.id>pr_gen_[best].id) best=i;}}
             if(best<0) return false;
             auto& p=pr_gen_[best];p.busy=true;out=p;idx=best;return true;
         } catch(...) {return false;}
@@ -4301,7 +4301,7 @@ public:
                 if(p.on && !p.shown && p.id>s.newest_pkt_id) {s.newest_pkt_id=p.id;s.newest_pkt_display=p.display;}
                 if(p.on && !p.shown) {if(p.display<=d+kPresenterDisplaySlack) s.pkt_due=true;else s.pkt_future=true;}
             }
-            for(const auto& o:pr_gen_) if(o.on && !o.shown && o.slot>0 && o.slot<=d) {
+            for(const auto& o:pr_gen_) if(o.on && !o.shown && o.slot>0 && o.slot<=d+kPresenterDisplaySlack) {
                 if(o.slot+T/2>=d) {s.gen_for_slot=true;if(o.slot>s.gen_slot) s.gen_slot=o.slot;}
                 else s.gen_wrong_slot=true;
             }
@@ -4475,7 +4475,7 @@ public:
                 if(real) {
                     if(pkt_i>=0) {pr_pkt_[pkt_i].busy=false;pr_pkt_[pkt_i].shown=true;}
                     pr_last_shown_id_=pkt.id;
-                    for(auto& o:pr_gen_) if(o.on && !o.shown && o.slot<=d) {
+                    for(auto& o:pr_gen_) if(o.on && !o.shown && o.slot<=d+kPresenterDisplaySlack) {
                         const bool late=presenter_gen_late_(o,d,opened);
                         if(late) ++pr_gen_late_dropped_;
                         const int why=o.store_failed?pr_drop_store_failed:o.slot+T/2<d?pr_drop_slot_ended:late?pr_drop_real_late:pr_drop_real_ready;
