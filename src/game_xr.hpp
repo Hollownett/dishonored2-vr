@@ -4108,6 +4108,26 @@ public:
     slot_schedule::Ring<64> pr_pub_gap_ns_;std::int64_t pr_last_pub_ns_{};XrTime pr_last_content_{};
     std::uint64_t pr_stale_real_{},pr_gen_budget_skip_{},pr_content_backwards_{},pr_gen_two_pass_{};
     int pr_gen_slots_{};   /* G: the forecast display step (periods) to the next real packet, for the generated content share */
+    /* v1733 G: the game's GPU and the compositor's share. The free-running game waits for the previously published packet's
+       fence (one game frame in flight), and a GPU-busy governor stretches its frame interval so the game plus our passes sit
+       near 80 % of wall time, leaving the compositor its 1.5 ms every refresh. The governor reads the same (game GPU, pass GPU)
+       measurements the generation budget uses; a throttled Wait (SteamVR reports half rate) lowers the target to 70 %. */
+    static constexpr int kPresenterHeadroomPct=80,kPresenterThrottlePct=70;
+    /* ponytail: one knob-free constant, not a setting: 80 % for the game's frames and our passes leaves the compositor and
+       Steam Link's encoder room; 85 % starts the sleep so the governor does not chase every 1 % fluctuation. */
+    static constexpr double kPresenterGpuBusyLimitPct=85.;
+    /* ponytail: the pass budget is 82 %, not the 80 % target: the busy measurement is a 0.5 s window and the game's own
+       frame interval varies, so a few points under the 85 % sleep trigger keep a window from reading throttled on a
+       harmless burst. The governor's sleep still pulls a game that saturates the GPU back to 80 %. */
+    static constexpr double kPresenterGenBudgetPct=82.;
+    std::atomic<int> pr_headroom_pct_{kPresenterHeadroomPct};
+    slot_schedule::Ring<64> pr_game_gpu_wait_ns_,pr_headroom_sleep_ns_,pr_wait_gap_ns_;
+    std::uint64_t pr_game_wait_timeouts_{},pr_prev_pkt_fence_{};std::int64_t pr_prev_pkt_ready_{};
+    double pr_gpu_busy_pct_{},pr_gpu_tokens_{};std::int64_t pr_token_t_{};
+    std::uint64_t pr_passes_total_{},pr_busy_pkts0_{},pr_busy_passes0_{};std::int64_t pr_busy_t0_{};
+    std::int64_t pr_throttled_ns_{},pr_last_throttle_ns_{},pr_last_wait_ns_{},pr_first_wait_ns_{},pr_last_wait_seen_ns_{};
+    std::uint64_t pr_wait_hist_n_{};std::array<std::pair<std::int64_t,std::int64_t>,64> pr_wait_hist_{};
+    inline static bool lab_pr_legacy_g{};   /* lab: replay v1732's G (p90 forecast, no GPU fence wait, no headroom governor) */
     /* v1729: every generated frame the presenter drops gets exactly one final reason (the two drop sites), and every repeat one primary
        reason plus co-occurring causes; the lab sums each reason object back to its total. */
     enum PrDropReason {pr_drop_ring_ready=0,pr_drop_ring_late,pr_drop_real_ready,pr_drop_real_late,pr_drop_slot_ended,pr_drop_store_failed,pr_drop_count};
@@ -4141,6 +4161,11 @@ public:
          <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_
          <<",\"gen_two_pass\":"<<pr_gen_two_pass_<<",\"content_backwards\":"<<pr_content_backwards_
          <<",\"pinned_k\":"<<(g?0:pacer_.k)<<",\"packets_published\":"<<pr_packets_
+         <<",\"refresh_fps\":"<<(pr_last_wait_seen_ns_>pr_first_wait_ns_?static_cast<double>(pr_cycles_.load(std::memory_order_relaxed)-1)*1e9/static_cast<double>(pr_last_wait_seen_ns_-pr_first_wait_ns_):0.)
+         <<",\"gpu_busy_pct\":"<<pr_gpu_busy_pct_<<",\"headroom_pct\":"<<pr_headroom_pct_.load(std::memory_order_relaxed)
+         <<",\"throttled_ms\":"<<static_cast<double>(pr_throttled_ns_)/1e6
+         <<",\"game_gpu_wait_ms\":["<<ms50(pr_game_gpu_wait_ns_)<<','<<ms90(pr_game_gpu_wait_ns_)<<']'
+         <<",\"headroom_sleep_ms\":["<<ms50(pr_headroom_sleep_ns_)<<','<<ms90(pr_headroom_sleep_ns_)<<']'
          <<",\"shown_real\":"<<pr_shown_real_<<",\"shown_generated\":"<<pr_shown_generated_<<",\"shown_repeat\":"<<pr_shown_repeat_
          <<",\"ring_overwrites\":"<<pr_ring_overwrites_<<",\"pair_check\":"<<pr_pair_bad_
          <<",\"game_present_block_ms\":["<<ms50(pr_game_block_ns_)<<','<<ms90(pr_game_block_ns_)<<']'
@@ -4219,6 +4244,66 @@ public:
             {{{cam.basis[0].x,cam.basis[0].y,cam.basis[0].z},{cam.basis[1].x,cam.basis[1].y,cam.basis[1].z},{cam.basis[2].x,cam.basis[2].y,cam.basis[2].z}}});
         return S*sw_from_pose(rendered_views_[0].pose).inverse();
     }
+    /* The GPU cost per game frame and per generated pass, from the same measurements the pinned pacer resolves (cost_parts'
+       game_gpu / gen_pass_gpu). -1: not known yet (the first frames); the governor then leaves the frame alone and the
+       budget posts at most one pass per packet so the meters start without a burst. */
+    void presenter_gpu_cost_(std::int64_t& game_us,std::int64_t& pass_us) const noexcept {
+        game_us=lab_pr_game_gpu_us?lab_pr_game_gpu_us():(gm_game_us_.size()>=8?gm_game_us_.pct(50):-1);
+        if(lab_pr_pass_gpu_us) pass_us=lab_pr_pass_gpu_us();
+        else if(sw_gen_gpu_.pass_us.size()>=8) pass_us=sw_gen_gpu_.pass_us.pct(50);
+        else pass_us=gm_pass_us_.size()>=8?gm_pass_us_.pct(50):-1;
+    }
+    /* G one frame in flight: after this packet is published, wait for the previously published packet's game GPU fence. The
+       packets' copies are queued on the game's own context, so when the previous fence has passed only this frame is still
+       queued: the runtime's compositor finds the GPU free sooner. The packet's fence is own_.game_done; without an own device
+       (the lab) the modelled GPU completion time in ready_ns stands in. */
+    void presenter_wait_prev_packet_(const PresenterPacket& p) noexcept {
+        try {
+            std::uint64_t fence=0;std::int64_t ready=0;
+            {std::lock_guard<std::mutex> l(pr_mutex_);fence=pr_prev_pkt_fence_;ready=pr_prev_pkt_ready_;pr_prev_pkt_fence_=p.fence;pr_prev_pkt_ready_=p.ready_ns;}
+            if(!fence && !ready) return;
+            const auto from=cpu_time_ns();const auto deadline=from+100'000'000;
+            auto done=[&] {return ready?cpu_time_ns()>=ready:(fence && own_.game_done(fence));};
+            while(pr_on_.load(std::memory_order_relaxed) && !done() && cpu_time_ns()<deadline) SwitchToThread();
+            pr_game_gpu_wait_ns_.add(cpu_time_ns()-from);
+            if(!done()) ++pr_game_wait_timeouts_;
+        } catch(...) {}
+    }
+    /* G: the governor's input once per published packet: the GPU work per second actually queued (game frames and every pass
+       posted, dropped ones included) over a 0.5 s window. A pass-per-packet EMA was too bursty to steer the governor. */
+    void presenter_note_publish_() noexcept {
+        try {
+            std::int64_t game_us=-1,pass_us=-1;presenter_gpu_cost_(game_us,pass_us);
+            if(game_us<0 || pass_us<0) return;
+            const auto now=cpu_time_ns();
+            if(!pr_busy_t0_) {pr_busy_t0_=now;pr_busy_pkts0_=pr_packets_;pr_busy_passes0_=pr_passes_total_;return;}
+            const auto dt=now-pr_busy_t0_;if(dt<500'000'000) return;
+            const double real_rate=static_cast<double>(pr_packets_-pr_busy_pkts0_)*1e9/static_cast<double>(dt);
+            const double pass_rate=static_cast<double>(pr_passes_total_-pr_busy_passes0_)*1e9/static_cast<double>(dt);
+            pr_gpu_busy_pct_=100.*(static_cast<double>(game_us)*real_rate+static_cast<double>(pass_us)*pass_rate)/1e6;
+            pr_busy_t0_=now;pr_busy_pkts0_=pr_packets_;pr_busy_passes0_=pr_passes_total_;
+        } catch(...) {}
+    }
+    /* G's only pacing: while the game plus our passes are over 85 % of wall time, the game waits before its next frame for
+       the interval that brings that work to the headroom target (80 %, or 70 % while the runtime throttles): the measured
+       interval is stretched by busy/target. The sleep is added after this Present, so a frame that is already slower is not
+       stretched twice. */
+    void presenter_headroom_pace_() noexcept {
+        if(!pr_free_run_() || lab_pr_legacy_g) return;
+        try {
+            if(pr_gpu_busy_pct_<=kPresenterGpuBusyLimitPct) return;
+            std::int64_t gap=pr_period_.load(std::memory_order_relaxed);
+            {std::lock_guard<std::mutex> l(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) gap=pr_pub_gap_ns_.pct(50);}
+            if(gap<=0) return;
+            const int pct=std::max(1,pr_headroom_pct_.load(std::memory_order_relaxed));
+            /* The interval at which the same work is the target share: busy % now, target % -> stretch by busy/target. The
+               sleep goes in now (end of the Present), so the next frame's own work lands on top of it. */
+            const auto target_ns=static_cast<std::int64_t>(static_cast<double>(gap)*pr_gpu_busy_pct_/static_cast<double>(pct));
+            const auto sleep_ns=target_ns-gap;
+            if(sleep_ns>0) {const auto from=cpu_time_ns();sleep_until_(from+sleep_ns);pr_headroom_sleep_ns_.add(cpu_time_ns()-from);
+                if(std::getenv("LAB_G_TRACE")) std::printf("   headroom busy %.1f %% sleep %.2f ms target gap %.2f%c",pr_gpu_busy_pct_,static_cast<double>(cpu_time_ns()-from)/1e6,static_cast<double>(target_ns)/1e6,10);}
+        } catch(...) {}
+    }
     bool presenter_publish_(const XrFrameEndInfo& end,XrTime rendered,std::int64_t& blocked_ns) noexcept {
         const auto from=cpu_time_ns();blocked_ns=0;
         try {
@@ -4252,6 +4337,11 @@ public:
              pr_last_pub_ns_=p.published_ns;
              p.on=true;p.busy=false;++pr_packets_;}
             blocked_ns=cpu_time_ns()-from;
+            if(std::getenv("LAB_G_TRACE")) std::printf("   pkt pub %.6f disp %.6f%c",static_cast<double>(p.published_ns)*1e-9,static_cast<double>(p.display)*1e-9,10);
+            if(pr_free_run_()) {
+                if(!lab_pr_legacy_g) presenter_wait_prev_packet_(p);
+                presenter_note_publish_();
+            }
             return true;
         } catch(...) {blocked_ns=cpu_time_ns()-from;return false;}
     }
@@ -4303,44 +4393,80 @@ public:
             if(!(period>0) || !(display>0)) {++pr_gen_failed_;return;}
             int m=sw_pinned_ && !pacer_.variable && pacer_.k>=3?std::min(pacer_.k-1,3):1;
             if(pr_free_run_()) {
-                /* G (v1732): one pass for the slot right after this packet, when the forecast says the next packet is not due by
-                   that slot. The next packet's target is the game's own rule: the first refresh boundary at or after its forecast
-                   publish (last publish + one game interval) plus its forecast lead (one more interval). A slot is a gap when that
-                   target is after the slot; the 2 ms display slack covers display-grid rounding. The p90 publish interval forecasts
-                   the second slot; it gets a pass only when the GPU budget admits two passes per game interval. */
-                std::int64_t gap=period,gap90=period,last_pub=0;XrTime ref=pr_display_.load(std::memory_order_relaxed);
-                const std::int64_t ref_wall=pr_display_wall_.load(std::memory_order_relaxed);
+                /* G (v1733): after this packet with display D, every refresh boundary D+T, D+2T, ... earlier than the forecast
+                   next real's target needs a pass. The next real's target is the game's own rule: its publish (last publish +
+                   one game interval) plus its lead (one more interval), rounded up to the first refresh boundary on the display
+                   grid, with the interval the p50 of the recent publishes (v1732 used p90 here, which over-predicted gaps, and
+                   with the pass cost unmeasured every prediction was posted). Passes are admitted by a token bucket at the
+                   pass budget (82 % of wall, 70 % while throttled): (budget x wall - game GPU) / pass GPU tokens a second.
+                   A real that lands early drops the pass (the preempt); a miss costs a pass, never a repeat. The content
+                   share still splits one game interval over the gap slots. */
+                std::int64_t gap=period,gap90=period,last_pub=0;
                 {std::lock_guard<std::mutex> lock(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) {gap=pr_pub_gap_ns_.pct(50);gap90=pr_pub_gap_ns_.pct(90);}last_pub=pr_last_pub_ns_;}
                 if(gap<=0) gap=period;
                 if(gap90<gap) gap90=gap;
                 const std::int64_t base=last_pub>0?last_pub:cpu_time_ns();
-                const auto forecast_display=[&](std::int64_t at) -> XrTime {
+                /* The forecast's wall time (last publish + two intervals) is converted to the display grid through the
+                   presenter's last Wait (its display time and wall time); the gap slots are the packet's own boundaries
+                   D+T, D+2T, ... (same grid). Mixing the steady clock with the runtime's display time would put the target
+                   far in the future and ask for three passes every packet. */
+                const XrTime ref=pr_display_.load(std::memory_order_relaxed);
+                const std::int64_t ref_wall=pr_display_wall_.load(std::memory_order_relaxed);
+                const auto target_of=[&](std::int64_t at) -> XrTime {
                     if(ref>0 && ref_wall>0) {const auto steps=std::max<std::int64_t>(1,(at-ref_wall+period-1)/period);return ref+steps*period;}
-                    return at+period;};
-                /* The next real is due by the slot when even its latest forecast target (p90 publish interval) is that slot: no
-                   pass (the real shows). A later target leaves a gap: post the pass and let the preempt drop it if the real does
-                   land early. A miss costs a pass, never a repeat. */
-                const XrTime next_display=forecast_display(base+2*gap90);
-                const XrTime slot1=display+period;
-                if(next_display<=slot1) {presenter_note_play_(display);return;}
-                std::int64_t game_us=gm_game_us_.size()>=8?gm_game_us_.pct(50):-1;
-                std::int64_t pass_us=gm_pass_us_.size()>=8?gm_pass_us_.pct(50):-1;
-                if(lab_pr_game_gpu_us) game_us=lab_pr_game_gpu_us();
-                if(lab_pr_pass_gpu_us) pass_us=lab_pr_pass_gpu_us();
-                const std::int64_t interval_us=gap/1000;
-                if(game_us>=0 && pass_us>=0 && game_us+pass_us>interval_us) {++pr_gen_budget_skip_;presenter_note_play_(display);return;}   /* generation never slows the game */
-                const bool two_budget=game_us>=0 && pass_us>=0 && game_us+2*pass_us<=interval_us;
-                const XrTime slot2=display+2*period;
-                /* Two consecutive gap slots: the p90 publish interval says the next real may land after the second slot. A pass
-                   posted for it is dropped by the preempt if that real does land; the two-pass budget limits the speculation. */
-                const XrTime next_display_second=forecast_display(base+2*gap90);
-                m=(two_budget && next_display_second>slot2)?2:1;
-                if(m==2) ++pr_gen_two_pass_;
-                /* The gap slots split one game interval of content before the forecast next real (the p50 target): slot j of N
-                   takes j/(N+1) of the newest real step, so a generated frame is always between the two reals and the next real
-                   still advances even when its own step is a tick shorter. */
-                const XrTime next_display_p50=forecast_display(base+2*gap);
-                pr_gen_slots_=std::clamp<int>(static_cast<int>((next_display_p50-display+period/2)/period),2,4);
+                    return display+period;};
+                std::int64_t game_us=-1,pass_us=-1;presenter_gpu_cost_(game_us,pass_us);
+                if(lab_pr_legacy_g) {   /* the lab's v1732 replay: p90 forecast, two-pass guess, measured budget only */
+                    const auto forecast_display=[&](std::int64_t at) -> XrTime {
+                        if(ref>0 && ref_wall>0) {const auto steps=std::max<std::int64_t>(1,(at-ref_wall+period-1)/period);return ref+steps*period;}
+                        return at+period;};
+                    const XrTime next_display=forecast_display(base+2*gap90);
+                    const XrTime slot1=display+period;
+                    if(next_display<=slot1) {presenter_note_play_(display);return;}
+                    const std::int64_t interval_us=gap/1000;
+                    if(game_us>=0 && pass_us>=0 && game_us+pass_us>interval_us) {++pr_gen_budget_skip_;presenter_note_play_(display);return;}
+                    const bool two_budget=game_us>=0 && pass_us>=0 && game_us+2*pass_us<=interval_us;
+                    const XrTime slot2=display+2*period;
+                    m=(two_budget && next_display>slot2)?2:1;
+                    if(m==2) ++pr_gen_two_pass_;
+                    const XrTime next_display_p50=forecast_display(base+2*gap);
+                    pr_gen_slots_=std::clamp<int>(static_cast<int>((next_display_p50-display+period/2)/period),2,4);
+                } else {
+                    const XrTime next_target=target_of(base+2*gap);
+                    /* The p90 publish interval is the late signal v1732 used for its whole forecast: as a hedge only, a
+                       p90 target past the p50 one says the next real can slip beyond the boundary the p50 forecast expects.
+                       Hedging only then keeps the spare tokens for the late packets instead of spending them on every slot. */
+                    const XrTime p90_target=target_of(base+2*gap90);
+                    int need=0;for(int j=1;j<=3;++j) if(display+static_cast<XrTime>(j)*period<next_target) ++need;
+                    const bool hedge=p90_target>next_target && next_target>display && next_target<=display+3*static_cast<XrTime>(period);
+                    pr_gen_slots_=std::clamp<int>(static_cast<int>((next_target-display+period/2)/period),2,4);
+                    m=0;
+                    if(game_us>=0 && pass_us>0) {
+                        /* A token bucket at the pass budget (82 % of wall - the game GPU) / pass GPU, refilled by wall
+                           time: the publish interval itself jitters +/-2 ms, so a per-interval credit would go negative
+                           on a short interval and skip the very gap that followed it. Definite gaps (before the p50
+                           target) are paid first; the hedge at the target takes a spare token only after them, so it
+                           never starves a gap. */
+                        const int pct=std::max(1,pr_headroom_pct_.load(std::memory_order_relaxed));
+                        /* While the runtime throttles, the target itself (70 %) is the ceiling: no speculation. Otherwise
+                           the hedge may spend up to the pass budget, and the governor's sleep handles the rest. */
+                        const double budget_pct=pct<=kPresenterThrottlePct?static_cast<double>(pct):kPresenterGenBudgetPct;
+                        const auto now=cpu_time_ns();
+                        const double per_s=std::max(0.,budget_pct/100.*1e6-static_cast<double>(game_us)*1e9/static_cast<double>(gap))/static_cast<double>(pass_us);
+                        if(!pr_token_t_) {pr_token_t_=now;pr_gpu_tokens_=1.;}
+                        pr_gpu_tokens_=std::min(4.,pr_gpu_tokens_+per_s*static_cast<double>(now-pr_token_t_)*1e-9);pr_token_t_=now;   /* the cap holds a two-packet reserve; a packet still spends at most need+hedge */
+                        for(int j=0;j<need;++j) {
+                            if(pr_gpu_tokens_<1.) {++pr_gen_budget_skip_;break;}
+                            pr_gpu_tokens_-=1.;++m;
+                        }
+                        if(m==need && hedge && pr_gpu_tokens_>=2.) {pr_gpu_tokens_-=1.;++m;}
+                    } else m=std::min(need,1);   /* cost not measured yet: one pass per packet tops, so the meters start without a burst */
+                    if(m>1) ++pr_gen_two_pass_;
+                    if(std::getenv("LAB_G_TRACE")) std::printf("   gen gap %.2f need %d hedge %d m %d tokens %.2f game %.0f pass %.0f d %.4f base %.4f target %.4f per %.2f ref %.4f rw %.4f%c",
+                        static_cast<double>(gap)/1e6,need,hedge?1:0,m,pr_gpu_tokens_,static_cast<double>(game_us),static_cast<double>(pass_us),static_cast<double>(display)*1e-9,
+                        static_cast<double>(base)*1e-9,static_cast<double>(next_target)*1e-9,static_cast<double>(period)/1e6,static_cast<double>(ref)*1e-9,static_cast<double>(ref_wall)*1e-9,10);
+                    if(m==0) {presenter_note_play_(display);return;}
+                }
             }
             if(!stores && gen_fmt_!=format_) for(auto& w:gen_w_) w={};
             const auto play=sw_play_;const auto off=sw_hand_off_;
@@ -4380,6 +4506,7 @@ public:
                 {
                     std::lock_guard<std::mutex> g2(pr_mutex_);g.busy=false;pr_gen_[q]=g;++pr_gen_posted_;
                 }
+                ++pr_passes_total_;       /* the GPU-work window's pass count */
             }
             pr_gen_slots_=0;
         } catch(...) {pr_gen_slots_=0;sw_slot_pool_=-1;if(q>=0) presenter_generated_busy_(q,false);++pr_gen_failed_;}
@@ -4429,6 +4556,7 @@ public:
         std::lock_guard<std::mutex> g(pr_mutex_);
         for(auto& p:pr_pkt_) {p.on=false;p.busy=false;p.shown=false;}
         for(auto& p:pr_gen_) {p.on=false;p.busy=false;p.shown=false;}
+        pr_prev_pkt_fence_=0;pr_prev_pkt_ready_=0;
         pr_seed_ok_.store(false);pr_seed_items_.clear();
     }
     XrResult presenter_end_frame_(XrTime& d,std::vector<SwQItem>& items,XrEnvironmentBlendMode blend,std::int64_t wait_ret,int kind) noexcept {
@@ -4460,6 +4588,10 @@ public:
             if(pr_seed_ok_.exchange(false)) {pr_last_items_=pr_seed_items_;pr_last_blend_=pr_seed_blend_;pr_last_on_=!pr_last_items_.empty();}
             pr_last_slot_=0;pr_last_shown_id_=0;pr_last_gen_id_=0;pr_last_world_=SwRigid{};
             pr_last_content_=0;pr_pub_gap_ns_.clear();pr_last_pub_ns_=0;
+            pr_prev_pkt_fence_=0;pr_prev_pkt_ready_=0;pr_gpu_busy_pct_=0;pr_gpu_tokens_=0;pr_token_t_=0;
+            pr_passes_total_=0;pr_busy_pkts0_=0;pr_busy_passes0_=0;pr_busy_t0_=0;
+            pr_headroom_pct_.store(kPresenterHeadroomPct);pr_game_gpu_wait_ns_.clear();pr_headroom_sleep_ns_.clear();
+            pr_wait_gap_ns_.clear();pr_throttled_ns_=0;pr_last_throttle_ns_=0;pr_last_wait_ns_=0;pr_first_wait_ns_=0;pr_last_wait_seen_ns_=0;pr_wait_hist_n_=0;
         }
         if(spacewarp_trace && !afw_capture_dir.empty()) pr_trace_.start(afw_capture_dir+L"\\presenter-trace.csv");
         std::int64_t last_end=0;unsigned fail_run=0;
@@ -4477,6 +4609,20 @@ public:
             if(XR_FAILED(b)) {++pr_begin_fail_;if(b==XR_ERROR_CALL_ORDER_INVALID) ++pr_order_errors_;if(++fail_run>=3) {pr_fault_.store(true);pr_on_.store(false);}l.lock();continue;}
             fail_run=0;
             const XrTime d=f.predictedDisplayTime;const XrTime T=f.predictedDisplayPeriod>0?f.predictedDisplayPeriod:(pacer_.base>0?pacer_.base:11'111'111);
+            /* v1733: the runtime throttles the app by stretching its Wait (SteamVR: 1/2 then 1/3 of the refresh). Detect it as
+               the p50 of the Wait-to-Wait intervals over the last 0.5 s above 1.5 T; count the time it persists and lower the
+               GPU headroom target to 70 % until 2 s pass without it. */
+            if(pr_last_wait_ns_>0) {
+                const auto gap=opened-pr_last_wait_ns_;pr_wait_gap_ns_.add(gap);
+                pr_wait_hist_[static_cast<std::size_t>(pr_wait_hist_n_++%pr_wait_hist_.size())]={opened,gap};
+                std::array<std::int64_t,64> recent{};std::size_t rn=0;
+                const auto valid=static_cast<std::size_t>(std::min<std::uint64_t>(pr_wait_hist_n_,pr_wait_hist_.size()));
+                for(std::size_t i=0;i<valid;++i) {const auto& e=pr_wait_hist_[i];if(e.first>0 && opened-e.first<=500'000'000) recent[rn++]=e.second;}
+                if(rn) {std::nth_element(recent.begin(),recent.begin()+static_cast<std::ptrdiff_t>(rn/2),recent.begin()+static_cast<std::ptrdiff_t>(rn));
+                    if(recent[rn/2]>static_cast<std::int64_t>(1.5*static_cast<double>(T))) {pr_headroom_pct_.store(kPresenterThrottlePct);pr_last_throttle_ns_=opened;pr_throttled_ns_+=gap;}
+                    else if(pr_headroom_pct_.load(std::memory_order_relaxed)!=kPresenterHeadroomPct && opened-pr_last_throttle_ns_>=2'000'000'000) pr_headroom_pct_.store(kPresenterHeadroomPct);}
+            } else pr_first_wait_ns_=opened;
+            pr_last_wait_ns_=opened;pr_last_wait_seen_ns_=opened;
             /* v1728: the real packet and the generated pass are waited for up to the safe End deadline (0.8 T after the wait
                returned), as delivery E's slot loop waits for its pending frame. Both are polled; a complete packet wins. */
             const auto deadline=opened+std::max<std::int64_t>(T*4/5,200'000);
@@ -6760,7 +6906,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             {const auto us=static_cast<std::uint64_t>((cpu_time_ns()-gate_start)/1000);++spacewarp_fence_waits;spacewarp_fence_us_sum+=us;spacewarp_fence_us_max=std::max(spacewarp_fence_us_max,us);}
         }
         timing={};timing.start_ns=cpu_time_ns();++present_count_;
-        if(sw_pinned_ && context_) {   // plan "k=1": stamp this Present's GPU work (see GpuDoneClock)
+        /* G runs unpinned but its governor reads the same game GPU and pass measurements, so the same marks are kept. */
+        if((sw_pinned_ || pr_free_run_()) && context_) {   /* plan "k=1": stamp this Present's GPU work (see GpuDoneClock) */
             auto& m=gpu_marks_[present_count_%gpu_marks_.size()];m={present_count_,0,0,timing.start_ns,sw_prev_ret_,0,sw_call_spent_ns_,0,0};   // calls: the runtime's Begin/End time since that slot, left out as from the work
             if(lab_gpu_done_ns) m.lab_done=lab_gpu_done_ns();
             else {if(!gpu_clock_) gpu_clock_=std::make_unique<GpuDoneClock>(context_.Get());m.value=gpu_clock_->mark();}
@@ -6966,7 +7113,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 gpu_ours_stall_ns_=ours_done>ours_end && ours_end>0?ours_done-ours_end:0;
                 pacer_.pin_gpu_cost=gpu_cost_ns_=pacer_.pin_gpu_cost_of(m.prev_ret,m.arrival,done,m.calls,ours_end,ours_done);++gpu_cost_known_;}
         }
-        if(sw_pinned_) gpu_meas_resolve_();
+        if(sw_pinned_ || pr_free_run_()) gpu_meas_resolve_();
         const auto call_spent=sw_pinned_?sw_call_spent_ns_:0;sw_call_spent_ns_=0;
         const std::int64_t idle_ns=timing.wait_ns+inline_spent+call_spent+((pacer_.variable || sw_full_)?sw_collect_wait_ns_:0);
         pacer_.pin_work_override=0;
@@ -7909,7 +8056,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 d_pass_mask_=~0u;}
             else {sw_pending_=false;spacewarp_skip=runtime_timing_stalled_?"runtime timing stalled":"real frame not shown";++spacewarp_unusable;if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}}
         }
-        if(sw_pinned_ && context_) if(auto& m=gpu_marks_[present_count_%gpu_marks_.size()];m.present==present_count_) {   // the mod's own tail of this Present is queued (pin_gpu_cost_of)
+        if(pr_frame) presenter_headroom_pace_();   /* G: the only pacing (a no-op in F, after its grid sleep) */
+        if((sw_pinned_ || pr_free_run_()) && context_) if(auto& m=gpu_marks_[present_count_%gpu_marks_.size()];m.present==present_count_) {   /* the mod's own tail of this Present is queued (pin_gpu_cost_of) */
             m.passes=gm_passes_acc_;gm_passes_acc_=0;m.ours_end=cpu_time_ns();if(lab_gpu_ours_done_ns) m.lab_ours_done=lab_gpu_ours_done_ns();else if(gpu_clock_) m.ours_value=gpu_clock_->mark(false);}   // no Flush: the mod's tail goes to the GPU when it did before (the game's next flush); its idle wait is bounded in pin_gpu_cost_of
         if(gpu_queue_limit && context_) {
             if(!frame_fence_) {Microsoft::WRL::ComPtr<ID3D11Device> device;context_->GetDevice(&device);D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT,0};device->CreateQuery(&desc,&frame_fence_);}
