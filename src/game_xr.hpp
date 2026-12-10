@@ -81,6 +81,7 @@
 #include <chrono>
 #include <mutex>
 #include <condition_variable>
+#include <map>
 #include <thread>
 #include <sstream>
 #include <iomanip>
@@ -2616,7 +2617,9 @@ public:
         o<<"{\"k\":"<<pacer_.k<<",\"locks\":"<<pacer_.locks<<",\"unlocks\":"<<pacer_.unlocks
          <<",\"pin\":{\"auto\":"<<(pacer_.pin_auto?"true":"false")<<",\"k\":"<<pacer_.pinned_k<<",\"changes\":"<<pacer_.pin_changes<<",\"flaps\":"<<pacer_.pin_flaps<<",\"steps\":"<<pacer_.pin_steps<<",\"quick_downs\":"<<pacer_.pin_quick_downs<<",\"misses\":"<<pacer_.pin_misses<<",\"up_why\":"<<pacer_.pin_why
          <<",\"work_ms\":["<<static_cast<double>(pacer_.pin_recent(50,false))/1e6<<','<<static_cast<double>(pacer_.pin_recent(95,false))/1e6<<"],\"cost_ms\":["<<static_cast<double>(pacer_.pin_recent(50,true))/1e6<<','<<static_cast<double>(pacer_.pin_recent(95,true))/1e6<<']'<<",\"down_dwell_s\":"<<static_cast<double>(pacer_.pin_down_dwell_ns_)/1e9<<",\"gpu_cost_ms\":"<<static_cast<double>(gpu_cost_ns_)/1e6<<",\"ours_stall_ms\":"<<static_cast<double>(gpu_ours_stall_ns_)/1e6<<",\"cost_parts\":"<<pin_cost_parts_json_()<<",\"gpu_known\":"<<gpu_cost_known_<<",\"gpu_fence\":"<<(gpu_clock_ && gpu_clock_->ok()?"true":"false")
-         <<",\"rt_skips\":"<<pacer_.pin_rt_skips<<",\"fills\":"<<spacewarp_fills<<",\"late_fills\":"<<spacewarp_late_fills<<",\"k1\":"<<(pacer_.pin_k1?"true":"false")<<"}"
+         <<",\"rt_skips\":"<<pacer_.pin_rt_skips<<",\"fills\":"<<spacewarp_fills<<",\"late_fills\":"<<spacewarp_late_fills<<",\"k1\":"<<(pacer_.pin_k1?"true":"false")
+         <<",\"frozen\":"<<(pacer_.pin_frozen?"true":"false")<<",\"menu_k\":"<<settings_.cadence()<<",\"win_ms\":"<<static_cast<double>(pacer_.pin_miss_window()[2])/1e6
+         <<",\"miss_window\":{\"misses\":"<<pacer_.pin_miss_window()[0]<<",\"samples\":"<<pacer_.pin_miss_window()[1]<<"}}"
          <<",\"paced_frames\":"<<pacer_.paced_frames<<",\"frames\":"<<pacer_.frames
          <<",\"work_ms_p50\":"<<(static_cast<double>(pacer_.work_median())/1e6)<<",\"base_ms\":"<<(static_cast<double>(pacer_.base)/1e6)
          <<",\"hold_ms\":"<<(static_cast<double>(pacer_.min_hold_ns)/1e6)<<",\"held_frames\":"<<pacer_.held_frames // plan 1.6
@@ -3627,11 +3630,8 @@ public:
             for(UINT eye=0;eye<2;++eye) {
                 XrSwapchainCreateInfo info{};info.type=XR_TYPE_SWAPCHAIN_CREATE_INFO;
                 info.usageFlags=XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT|XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-                if(real_late_warp && real_warp_uav_ok_) info.usageFlags|=XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT;   /* step a: the late warp writes the runtime image */
                 info.format=format;info.width=width;info.height=height;info.sampleCount=1;info.faceCount=1;info.arraySize=1;info.mipCount=1;
-                XrResult created=create_chain(session_,&info,&next[eye]);
-                if(XR_FAILED(created) && (info.usageFlags&XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT)) {   /* a runtime without UAV images: the plain copy, never a failed session */
-                    info.usageFlags&=~XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT;real_warp_uav_ok_=false;created=create_chain(session_,&info,&next[eye]);}
+                XrResult created=create_chain(session_,&info,&next[eye]);   /* v1724: identical with the late warp on: its pixel path draws into the color attachment */
                 checked(created,"Create game eye swapchain");
                 log_chain_event_(true,"Create game eye swapchain",width,height,next[eye]);
                 uint32_t count{};checked(enumerate_images(next[eye],0,&count,nullptr),"Get eye images");
@@ -3977,17 +3977,20 @@ public:
     struct RealWarpDepth {Microsoft::WRL::ComPtr<ID3D11Texture2D> game,on_own;Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;UINT w{},h{};DXGI_FORMAT format{};};
     std::array<RealWarpDepth,2> real_warp_depth_{};std::array<XrView,2> real_warp_views_{};
     std::uint64_t real_warp_frame_{},real_warp_warped_{},real_warp_fallbacks_{};std::array<std::uint64_t,2> real_warp_release_{};
-    const char* real_warp_why_="";std::int64_t real_warp_sample_ns_{};bool real_warp_frame_ok_{},real_warp_uav_ok_{true};double real_warp_ms_p50_{},real_warp_ms_p90_{};std::array<bool,2> real_warp_eye_ok_{};
+    std::string real_warp_why_="";std::int64_t real_warp_sample_ns_{};bool real_warp_frame_ok_{};double real_warp_ms_p50_{},real_warp_ms_p90_{};std::array<bool,2> real_warp_eye_ok_{};std::atomic<const char*> real_warp_path_{""};
+    mutable std::mutex real_warp_reasons_mutex_;mutable std::map<std::string,std::uint64_t> real_warp_reasons_;   /* v1724: fallbacks per reason, read by the status writer */
     slot_schedule::Ring<64> real_warp_age_before_us_,real_warp_age_after_us_;
     bool real_warp_applicable_() const noexcept {
         return real_late_warp && sw_full_ && sw_pinned_ && pacer_.active && pacer_.k==2 && !pacer_.variable && !slot_pacing && !sl_mode_;
     }
-    void real_warp_fallback_(const char* why) noexcept {++real_warp_fallbacks_;real_warp_why_=why?why:"?";}
+    void real_warp_fallback_(const char* why) noexcept {
+        ++real_warp_fallbacks_;
+        try {std::lock_guard<std::mutex> l(real_warp_reasons_mutex_);real_warp_why_=why?why:"?";++real_warp_reasons_[real_warp_why_];} catch(...) {}
+    }
     bool real_warp_decide_(XrTime display,bool gameplay,bool world_scene,bool authored) noexcept {
         try {
             if(!real_warp_applicable_()) return false;
             if(!own_device_active_) {real_warp_fallback_("own device off");return false;}
-            if(!real_warp_uav_ok_) {real_warp_fallback_("swapchain uav unsupported");return false;}
             if(steamvr_stale_renew) {real_warp_fallback_("stale renewal");return false;}
             if(!gameplay || !world_scene || authored || settings_.open() || !tracked_pair_()) {real_warp_fallback_("not a real gameplay frame");return false;}
             for(UINT e=0;e<2;++e) if(rendered_camera_frame_[e]!=alternate_frame || stale_depth_frame_[e]!=alternate_frame || !stale_depth_[e]) {
@@ -4041,6 +4044,7 @@ public:
             const auto game_value=own_.mark_game();
             if(!own_.wait_game(game_value)) {real_warp_fallback_("game fence");return 0;}
             if(!real_warp_->run(own_.context(),target,mirror,real_warp_depth_[eye].srv.Get(),data)) {real_warp_fallback_(real_warp_->error());return 0;}
+            real_warp_path_.store(real_warp_->path(),std::memory_order_relaxed);
             const auto value=own_.signal_work();
             if(!value) {real_warp_fallback_("warp fence");return 0;}
             real_warp_ms_p50_=real_warp_->p50_ms();real_warp_ms_p90_=real_warp_->p90_ms();
@@ -4052,8 +4056,13 @@ public:
         } catch(...) {real_warp_fallback_("exception");return 0;}
     }
     std::string real_warp_json_() const {
-        std::ostringstream o;o<<"{\"on\":"<<(real_late_warp?1:0)<<",\"warped\":"<<real_warp_warped_<<",\"fallback\":"<<real_warp_fallbacks_
-         <<",\"fallback_reason\":\""<<real_warp_why_<<"\",\"warp_gpu_ms\":[";
+        std::string why;std::ostringstream reasons;
+        {std::lock_guard<std::mutex> l(real_warp_reasons_mutex_);why=real_warp_why_;bool first=true;
+         for(const auto& r:real_warp_reasons_) {reasons<<(first?"":",")<<'"'<<json_text(r.first)<<"\": "<<r.second;first=false;}}
+        const char* path=real_warp_path_.load(std::memory_order_relaxed);
+        std::ostringstream o;o<<"{\"on\":"<<(real_late_warp?1:0)<<",\"path\":\""<<(real_late_warp && path?path:"")<<'"'
+         <<",\"warped\":"<<real_warp_warped_<<",\"fallback\":"<<real_warp_fallbacks_
+         <<",\"fallback_reason\":\""<<json_text(why)<<"\",\"fallback_reasons\":{"<<reasons.str()<<"},\"warp_gpu_ms\":[";
         if(real_late_warp) o<<real_warp_ms_p50_<<','<<real_warp_ms_p90_;else o<<"0,0";
         o<<"],\"pose_age_before_ms\":"<<static_cast<double>(real_warp_age_before_us_.pct(50))/1000.0
          <<",\"pose_age_after_ms\":"<<static_cast<double>(real_warp_age_after_us_.pct(50))/1000.0<<'}';
@@ -6160,6 +6169,10 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 else if(waited_ns-sw_vd_over_since_>1'000'000'000 && waited_ns-sw_vd_left_at_>5'000'000'000) {sw_vd_pin_=true;sw_vd_over_since_=0;pacer_.pin_restart();++spacewarp_vd_pins;}
             } else if(pacer_.pin_settled() && pacer_.pinned_k<=2) {sw_vd_pin_=false;sw_vd_left_at_=waited_ns;sw_vd_slow_=sw_vd_late_=0;sw_vd_prev_disp_=0;}
         } else sw_vd_pin_=false;
+        /* v1724: the SteamVR cadence row's own value wins over a stale forced k. A row back on Auto (0) must clear a 2/3 from an
+           earlier selection; otherwise pin_frozen kept the pinned cadence at that k for the rest of the session, and the Auto miss
+           rule never ran (headset v1723: "auto":true,"k":2,"changes":0 while most real frames missed their k=2 slot). */
+        if(settings_enabled_ && settings_.cadence()==0) steamvr_pinned_k_menu=0;
         sw_pinned_=steamvr_half_pinned && spacewarp_paced && (sw_full_ || (spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_vd_pin_);pacer_.pin_auto=sw_pinned_;const int forced_k=steamvr_pinned_k_menu>0?steamvr_pinned_k_menu:steamvr_pinned_k_force;pacer_.pin_frozen=forced_k>0;if(!pacer_.pin_auto) pacer_.pinned_k=0;else if(pacer_.pin_frozen) pacer_.pinned_k=forced_k;   // a forced k still measures (lab: the cost at a fixed k)
         sw_flow_=steamvr_pacing && sw_full_ && spacewarp_paced && !sw_pinned_;   // flow: the one thread queues every real frame (queue_wanted); variable's claim/retarget machinery stays off, so there is no variable enter/exit to flap
         pacer_.variable=spacewarp_variable && spacewarp_paced && sw_thread_ok_ && sw_variable_on_ && !sw_flow_ && !sw_pinned_;   // v1589 (user 2026-12-02): with one thread too (SteamVR)

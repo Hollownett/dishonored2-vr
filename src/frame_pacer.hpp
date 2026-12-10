@@ -104,7 +104,8 @@ struct FramePacer {
                                       // game's: that sample and the next (its miss lands there) stay out of the windows, unless the stalls are the norm (> 1/3 of the last 3 s: then they are cost)
     static constexpr std::int64_t pin_up_window_ns=750'000'000,pin_fit_window_ns=1'500'000'000,pin_up_dwell_ns=500'000'000,pin_down_window_ns=3'000'000'000,pin_down_dwell_min_ns=4'000'000'000,pin_down_dwell_max_ns=60'000'000'000,
         pin_flap_ns=10'000'000'000,pin_k1_window_ns=10'000'000'000,pin_floor_ns=50'000'000,
-        pin_step_base_ns=3'000'000'000,pin_quick_ns=1'500'000'000;
+        pin_step_base_ns=3'000'000'000,pin_quick_ns=1'500'000'000,
+        pin_miss_window_ns=10'000'000'000,pin_miss_span_ns=9'000'000'000;   /* v1724: the Auto up rule's direct miss window (~10 s) and the evidence span before it may fire */
     /* v1720 Auto: down after 2 s (window 2 s), the flap doubling capped at 10 s; the old rule 4 s / 3 s / 60 s */
     static std::int64_t dmin_() noexcept {return pin_auto_v1?pin_down_dwell_min_ns:2'000'000'000;}
     static std::int64_t dmax_() noexcept {return pin_auto_v1?pin_down_dwell_max_ns:10'000'000'000;}
@@ -116,8 +117,9 @@ struct FramePacer {
     std::array<PinSample,pin_ring> pin_{};unsigned pin_next_{},pin_count_{};std::int64_t pin_changed_at_{},pin_prev_display_{},pin_last_down_{},pin_last_up_{},pin_down_dwell_ns_{0};
     unsigned pin_changes{},pin_flaps{},pin_misses{};int pin_why{};   // pin_why: the last up's reason (status): 1 half the window missed, 2 a quarter missed three windows running, 3 two windows did not fit, 4 the load stepped up (the step test)
    std::array<std::array<unsigned,2>,7> pin_mw_{};unsigned pin_mw_i_{};   /* v1722b: last 7 windows (misses, frames) */
-   int pin_last_dir_{},pin_strikes_{},pin_miss_strikes_{},pin_rt_left_{};unsigned pin_rt_skips{};std::int64_t pin_last_change_{},pin_win_from_{},pin_fit_from_{};bool pin_init_{};std::int64_t pin_init_at_{};bool pin_quick_down_{};unsigned pin_steps{},pin_quick_downs{};
-    static std::int64_t pin_pct(std::int64_t* v,unsigned n,unsigned pct) noexcept {   // interpolated percentile (n >= 1)
+   int pin_last_dir_{},pin_strikes_{},pin_miss_strikes_{},pin_rt_left_{};unsigned pin_rt_skips{};std::int64_t pin_last_change_{},pin_win_from_{},pin_fit_from_{},pin_miss_from_{};bool pin_init_{};std::int64_t pin_init_at_{};bool pin_quick_down_{};unsigned pin_steps{},pin_quick_downs{};   /* pin_miss_from_: first sample of the up rule's evidence (not reset by a window/pin bookkeeping restart) */
+    static std::int64_t pin_pct(std::int64_t* v,unsigned n,unsigned pct) noexcept {   // interpolated percentile (0: no samples)
+        if(!n) return 0;
         std::sort(v,v+n);const double pos=static_cast<double>(n-1)*pct/100.;const auto i=static_cast<unsigned>(pos);
         return i+1<n?v[i]+static_cast<std::int64_t>((pos-i)*static_cast<double>(v[i+1]-v[i])):v[i];}
     // step: an up by the step test (the load itself rose): not a sign that the last down was wrong
@@ -128,13 +130,14 @@ struct FramePacer {
         // 3 s window since the up fits the lower k by the usual test; a down an up then undoes doubles the dwell as before
         pin_quick_down_=dir>0 && pin_auto_v1 && dwell_()==pin_down_dwell_min_ns;   /* v1720: no quick down in the new rule */
         if(dir<0) pin_last_down_=now;else pin_last_up_=now;
-        pin_last_dir_=dir;pin_last_change_=now;pinned_k=nk;pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;pin_mw_={};pin_mw_i_=0;++pin_changes;
+        pin_last_dir_=dir;pin_last_change_=now;pinned_k=nk;pin_changed_at_=pin_win_from_=pin_fit_from_=pin_miss_from_=now;pin_strikes_=pin_miss_strikes_=0;pin_mw_={};pin_mw_i_=0;++pin_changes;
     }
     // work <= 0: no sample (frozen); miss: this real frame did not take its k-th slot
     void pin_update(std::int64_t now,std::int64_t work,bool miss) noexcept {
         if(!base) return;
         const int kmax=pin_k_max(base),kmin=pin_auto_v1?(pin_k1?1:2):(pin_forbid_k1?2:1);   /* v1720: k=1 is in the new rule by default */
         if(pinned_k<kmin || pinned_k>kmax) {pinned_k=std::clamp(pinned_cadence(base),kmin,kmax);pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;pin_mw_={};pin_mw_i_=0;}
+        if(!pin_miss_from_) pin_miss_from_=now;
         if(work<=0) return;
         if(pin_rt_stall>std::max<std::int64_t>(4'000'000,base/3)) pin_rt_left_=2;
         const bool rt=pin_rt_left_>0;if(rt) {--pin_rt_left_;++pin_rt_skips;}
@@ -168,12 +171,19 @@ struct FramePacer {
             pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;pin_mw_={};pin_mw_i_=0;return;}
         if(pinned_k<kmax && now-pin_changed_at_>=pin_up_dwell_ns) {
             bool up=false;
-            if(!pin_auto_v1) {   /* v1720 (user: a couple of seconds of fewer frames is fine): up only when >= 50 % of the real frames miss their slot in every 1.5 s window for 10 s in a row (7 windows) */
-                if(win_all>=8 && now-pin_win_from_>=pin_fit_window_ns) {
-                    if(pinned_k==1) {up=misses*10>=win_all;if(up) pin_why=1;}   /* k=1 has no generated frame: every miss is a repeat, leave fast */
-                    else {pin_mw_[pin_mw_i_%7]={misses,win_all};++pin_mw_i_;pin_miss_strikes_=static_cast<int>(std::min<unsigned>(pin_mw_i_,7));unsigned m=0,a=0;for(const auto& w:pin_mw_) {m+=w[0];a+=w[1];}up=pin_mw_i_>=7 && m*100>=a*15;if(up) pin_why=1;}   /* v1722b (lab: 120 Hz 19 ms at 31 % misses never had 7 windows in a row >= 25 %, misses cluster): >= 15 % of the pacer's misses (a step over k + 1/2) over the last 7 windows (~10 s) together; that game counted 22 % (its 30 % of 3-refresh steps), a 90 Hz k=2 game ~1 %, a 5 s heavy stretch ~6 % over 10 s */   /* v1722 (headset v1721 D2 at 120 Hz: 35 % misses all session kept k=2, 60/40 alternation, 15 % repeats): >= 25 % per window, still 10 s in a row */
-                    pin_win_from_=now;}
-                else if(now-pin_win_from_>=pin_fit_window_ns*2) {pin_miss_strikes_=0;pin_mw_={};pin_mw_i_=0;pin_win_from_=now;}   /* a window with too few frames breaks the run */
+            if(!pin_auto_v1) {   /* v1724: the miss share is read straight from the pin ring over the last 10 s instead of a run of seven
+                    1.5 s windows. The window run can break on its own bookkeeping resets (pin_changed_at_/pin_win_from_) and it drops
+                    rt-marked samples; on the headset it never reached seven windows while most real frames missed their k=2 slot
+                    (status: changes 0, misses 3122). A real frame shown late is a miss whatever the runtime call timing and whatever
+                    resets the window bookkeeping; the rt filter stays on the work/cost windows only. */
+                std::uint64_t miss_n=0,miss_all=0;std::int64_t miss_oldest=now;
+                for(unsigned i=1;i<=pin_count_;++i) {const auto& q=pin_[(pin_next_+pin_ring-i)%pin_ring];
+                    if(q.at<pin_miss_from_ || now-q.at>(pinned_k==1?pin_fit_window_ns:pin_miss_window_ns)) break;   /* k=1: every miss is a repeat, judge 1.5 s (1024 samples cannot hold 10 s at 120 fps) */
+                    ++miss_all;miss_n+=q.miss?1u:0u;miss_oldest=q.at;}
+                if(miss_all>=(pinned_k==1?8u:32u) && now-miss_oldest>=(pinned_k==1?pin_fit_window_ns*9/10:pin_miss_span_ns)) {
+                    up=pinned_k==1?miss_n*10>=miss_all:miss_n*100>=miss_all*15;
+                    if(up) pin_why=1;
+                }
             } else
             if(win_all>=8 && now-pin_win_from_>=pin_up_window_ns) {   // a disjoint miss window is complete
                 pin_miss_strikes_=misses>=3 && misses*4>=win_all?pin_miss_strikes_+1:0;
@@ -190,9 +200,12 @@ struct FramePacer {
                 pin_strikes_=(fits(pin_pct(fit.data(),fit_n,50),pin_pct(fit.data(),fit_n,95),pinned_k) || (!pin_auto_v1 && fit_miss*4<fit_n))?0:pin_strikes_+1;   /* v1720: a non-fit without 25 % misses is no reason to go up */
                 up=pin_strikes_>=2;if(up) pin_why=3;pin_fit_from_=now;}
             if(up) {
-                const auto p50=pin_pct(all.data(),up_n,50),p95=pin_pct(all.data(),up_n,95);int nk=pinned_k+1;
-                const auto p75=pin_why==4?pin_pct(all.data(),up_n,75):0;
-                while(nk<kmax && !(pin_why==4?fits(p75,p75,nk):fits(p50,p95,nk))) ++nk;   // a step: by its 75th percentile (the new level once a quarter of the 0.75 s is past the step; one hitch in it must not jump k)
+                int nk=pinned_k+1;   /* at least one step; without enough recent work samples (all of them rt-skipped) that is all */
+                if(up_n>=8) {
+                    const auto p50=pin_pct(all.data(),up_n,50),p95=pin_pct(all.data(),up_n,95);
+                    const auto p75=pin_why==4?pin_pct(all.data(),up_n,75):0;
+                    while(nk<kmax && !(pin_why==4?fits(p75,p75,nk):fits(p50,p95,nk))) ++nk;   // a step: by its 75th percentile (the new level once a quarter of the 0.75 s is past the step; one hitch in it must not jump k)
+                }
                 pin_set_(nk,now,pin_why==4);return;}
         }
         const bool quick=pin_quick_down_ && now-pin_changed_at_<dwell_();   // inside the normal dwell: a quick down (status count)
@@ -218,18 +231,26 @@ struct FramePacer {
             if(ok) {if(quick) ++pin_quick_downs;pin_set_(lower,now);}
         }
     }
-    void pin_restart() noexcept {pin_init_=false;pin_count_=pin_next_=0;pin_changed_at_=pin_win_from_=pin_fit_from_=0;pinned_k=0;}   // a fresh first pick (VD entering the k >= 3 rule)
+    void pin_restart() noexcept {pin_init_=false;pin_count_=pin_next_=0;pin_changed_at_=pin_win_from_=pin_fit_from_=pin_miss_from_=0;pinned_k=0;}   // a fresh first pick (VD entering the k >= 3 rule)
     bool pin_settled() const noexcept {return pin_init_;}
     // status: a percentile of the last 3 s of pin samples (work or cost; 0: none)
     std::int64_t pin_recent(unsigned pct,bool of_cost) const noexcept {
         std::array<std::int64_t,pin_ring> v{};unsigned n=0;const std::int64_t now=pin_count_?pin_[(pin_next_+pin_ring-1)%pin_ring].at:0;
         for(unsigned i=1;i<=pin_count_;++i) {const auto& q=pin_[(pin_next_+pin_ring-i)%pin_ring];if(now-q.at>pin_down_window_ns) break;v[n++]=of_cost?q.cost:q.work;}
         return n?pin_pct(v.data(),n,pct):0;}
+    // status: the Auto up rule's direct miss window {misses, samples, span ns} over the last ~10 s (telemetry only)
+    std::array<std::int64_t,3> pin_miss_window() const noexcept {
+        if(!pin_count_) return {0,0,0};
+        const std::int64_t now=pin_[(pin_next_+pin_ring-1)%pin_ring].at;
+        std::int64_t misses=0,samples=0,span=0;
+        for(unsigned i=1;i<=pin_count_;++i) {const auto& q=pin_[(pin_next_+pin_ring-i)%pin_ring];
+            if(q.at<pin_miss_from_ || now-q.at>pin_miss_window_ns) break;++samples;misses+=q.miss;span=now-q.at;}
+        return {misses,samples,span};}
     // The pin state survives a disabled-pacer frame (alternate-eye mode, a menu): only the measuring restarts there
     void pin_keep_(const FramePacer& o) noexcept {
         pin_auto=o.pin_auto;pin_k1=o.pin_k1;pin_frozen=o.pin_frozen;pin_gpu_tail_=o.pin_gpu_tail_;pin_gpu_tail_known_=o.pin_gpu_tail_known_;pinned_k=o.pinned_k;pin_=o.pin_;pin_next_=o.pin_next_;pin_count_=o.pin_count_;pin_changed_at_=o.pin_changed_at_;pin_prev_display_=o.pin_prev_display_;
         pin_last_down_=o.pin_last_down_;pin_last_up_=o.pin_last_up_;pin_down_dwell_ns_=o.pin_down_dwell_ns_;pin_changes=o.pin_changes;pin_flaps=o.pin_flaps;pin_misses=o.pin_misses;
-        pin_last_dir_=o.pin_last_dir_;pin_last_change_=o.pin_last_change_;pin_init_=o.pin_init_;pin_init_at_=o.pin_init_at_;pin_strikes_=o.pin_strikes_;pin_rt_left_=o.pin_rt_left_;pin_rt_skips=o.pin_rt_skips;pin_miss_strikes_=o.pin_miss_strikes_;pin_mw_=o.pin_mw_;pin_mw_i_=o.pin_mw_i_;pin_win_from_=o.pin_win_from_;pin_fit_from_=o.pin_fit_from_;pin_quick_down_=o.pin_quick_down_;pin_steps=o.pin_steps;pin_quick_downs=o.pin_quick_downs;thread_paced=o.thread_paced;
+        pin_last_dir_=o.pin_last_dir_;pin_last_change_=o.pin_last_change_;pin_init_=o.pin_init_;pin_init_at_=o.pin_init_at_;pin_strikes_=o.pin_strikes_;pin_rt_left_=o.pin_rt_left_;pin_rt_skips=o.pin_rt_skips;pin_miss_strikes_=o.pin_miss_strikes_;pin_mw_=o.pin_mw_;pin_mw_i_=o.pin_mw_i_;pin_win_from_=o.pin_win_from_;pin_fit_from_=o.pin_fit_from_;pin_miss_from_=o.pin_miss_from_;pin_quick_down_=o.pin_quick_down_;pin_steps=o.pin_steps;pin_quick_downs=o.pin_quick_downs;thread_paced=o.thread_paced;
     }
     bool backoff_enabled{false};std::int64_t last_unlock_at{},unlock_backoff_ns{};unsigned backoffs{};
     bool discarding{};std::int64_t discard_ref{},discard_from{},last_recover_ns{};unsigned discard_calm{},spike_frames{},resizes{};
@@ -280,7 +301,7 @@ struct FramePacer {
     void rebase(std::int64_t period=0) noexcept {
         base=period>0?period:0;min_period=period>0?period-period/20:0;k=1;
         target=prev_ret=prev_display=shifted_at=changed_at=0;score=0;work_next_=work_count_=0;
-        if(pin_auto) {pinned_k=0;pin_count_=pin_next_=0;pin_changed_at_=0;pin_init_=false;}   // a new refresh rate: the cadence starts from its own period again
+        if(pin_auto) {pinned_k=0;pin_count_=pin_next_=0;pin_changed_at_=0;pin_miss_from_=0;pin_init_=false;}   // a new refresh rate: the cadence starts from its own period again
     }
     // After xrWaitFrame: ret = its return time; idle = this frame's pacing sleep + xrWaitFrame wait.
     void update(std::int64_t ret,std::int64_t idle,std::int64_t display,std::int64_t runtime_period,bool enabled) noexcept {
