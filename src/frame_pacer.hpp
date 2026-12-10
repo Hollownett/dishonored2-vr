@@ -115,6 +115,7 @@ struct FramePacer {
     struct PinSample {std::int64_t at,work,cost;bool miss,gpu,rt;};
     std::array<PinSample,pin_ring> pin_{};unsigned pin_next_{},pin_count_{};std::int64_t pin_changed_at_{},pin_prev_display_{},pin_last_down_{},pin_last_up_{},pin_down_dwell_ns_{0};
     unsigned pin_changes{},pin_flaps{},pin_misses{};int pin_why{};   // pin_why: the last up's reason (status): 1 half the window missed, 2 a quarter missed three windows running, 3 two windows did not fit, 4 the load stepped up (the step test)
+   std::array<std::array<unsigned,2>,7> pin_mw_{};unsigned pin_mw_i_{};   /* v1722b: last 7 windows (misses, frames) */
    int pin_last_dir_{},pin_strikes_{},pin_miss_strikes_{},pin_rt_left_{};unsigned pin_rt_skips{};std::int64_t pin_last_change_{},pin_win_from_{},pin_fit_from_{};bool pin_init_{};std::int64_t pin_init_at_{};bool pin_quick_down_{};unsigned pin_steps{},pin_quick_downs{};
     static std::int64_t pin_pct(std::int64_t* v,unsigned n,unsigned pct) noexcept {   // interpolated percentile (n >= 1)
         std::sort(v,v+n);const double pos=static_cast<double>(n-1)*pct/100.;const auto i=static_cast<unsigned>(pos);
@@ -127,13 +128,13 @@ struct FramePacer {
         // 3 s window since the up fits the lower k by the usual test; a down an up then undoes doubles the dwell as before
         pin_quick_down_=dir>0 && pin_auto_v1 && dwell_()==pin_down_dwell_min_ns;   /* v1720: no quick down in the new rule */
         if(dir<0) pin_last_down_=now;else pin_last_up_=now;
-        pin_last_dir_=dir;pin_last_change_=now;pinned_k=nk;pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;++pin_changes;
+        pin_last_dir_=dir;pin_last_change_=now;pinned_k=nk;pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;pin_mw_={};pin_mw_i_=0;++pin_changes;
     }
     // work <= 0: no sample (frozen); miss: this real frame did not take its k-th slot
     void pin_update(std::int64_t now,std::int64_t work,bool miss) noexcept {
         if(!base) return;
         const int kmax=pin_k_max(base),kmin=pin_auto_v1?(pin_k1?1:2):(pin_forbid_k1?2:1);   /* v1720: k=1 is in the new rule by default */
-        if(pinned_k<kmin || pinned_k>kmax) {pinned_k=std::clamp(pinned_cadence(base),kmin,kmax);pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;}
+        if(pinned_k<kmin || pinned_k>kmax) {pinned_k=std::clamp(pinned_cadence(base),kmin,kmax);pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;pin_mw_={};pin_mw_i_=0;}
         if(work<=0) return;
         if(pin_rt_stall>std::max<std::int64_t>(4'000'000,base/3)) pin_rt_left_=2;
         const bool rt=pin_rt_left_>0;if(rt) {--pin_rt_left_;++pin_rt_skips;}
@@ -164,15 +165,15 @@ struct FramePacer {
             pin_init_=true;pin_init_at_=now;const auto p50=pin_pct(win.data(),win_n,50),p95=pin_pct(win.data(),win_n,95);int nk=kmin;
             if(pin_auto_v1) while(nk<kmax && !fits(p50,p95,nk)) ++nk;else nk=std::clamp(pinned_k,kmin,kmax);   /* v1720: the first window keeps the start; the miss rule goes up */
             if(nk!=pinned_k) {pinned_k=nk;++pin_changes;}
-            pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;return;}
+            pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;pin_mw_={};pin_mw_i_=0;return;}
         if(pinned_k<kmax && now-pin_changed_at_>=pin_up_dwell_ns) {
             bool up=false;
             if(!pin_auto_v1) {   /* v1720 (user: a couple of seconds of fewer frames is fine): up only when >= 50 % of the real frames miss their slot in every 1.5 s window for 10 s in a row (7 windows) */
                 if(win_all>=8 && now-pin_win_from_>=pin_fit_window_ns) {
                     if(pinned_k==1) {up=misses*10>=win_all;if(up) pin_why=1;}   /* k=1 has no generated frame: every miss is a repeat, leave fast */
-                    else {pin_miss_strikes_=misses*4>=win_all?pin_miss_strikes_+1:0;up=pin_miss_strikes_>=7;if(up) pin_why=1;}   /* v1722 (headset v1721 D2 at 120 Hz: 35 % misses all session kept k=2, 60/40 alternation, 15 % repeats): >= 25 % per window, still 10 s in a row */
+                    else {pin_mw_[pin_mw_i_%7]={misses,win_all};++pin_mw_i_;pin_miss_strikes_=static_cast<int>(std::min<unsigned>(pin_mw_i_,7));unsigned m=0,a=0;for(const auto& w:pin_mw_) {m+=w[0];a+=w[1];}up=pin_mw_i_>=7 && m*100>=a*15;if(up) pin_why=1;}   /* v1722b (lab: 120 Hz 19 ms at 31 % misses never had 7 windows in a row >= 25 %, misses cluster): >= 15 % of the pacer's misses (a step over k + 1/2) over the last 7 windows (~10 s) together; that game counted 22 % (its 30 % of 3-refresh steps), a 90 Hz k=2 game ~1 %, a 5 s heavy stretch ~6 % over 10 s */   /* v1722 (headset v1721 D2 at 120 Hz: 35 % misses all session kept k=2, 60/40 alternation, 15 % repeats): >= 25 % per window, still 10 s in a row */
                     pin_win_from_=now;}
-                else if(now-pin_win_from_>=pin_fit_window_ns*2) {pin_miss_strikes_=0;pin_win_from_=now;}   /* a window with too few frames breaks the run */
+                else if(now-pin_win_from_>=pin_fit_window_ns*2) {pin_miss_strikes_=0;pin_mw_={};pin_mw_i_=0;pin_win_from_=now;}   /* a window with too few frames breaks the run */
             } else
             if(win_all>=8 && now-pin_win_from_>=pin_up_window_ns) {   // a disjoint miss window is complete
                 pin_miss_strikes_=misses>=3 && misses*4>=win_all?pin_miss_strikes_+1:0;
@@ -228,7 +229,7 @@ struct FramePacer {
     void pin_keep_(const FramePacer& o) noexcept {
         pin_auto=o.pin_auto;pin_k1=o.pin_k1;pin_frozen=o.pin_frozen;pin_gpu_tail_=o.pin_gpu_tail_;pin_gpu_tail_known_=o.pin_gpu_tail_known_;pinned_k=o.pinned_k;pin_=o.pin_;pin_next_=o.pin_next_;pin_count_=o.pin_count_;pin_changed_at_=o.pin_changed_at_;pin_prev_display_=o.pin_prev_display_;
         pin_last_down_=o.pin_last_down_;pin_last_up_=o.pin_last_up_;pin_down_dwell_ns_=o.pin_down_dwell_ns_;pin_changes=o.pin_changes;pin_flaps=o.pin_flaps;pin_misses=o.pin_misses;
-        pin_last_dir_=o.pin_last_dir_;pin_last_change_=o.pin_last_change_;pin_init_=o.pin_init_;pin_init_at_=o.pin_init_at_;pin_strikes_=o.pin_strikes_;pin_rt_left_=o.pin_rt_left_;pin_rt_skips=o.pin_rt_skips;pin_miss_strikes_=o.pin_miss_strikes_;pin_win_from_=o.pin_win_from_;pin_fit_from_=o.pin_fit_from_;pin_quick_down_=o.pin_quick_down_;pin_steps=o.pin_steps;pin_quick_downs=o.pin_quick_downs;thread_paced=o.thread_paced;
+        pin_last_dir_=o.pin_last_dir_;pin_last_change_=o.pin_last_change_;pin_init_=o.pin_init_;pin_init_at_=o.pin_init_at_;pin_strikes_=o.pin_strikes_;pin_rt_left_=o.pin_rt_left_;pin_rt_skips=o.pin_rt_skips;pin_miss_strikes_=o.pin_miss_strikes_;pin_mw_=o.pin_mw_;pin_mw_i_=o.pin_mw_i_;pin_win_from_=o.pin_win_from_;pin_fit_from_=o.pin_fit_from_;pin_quick_down_=o.pin_quick_down_;pin_steps=o.pin_steps;pin_quick_downs=o.pin_quick_downs;thread_paced=o.thread_paced;
     }
     bool backoff_enabled{false};std::int64_t last_unlock_at{},unlock_backoff_ns{};unsigned backoffs{};
     bool discarding{};std::int64_t discard_ref{},discard_from{},last_recover_ns{};unsigned discard_calm{},spike_frames{},resizes{};
