@@ -3977,10 +3977,16 @@ public:
     struct RealWarpDepth {Microsoft::WRL::ComPtr<ID3D11Texture2D> game,on_own;Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;UINT w{},h{};DXGI_FORMAT format{};};
     std::array<RealWarpDepth,2> real_warp_depth_{};std::array<XrView,2> real_warp_views_{};
     std::uint64_t real_warp_frame_{},real_warp_warped_{},real_warp_fallbacks_{};std::array<std::uint64_t,2> real_warp_release_{};
+    /* the layer pose the image was warped from and the head motion between the render locate and the fresh one: the lab checks these
+       against the End's views and the image */std::array<XrPosef,2> real_warp_source_pose_{};
+    std::array<double,2> real_warp_delta_deg_{};std::array<bool,2> real_warp_depth_map_ok_{};std::array<WarpMatrix,2> real_warp_depth_map_{};
+    std::array<ID3D11Texture2D*,2> real_warp_lab_source_{},real_warp_lab_target_{};bool real_warp_lab_ready_{};
     std::string real_warp_why_="";std::int64_t real_warp_sample_ns_{};bool real_warp_frame_ok_{};double real_warp_ms_p50_{},real_warp_ms_p90_{};std::array<bool,2> real_warp_eye_ok_{};std::atomic<const char*> real_warp_path_{""};
     mutable std::mutex real_warp_reasons_mutex_;mutable std::map<std::string,std::uint64_t> real_warp_reasons_;   /* v1724: fallbacks per reason, read by the status writer */
-    slot_schedule::Ring<64> real_warp_age_before_us_,real_warp_age_after_us_;
+    slot_schedule::Ring<64> real_warp_age_before_us_,real_warp_age_after_us_,real_warp_delta_deg_ring_;
     bool real_warp_applicable_() const noexcept {
+        /* The two later layer-pose rewrites (variable retarget and the reserved-slot retarget) need pacer_.variable or the slot mode:
+           both are excluded here, so no later branch replaces the pose or the image this warp submits. */
         return real_late_warp && sw_full_ && sw_pinned_ && pacer_.active && pacer_.k==2 && !pacer_.variable && !slot_pacing && !sl_mode_;
     }
     void real_warp_fallback_(const char* why) noexcept {
@@ -3989,12 +3995,14 @@ public:
     }
     bool real_warp_decide_(XrTime display,bool gameplay,bool world_scene,bool authored) noexcept {
         try {
+            real_warp_eye_ok_={false,false};real_warp_release_={0,0};real_warp_lab_ready_=false;
+            real_warp_lab_source_={};real_warp_lab_target_={};
             if(!real_warp_applicable_()) return false;
             if(!own_device_active_) {real_warp_fallback_("own device off");return false;}
             if(steamvr_stale_renew) {real_warp_fallback_("stale renewal");return false;}
             if(!gameplay || !world_scene || authored || settings_.open() || !tracked_pair_()) {real_warp_fallback_("not a real gameplay frame");return false;}
-            for(UINT e=0;e<2;++e) if(rendered_camera_frame_[e]!=alternate_frame || stale_depth_frame_[e]!=alternate_frame || !stale_depth_[e]) {
-                real_warp_fallback_(rendered_camera_frame_[e]!=alternate_frame?"no rendered camera":"no depth");return false;}
+            for(UINT e=0;e<2;++e) if(rendered_camera_frame_[e]!=alternate_frame) {real_warp_fallback_("no rendered camera");return false;}
+            for(UINT e=0;e<2;++e) if(!real_warp_depth_ready_(e)) return false;
             XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};locate.viewConfigurationType=XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
             locate.displayTime=display;locate.space=local_;
             XrViewState view_state{XR_TYPE_VIEW_STATE};for(auto& v:real_warp_views_) {v={};v.type=XR_TYPE_VIEW;}
@@ -4008,7 +4016,6 @@ public:
             if(display>=real_warp_sample_ns_ && display-real_warp_sample_ns_<2'000'000'000)
                 real_warp_age_after_us_.add((display-real_warp_sample_ns_)/1000);
             real_warp_frame_=alternate_frame;
-            real_warp_eye_ok_={false,false};
             return true;
         } catch(...) {real_warp_fallback_("exception");return false;}
     }
@@ -4029,31 +4036,72 @@ public:
             return true;
         } catch(...) {real_warp_fallback_("depth exception");return false;}
     }
-    std::uint64_t real_warp_eye_(UINT eye,UINT index,XrCompositionLayerProjectionView& layer) noexcept {
+    /* The locate the image was rendered from, in the layer's own (straight) space: rendered_views_ carries the canted turn the game
+       rendered with, so a canted record has that turn taken off here. The head motion for the warp is measured against this, never
+       against the layer pose (which may already carry a static turn, or not). */
+    XrPosef real_warp_render_locate_(UINT eye) const noexcept {
+        XrPosef p=rendered_views_[eye].pose;
+        try {
+            const auto& f=views_[eye].fov;const auto c=canted_fov(f.angleLeft,f.angleRight,f.angleUp,f.angleDown);
+            if(c && std::abs(rendered_views_[eye].fov.angleLeft+c->half_x)<1e-4f && std::abs(rendered_views_[eye].fov.angleRight-c->half_x)<1e-4f &&
+               std::abs(rendered_views_[eye].fov.angleDown+c->half_y)<1e-4f && std::abs(rendered_views_[eye].fov.angleUp-c->half_y)<1e-4f) {
+                const auto& o=p.orientation;
+                const Quaternion s=normalized(multiplied(Quaternion{o.x,o.y,o.z,o.w},
+                    Quaternion{-c->rotation[0],-c->rotation[1],-c->rotation[2],c->rotation[3]}));
+                p.orientation={static_cast<float>(s.x),static_cast<float>(s.y),static_cast<float>(s.z),static_cast<float>(s.w)};
+            }
+        } catch(...) {}
+        return p;
+    }
+    /* Either eye failing leaves both images unwarped: the other eye's queued warp is overwritten by the plain mirror copy at its release
+       (real_warp_release_ zeroed) and its layer pose goes back to the image's own. */
+    void real_warp_drop_frame_(std::array<XrCompositionLayerProjectionView,2>& layers) noexcept {
+        for(UINT e=0;e<2;++e) if(real_warp_eye_ok_[e]) {
+            layers[e].pose=real_warp_source_pose_[e];real_warp_release_[e]=0;
+            real_warp_lab_source_[e]=nullptr;real_warp_lab_target_[e]=nullptr;
+        }
+        real_warp_eye_ok_={false,false};real_warp_frame_ok_=false;real_warp_lab_ready_=false;
+    }
+    std::uint64_t real_warp_eye_(UINT eye,UINT index,std::array<XrCompositionLayerProjectionView,2>& layers) noexcept {
+        const auto fail=[&](const char* why) -> std::uint64_t {real_warp_drop_frame_(layers);real_warp_fallback_(why);return 0;};
         try {
             if(!real_warp_frame_ok_ || real_warp_frame_!=alternate_frame) return 0;
-            if(!real_warp_depth_ready_(eye)) return 0;
+            if(!real_warp_depth_map_ok_[eye]) return fail("depth map");
             const auto chain=chain_key_(chains_[eye]);
             auto* mirror=own_.game_mirror(chain,index);
             auto* target=own_.runtime_image(chain,index);
-            if(!mirror || !target) {real_warp_fallback_("no image");return 0;}
+            if(!mirror || !target) return fail("no image");
+            auto& layer=layers[eye];
+            /* The image's own geometry (its submitted pose and fov, after the canted turn was taken off): the warp's source. The target is
+               the head motion since the render locate applied to it, so the image moves with the head from the geometry it was drawn for. */
+            const XrPosef base=layer.pose;
+            const SwRigid base_rigid=sw_from_pose(base);
+            const SwRigid delta=sw_from_pose(real_warp_views_[eye].pose)*sw_from_pose(real_warp_render_locate_(eye)).inverse();
+            const XrPosef target_pose=sw_to_pose(delta*base_rigid);
             if(!real_warp_) real_warp_=std::make_unique<LateWarp>();
             LateWarp::Eye data{};
-            if(!LateWarp::build_eye(rendered_views_[eye].pose,rendered_views_[eye].fov,rendered_cameras_[eye].m10,rendered_cameras_[eye].m11,real_warp_views_[eye].pose,data)) {
-                real_warp_fallback_("view-projection");return 0;}
+            if(!LateWarp::build_eye(base,layer.fov,rendered_cameras_[eye].m10,rendered_cameras_[eye].m11,target_pose,data,real_warp_depth_map_[eye].data()))
+                return fail("view-projection");
             const auto game_value=own_.mark_game();
-            if(!own_.wait_game(game_value)) {real_warp_fallback_("game fence");return 0;}
-            if(!real_warp_->run(own_.context(),target,mirror,real_warp_depth_[eye].srv.Get(),data)) {real_warp_fallback_(real_warp_->error());return 0;}
-            real_warp_path_.store(real_warp_->path(),std::memory_order_relaxed);
+            if(!own_.wait_game(game_value)) return fail("game fence");
+            if(!real_warp_->run(own_.context(),target,mirror,real_warp_depth_[eye].srv.Get(),data)) return fail(real_warp_->error());
             const auto value=own_.signal_work();
-            if(!value) {real_warp_fallback_("warp fence");return 0;}
-            real_warp_ms_p50_=real_warp_->p50_ms();real_warp_ms_p90_=real_warp_->p90_ms();
-            layer.pose=real_warp_views_[eye].pose;
+            if(!value) return fail("warp fence");
+            layer.pose=target_pose;
+            real_warp_source_pose_[eye]=base;
+            real_warp_delta_deg_[eye]=delta.angle()*180.0/3.14159265358979323846;
+            real_warp_lab_source_[eye]=mirror;real_warp_lab_target_[eye]=target;
             real_warp_release_[eye]=value;
             real_warp_eye_ok_[eye]=true;
-            if(real_warp_eye_ok_[0] && real_warp_eye_ok_[1]) ++real_warp_warped_;
+            if(real_warp_eye_ok_[0] && real_warp_eye_ok_[1]) {   /* both eyes, one frame: commit only now */
+                ++real_warp_warped_;
+                real_warp_path_.store(real_warp_->path(),std::memory_order_relaxed);
+                real_warp_ms_p50_=real_warp_->p50_ms();real_warp_ms_p90_=real_warp_->p90_ms();
+                real_warp_delta_deg_ring_.add(static_cast<std::int64_t>(std::llround(std::max(real_warp_delta_deg_[0],real_warp_delta_deg_[1])*1000.0)));
+                real_warp_lab_ready_=true;
+            }
             return value;
-        } catch(...) {real_warp_fallback_("exception");return 0;}
+        } catch(...) {return fail("exception");}
     }
     std::string real_warp_json_() const {
         std::string why;std::ostringstream reasons;
@@ -4065,7 +4113,9 @@ public:
          <<",\"fallback_reason\":\""<<json_text(why)<<"\",\"fallback_reasons\":{"<<reasons.str()<<"},\"warp_gpu_ms\":[";
         if(real_late_warp) o<<real_warp_ms_p50_<<','<<real_warp_ms_p90_;else o<<"0,0";
         o<<"],\"pose_age_before_ms\":"<<static_cast<double>(real_warp_age_before_us_.pct(50))/1000.0
-         <<",\"pose_age_after_ms\":"<<static_cast<double>(real_warp_age_after_us_.pct(50))/1000.0<<'}';
+         <<",\"pose_age_after_ms\":"<<static_cast<double>(real_warp_age_after_us_.pct(50))/1000.0
+         <<",\"delta_deg\":["<<static_cast<double>(real_warp_delta_deg_ring_.pct(50))/1000.0<<','
+         <<static_cast<double>(real_warp_delta_deg_ring_.pct(90))/1000.0<<']'<<'}';
         return o.str();}
 
     // 2026-12-07 (PLAN-pacing-crossreview item 4): extra = j (2..3): the j-th in-between slot of a pinned k >= 3, its own extrapolation (display + j T, its own predicted head and
@@ -6521,6 +6571,12 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 spacewarp_not_kept_why=alternate_enabled?"performance mode":!pacer_.active?"pacer off":pacer_.k<2?"full rate":!world_scene?"no world scene":
                     authored_camera?"authored camera":settings_.open()?"settings open":!tracked_pair_()?"no tracked pair":"other";
             }
+            /* The late warp's decision and its fresh locate are made once per frame, before either eye is processed (the alternate-eye
+               order can put eye 1 first). Its head-motion data is per eye and applied in that eye's pass. */
+            if(real_late_warp) real_warp_frame_ok_=real_warp_decide_(frame_.predictedDisplayTime,gameplay,world_scene,authored_camera);
+            else {real_warp_frame_ok_=false;real_warp_eye_ok_={false,false};real_warp_release_={0,0};real_warp_lab_ready_=false;}
+            std::array<bool,2> real_warp_held{};
+            std::array<XrSwapchainImageReleaseInfo,2> real_warp_held_release{};
             for(UINT pass=0;pass<2;++pass) {
                 // v798: alternate-eye processes the fresh eye first, so the stale eye's warp can take near content from its kept image
                 const UINT eye=alternate_enabled && alternate_fresh_eye==1?1u-pass:pass;
@@ -6705,6 +6761,19 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 layers[eye].type=XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
                 layers[eye].pose=uncanted_[eye]?straight_pose:tracked_pair_()?tracked_view_(eye).pose:views_[eye].pose;
                 layers[eye].fov=uncanted_[eye]?straight_fov:tracked_pair_()?tracked_view_(eye).fov:XrFovf{-hfov*.5f,hfov*.5f,vfov*.5f,-vfov*.5f};
+                /* The depth buffer and the game image were rendered in the canted space, then the image was resampled into its submitted
+                   pose and fov (the turn taken off): this is that same layer-image pixel -> rendered-image pixel mapping, so the depth
+                   texel read is the one under the colour texel. */
+                real_warp_depth_map_ok_[eye]=false;
+                if(real_late_warp) {
+                    const WarpFov depth_fov{rendered_views_[eye].fov.angleLeft,rendered_views_[eye].fov.angleRight,
+                        rendered_views_[eye].fov.angleUp,rendered_views_[eye].fov.angleDown};
+                    const auto& ro=rendered_views_[eye].pose.orientation;const auto& lo=layers[eye].pose.orientation;
+                    const auto h=stale_eye_homography(Quaternion{ro.x,ro.y,ro.z,ro.w},depth_fov,
+                        Quaternion{lo.x,lo.y,lo.z,lo.w},WarpFov{layers[eye].fov.angleLeft,layers[eye].fov.angleRight,
+                            layers[eye].fov.angleUp,layers[eye].fov.angleDown});
+                    if(h) {real_warp_depth_map_[eye]=*h;real_warp_depth_map_ok_[eye]=true;}
+                }
                 layers[eye].subImage.swapchain=chains_[eye];
                 layers[eye].subImage.imageRect.extent={static_cast<int32_t>(width_),static_cast<int32_t>(height_)};
                 // Validate the exact base transfer before ANY destination
@@ -6902,14 +6971,16 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 if(observe_final_eye && world_scene)observe_final_eye(eye,images_[eye].at(index).texture);
                 if(eye==0 && !world_scene) gates.band_ready=menu_band_ready=copy_menu_band(images_[0].at(index).texture);
                 if(sw_keep_ && !spacewarp_overlays) keep_spacewarp_eye_(eye,images_[eye].at(index).texture,layers[eye]);  // v1431: the final image, overlays included
-                if(real_late_warp) {if(eye==0) real_warp_frame_ok_=real_warp_decide_(frame_.predictedDisplayTime,gameplay,world_scene,authored_camera);
-                    if(real_warp_frame_ok_) real_warp_eye_(eye,index,layers[eye]);}
+                if(real_late_warp && real_warp_frame_ok_) real_warp_eye_(eye,index,layers);
                 if(eye==0 && sw_capture_next_ui_>=0) {  // v1432 `spacewarp capture`: the next real frame as submitted (overlays included)
                     wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-next-ui",sw_capture_next_ui_);afw_capture_save_(images_[eye].at(index).texture,n);sw_capture_next_ui_=-1;}
                 } catch(...) {xrReleaseSwapchainImage(chains_[eye],&release);throw;}
                 if(slot_real) {sl_eye_tex_[eye]=images_[eye].at(index).texture;slot_hold_eye_(eye);sl_eye_mirror_[eye]=own_device_active_?own_.last_mirror(chain_key_(chains_[eye])):nullptr;}   // reserved slots: the frame thread releases it before the End that shows it
+                else if(real_late_warp && real_warp_eye_ok_[eye]) {   /* held until the other eye's warp decided: either both or neither go out */real_warp_held[eye]=true;real_warp_held_release[eye]=release;}
                 else {SpanClock span(xr_spans,XrSpan::release);checked(xrReleaseSwapchainImage(chains_[eye],&release),"Release game eye");}
             }
+            for(UINT e=0;e<2;++e) if(real_warp_held[e]) {
+                SpanClock span(xr_spans,XrSpan::release);checked(xrReleaseSwapchainImage(chains_[e],&real_warp_held_release[e]),"Release game eye");}
             if(mirror_rects[0] || mirror_rects[1]) {mirror_->end(desktop);++mirrored_frames;}
             if(!world_scene) {
                 // A quad frame copied its duplicated mono image into both eye chains: an older projection replayed later would show that mono

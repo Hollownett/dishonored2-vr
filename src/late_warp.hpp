@@ -35,6 +35,7 @@ public:
         float new_vp[4][4]{};
         float old_from_new[3][4]{};
         float tan4[4]{};
+        float depth_from_src[3][3]{};   /* source-image uv -> the uv of the game image the depth was rendered in (the canted turn) */
     };
     // The public HLSL constant block. Every field row-major; 4x4 matrices are float[4][4].
     struct Constants {
@@ -45,13 +46,17 @@ public:
         float tan4[4];
         float tex_size[4];
         std::uint32_t flags[4];
+        float depth_from_src[3][4];
     };
-    static_assert(sizeof(Constants)==288,"late warp constant layout");
+    static_assert(sizeof(Constants)==336,"late warp constant layout");
     static_assert(sizeof(Constants)%16==0,"late warp constant alignment");
 
     // Reverse-Z projection from the depth terms and the (possibly asymmetric) fov, around `pose` (local space, -z forward).
-    // false: a non-finite or degenerate pose / fov / depth term.
-    static bool build_eye(const XrPosef& old_pose,const XrFovf& fov,double m10,double m11,const XrPosef& new_pose,Eye& out) noexcept {
+    // depth_from_src (row-major 3x3, optional): a source-image uv to game-image uv homography when the depth was rendered for
+    // another image geometry (the canted eye image before it was turned straight). nullptr: identity.
+    // false: a non-finite or degenerate pose / fov / depth term / mapping.
+    static bool build_eye(const XrPosef& old_pose,const XrFovf& fov,double m10,double m11,const XrPosef& new_pose,Eye& out,
+        const double* depth_from_src=nullptr) noexcept {
         try {
             const double tan_l=std::tan(static_cast<double>(fov.angleLeft)),tan_r=std::tan(static_cast<double>(fov.angleRight));
             const double tan_u=std::tan(static_cast<double>(fov.angleUp)),tan_d=std::tan(static_cast<double>(fov.angleDown));
@@ -93,7 +98,10 @@ public:
             for(int i=0;i<3;++i) for(int j=0;j<3;++j) {double s=0;for(int k2=0;k2<3;++k2) s+=vo[i][k2]*rn[j][k2];out.old_from_new[i][j]=static_cast<float>(s);}
             out.tan4[0]=static_cast<float>(tan_l);out.tan4[1]=static_cast<float>(tan_r);
             out.tan4[2]=static_cast<float>(tan_u);out.tan4[3]=static_cast<float>(tan_d);
+            for(int i=0;i<3;++i) for(int j=0;j<3;++j)
+                out.depth_from_src[i][j]=static_cast<float>(depth_from_src?depth_from_src[i*3+j]:(i==j?1.0:0.0));
             for(int i=0;i<4;++i) for(int j=0;j<4;++j) if(!std::isfinite(out.old_vp[i][j]) || !std::isfinite(out.inv_old_vp[i][j]) || !std::isfinite(out.new_vp[i][j])) return false;
+            for(int i=0;i<3;++i) for(int j=0;j<3;++j) if(!std::isfinite(out.depth_from_src[i][j])) return false;
             return true;
         } catch(...) {return false;}
     }
@@ -213,6 +221,7 @@ private:
         c.tex_size[0]=static_cast<float>(w);c.tex_size[1]=static_cast<float>(h);
         c.tex_size[2]=1.f/static_cast<float>(w);c.tex_size[3]=1.f/static_cast<float>(h);
         c.flags[0]=1u;
+        for(int i=0;i<3;++i) for(int j=0;j<3;++j) c.depth_from_src[i][j]=eye.depth_from_src[i][j];
         std::memcpy(mapped.pData,&c,sizeof c);
         ctx->Unmap(constants_.Get(),0);
         return true;
@@ -332,11 +341,17 @@ cbuffer Warp : register(b0) {
     float4 tan4;      /* left, right, up, down (positive tangents) */
     float4 texSize;   /* w, h, 1/w, 1/h */
     uint4 flags;      /* x: 1 = depth aware */
+    float4 depthFromSrc[3];   /* source uv -> the uv of the rendered depth image */
 };
 Texture2D<float4> colourTex : register(t0);
 Texture2D<float> depthTex : register(t1);
 SamplerState linearClamp : register(s0);
 RWTexture2D<float4> outTex : register(u0);
+float2 DepthUv(float2 uv) {
+    const float3 p=float3(uv,1.0);
+    const float x=dot(depthFromSrc[0].xyz,p),y=dot(depthFromSrc[1].xyz,p),w=dot(depthFromSrc[2].xyz,p);
+    return abs(w)<1e-9 ? uv : float2(x/w,y/w);
+}
 float3 RayNew(float2 uv) {
     const float2 ndc=float2(uv.x*2.0-1.0,1.0-uv.y*2.0);
     return float3(ndc.x*(ndc.x<0.0?tan4.x:tan4.y),ndc.y*(ndc.y<0.0?tan4.w:tan4.z),-1.0);
@@ -368,7 +383,7 @@ float2 WarpUv(float2 uv) {
     float2 src=RotationUv(uv);
     if (flags.x!=0u) {
         [unroll] for (int i=0;i<2;++i) {
-            const float d=depthTex.SampleLevel(linearClamp,src,0.0);
+            const float d=depthTex.SampleLevel(linearClamp,DepthUv(src),0.0);
             if (d<=1e-6) break;   /* far plane / sky: rotation only */
             const float3 world=WorldFromOld(src,d);
             const float2 projected=ProjectNew(world);

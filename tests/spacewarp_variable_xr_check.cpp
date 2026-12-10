@@ -66,6 +66,55 @@ bool lab_gpu_done() {return now_ns()>=gpu_done_at.load();}
 double gm_total=0,gm_delay=0;std::uint64_t gm_n=0;   // LAB_GEN_MS report
 std::atomic<std::int64_t> slot_gpu_done{0};std::atomic<std::int64_t> lab_period_ns{11'111'111};   // slots rows: the last real frame's GPU done (a serial GPU queue; the game waits for it before its next Present: one frame in flight)
 void wait_gpu() {if(d2vr::GameXr::lab_real_end.load()) while(!lab_gpu_done()) YieldProcessor();}
+// LAB_REAL_LATE_WARP_CHECK (with LAB_REAL_LATE_WARP=1 and LAB_OWN_DEVICE=1): at a real frame's End, with a still head, the late warp
+// must submit the unwarped layer pose (delta ~ identity) and the same image as its source. The source is a smooth gradient, so a
+// half-texel geometry error would show in the pixel compare.
+bool lab_real_warp_check=false;
+struct RealWarpLab {std::uint64_t frames{},pixels{},bad_pose{},bad_delta{},bad_pixel{},max_pixel{},canted{};double max_pose{},max_delta{};};
+RealWarpLab rw_lab;
+std::array<ComPtr<ID3D11Texture2D>,2> rw_stage_source{},rw_stage_target{};
+void rw_lab_check(const XrFrameEndInfo* end) {
+    if(!lab_real_warp_check || !lab_xr || !end || end->layerCount<=0 || !end->layers || !end->layers[0]) return;
+    if(end->layers[0]->type!=XR_TYPE_COMPOSITION_LAYER_PROJECTION || !d2vr::GameXr::lab_real_end.load()) return;
+    auto& xr=*lab_xr;
+    if(!xr.real_warp_lab_ready_ || rw_lab.frames>=40) return;
+    const auto* pl=reinterpret_cast<const XrCompositionLayerProjection*>(end->layers[0]);
+    if(pl->viewCount!=2 || !pl->views) return;
+    xr.real_warp_lab_ready_=false;++rw_lab.frames;
+    for(UINT e=0;e<2;++e) {
+        const auto& got=pl->views[e].pose;const auto& want=xr.real_warp_source_pose_[e];
+        const double dp=std::hypot(std::hypot(static_cast<double>(got.position.x-want.position.x),
+            static_cast<double>(got.position.y-want.position.y)),static_cast<double>(got.position.z-want.position.z));
+        const double dq=std::hypot(std::hypot(static_cast<double>(got.orientation.x-want.orientation.x),
+            static_cast<double>(got.orientation.y-want.orientation.y)),
+            std::hypot(static_cast<double>(got.orientation.z-want.orientation.z),static_cast<double>(got.orientation.w-want.orientation.w)));
+        const double err=std::max(dp,dq);rw_lab.max_pose=std::max(rw_lab.max_pose,err);if(err>1e-4) ++rw_lab.bad_pose;
+        rw_lab.max_delta=std::max(rw_lab.max_delta,xr.real_warp_delta_deg_[e]);if(xr.real_warp_delta_deg_[e]>0.05) ++rw_lab.bad_delta;
+        auto* source=xr.real_warp_lab_source_[e];auto* target=xr.real_warp_lab_target_[e];
+        if(!source || !target || rw_lab.frames>20) continue;
+        ComPtr<ID3D11Device> device;target->GetDevice(&device);auto* ctx=xr.own_.context();
+        if(!device || !ctx) continue;
+        D3D11_TEXTURE2D_DESC sd{};source->GetDesc(&sd);D3D11_TEXTURE2D_DESC td{};target->GetDesc(&td);
+        if(sd.Width!=td.Width || sd.Height!=td.Height || sd.Format!=td.Format) {++rw_lab.bad_pixel;continue;}
+        const auto stage=[&](ComPtr<ID3D11Texture2D>& slot) -> ID3D11Texture2D* {
+            D3D11_TEXTURE2D_DESC d=td;d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;d.MiscFlags=0;
+            if(slot) {D3D11_TEXTURE2D_DESC h{};slot->GetDesc(&h);if(h.Width==d.Width && h.Height==d.Height && h.Format==d.Format) return slot.Get();}
+            slot.Reset();return SUCCEEDED(device->CreateTexture2D(&d,nullptr,&slot))?slot.Get():nullptr;};
+        auto* ss=stage(rw_stage_source[e]);auto* ts=stage(rw_stage_target[e]);
+        if(!ss || !ts) {++rw_lab.bad_pixel;continue;}
+        ctx->CopyResource(ss,source);ctx->CopyResource(ts,target);
+        D3D11_MAPPED_SUBRESOURCE sm{},tm{};
+        if(FAILED(ctx->Map(ss,0,D3D11_MAP_READ,0,&sm)) || FAILED(ctx->Map(ts,0,D3D11_MAP_READ,0,&tm))) {
+            if(sm.pData) ctx->Unmap(ss,0);if(tm.pData) ctx->Unmap(ts,0);++rw_lab.bad_pixel;continue;}
+        int worst=0;
+        for(UINT y=0;y<td.Height;y+=3) for(UINT x=0;x<td.Width;x+=3) {
+            const auto* a=static_cast<const unsigned char*>(sm.pData)+static_cast<std::size_t>(y)*sm.RowPitch+x*4;
+            const auto* b=static_cast<const unsigned char*>(tm.pData)+static_cast<std::size_t>(y)*tm.RowPitch+x*4;
+            for(int c=0;c<4;++c) worst=std::max(worst,std::abs(static_cast<int>(a[c])-static_cast<int>(b[c])));++rw_lab.pixels;}
+        ctx->Unmap(ss,0);ctx->Unmap(ts,0);
+        rw_lab.max_pixel=std::max(rw_lab.max_pixel,static_cast<std::uint64_t>(worst));if(worst>3) ++rw_lab.bad_pixel;
+    }
+}
 // 2026-12-05 (step 2): which runtime calls overlap in time on different threads (SteamVR runs only; the v1421/v1583 invariant: the frame thread is idle
 // for a whole Present, bar its xrWaitFrame). kinds: wait begin end locate acquire image-wait release
 constexpr const char* ov_names[]={"wait","begin","end","locate","acquire","image-wait","release"};
@@ -118,6 +167,7 @@ XrResult XRAPI_CALL end_hook(XrSession s,const XrFrameEndInfo* i) {
         {std::lock_guard<std::mutex> l(hooks);steamvr_end_phase.push_back(ph);}
         if(std::getenv("LAB_DEADLINE") && ph>std::atof(std::getenv("LAB_DEADLINE"))) {steamvr_last_late=true;steamvr_skip=true;++steamvr_late_ends;}}
     const auto r=sim::end_frame(s,i);
+    if(XR_SUCCEEDED(r)) rw_lab_check(i);
     // SteamVR's "App Submit" is taken as the xrEndFrame RETURN time (SteamVR's own End cost is inside the delay). submit delay = return - the slot's opening (steamvr_wait's grid; equal to the wait's return unless the caller came late).
     double sub_ms=-1;if(steamvr && i) {const auto ret=now_ns();std::lock_guard<std::mutex> l(hooks);const auto w=wait_ret_at.find(i->displayTime);if(w!=wait_ret_at.end()) {sub_ms=static_cast<double>(ret-w->second)*1e-6;
         if(std::getenv("LAB_SUBMIT_RULE") && sub_ms*1e6>std::atof(std::getenv("LAB_SUBMIT_RULE"))*static_cast<double>(sim::control.period)) {steamvr_last_late=true;steamvr_skip=true;++steamvr_late_ends;}}}
@@ -309,6 +359,12 @@ std::pair<double,double> off_line(const std::vector<std::pair<double,double>>& p
 Result run(const Case& k) {
     ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;D3D_FEATURE_LEVEL level{};
     if(FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,&level,&context))) {require(false,"device");return {};}
+    lab_real_warp_check=std::getenv("LAB_REAL_LATE_WARP_CHECK")!=nullptr;
+    /* the simulator's runtime FOV: the check's asymmetric one makes canted_fov turn the view (an identity turn would not test the
+       uncant or the depth mapping); every other row keeps the symmetric test FOV */
+    if(lab_real_warp_check) {sim::optical_fov[0]=-.95f;sim::optical_fov[1]=.75f;sim::optical_fov[2]=.72f;sim::optical_fov[3]=-.88f;}
+    else {sim::optical_fov[0]=-.8f;sim::optical_fov[1]=.8f;sim::optical_fov[2]=.8f;sim::optical_fov[3]=-.8f;}
+    rw_lab={};rw_stage_source={};rw_stage_target={};
     const auto period=static_cast<XrDuration>(1e9/k.hz);lab_period_ns=period;
     if(std::getenv("LAB_TRUTH")) {ComPtr<ID3D11Multithread> mt;if(SUCCEEDED(context.As(&mt))) mt->SetMultithreadProtected(TRUE);   // the End's copy runs on the frame thread
         truth_walk=k.walk;truth_far=k.far_m;truth_c={k.far_m+k.walk*(k.warm_s+k.seconds/2),k.far_m*.4,1.65};truth_ends.clear();truth_on=false;}
@@ -329,7 +385,14 @@ Result run(const Case& k) {
     const auto texture=[&](DXGI_FORMAT format,UINT bind,const void* data) {
         D3D11_TEXTURE2D_DESC d{};d.Width=d.Height=size;d.MipLevels=d.ArraySize=1;d.Format=format;d.SampleDesc.Count=1;d.BindFlags=bind;
         D3D11_SUBRESOURCE_DATA s{data,size*4,0};ComPtr<ID3D11Texture2D> t;require(SUCCEEDED(device->CreateTexture2D(&d,&s,&t)),"texture");return t;};
-    const std::vector<unsigned char> grey(size*size*4,120);const std::vector<float> far_depth(size*size,.01f);
+    const std::vector<unsigned char> grey=[&] {
+        std::vector<unsigned char> v(size*size*4,120);
+        if(lab_real_warp_check) for(UINT y=0;y<size;++y) for(UINT x=0;x<size;++x) {
+            auto* p=v.data()+(static_cast<std::size_t>(y)*size+x)*4;
+            p[0]=static_cast<unsigned char>(x*4);p[1]=static_cast<unsigned char>(y*4);
+            p[2]=static_cast<unsigned char>((x+y)*2);p[3]=255;
+        }
+        return v;}();const std::vector<float> far_depth(size*size,.01f);
     const auto left=texture(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,0,grey.data()),right=texture(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,0,grey.data());
     const auto dl=texture(DXGI_FORMAT_R32_FLOAT,D3D11_BIND_SHADER_RESOURCE,far_depth.data()),dr=texture(DXGI_FORMAT_R32_FLOAT,D3D11_BIND_SHADER_RESOURCE,far_depth.data());
     Result out;
@@ -340,6 +403,7 @@ Result run(const Case& k) {
         d2vr::GameXr::steamvr_game_thread_end=std::getenv("LAB_GAME_THREAD_END")!=nullptr;d2vr::GameXr::gt_tripped_=false;d2vr::GameXr::own_device_wanted=std::getenv("LAB_OWN_DEVICE")?2:0;   /* the product's SteamVR path: session on the mod's own device, 8 gen stores (2 = even without a runtime name) */
         d2vr::GameXr::real_late_warp=std::getenv("LAB_REAL_LATE_WARP")!=nullptr;   /* step a: the lab has no own device (LAB_OWN_DEVICE off), so the fallback is the expected path and is counted */
         d2vr::GameXr xr(device.Get(),size,size,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,nullptr,true,true,true,true,1,{}, {},true,&dispatch);
+        xr.canted_views=lab_real_warp_check;   /* the check renders (records) a canted symmetric frustum, as the game does */
         xr.delivery_variant=std::getenv("LAB_GAME_THREAD_END")?4:3;   /* v1721 defaults to E (End on the game thread); the one-thread rows keep the pinned D End unless the game-thread End is asked for */
         if(const char* g=std::getenv("LAB_GUARD")) xr.slot_guard_pct=std::atoi(g);xr.spacewarp_force_inline=k.steamvr;xr.spacewarp_force_one_thread=xr.spacewarp_one_thread=k.steamvr && std::getenv("LAB_ONE_THREAD");d2vr::safe_mid::mask=d2vr::safe_mid::mask_all;d2vr::safe_mid::hooks_ok=true;d2vr::safe_mid::waits_ok=true;
         xr.spacewarp_per_slot=std::getenv("LAB_PER_SLOT")!=nullptr;xr.vd_pin_k3=std::getenv("LAB_VD_K3")!=nullptr;xr.steamvr_pinned_k_force=std::getenv("LAB_PIN_K")?std::atoi(std::getenv("LAB_PIN_K")):0;xr.steamvr_half_pinned=!std::getenv("LAB_AUTO_RATE");xr.steamvr_pacing=std::getenv("LAB_FLOW")!=nullptr;xr.steamvr_resize_recover=!std::getenv("LAB_LEGACY_RESIZE");xr.steamvr_queue_half_horizon=!std::getenv("LAB_QH_OLD_HORIZON");xr.steamvr_queue_half=std::getenv("LAB_QUEUE_HALF") && std::atoi(std::getenv("LAB_QUEUE_HALF"))==1;xr.steamvr_queued_real=!(std::getenv("LAB_QUEUED") && std::atoi(std::getenv("LAB_QUEUED"))==0);   // 2026-12-05 (step 2): LAB_QUEUED=0 the real frame waits for its slot, 1 (default) it is queued
@@ -402,7 +466,19 @@ Result run(const Case& k) {
             if(xr.tracking_views()) {
                 const auto& v=*xr.tracking_views();const auto& q=samples[static_cast<std::size_t>(k.depth)];
                 for(UINT eye=0;eye<2;++eye) {
-                    xr.record_rendered_eye(eye,v[eye].fov);d2vr::WarpCamera c{};
+                    if(lab_real_warp_check) {
+                        /* A canted render record, as the game writes it: the runtime's asymmetric FOV turned into its symmetric
+                           canted frustum, so the late warp's uncant and depth mapping are exercised (not an identity turn). */
+                        const auto& f=v[eye].fov;
+                        if(const auto cant=d2vr::canted_fov(f.angleLeft,f.angleRight,f.angleUp,f.angleDown)) {
+                            const auto& o=v[eye].pose.orientation;
+                            const auto q2=d2vr::normalized(d2vr::multiplied(d2vr::Quaternion{o.x,o.y,o.z,o.w},
+                                d2vr::Quaternion{cant->rotation[0],cant->rotation[1],cant->rotation[2],cant->rotation[3]}));
+                            const XrQuaternionf recorded{static_cast<float>(q2.x),static_cast<float>(q2.y),static_cast<float>(q2.z),static_cast<float>(q2.w)};
+                            xr.record_rendered_eye(eye,{-cant->half_x,cant->half_x,cant->half_y,-cant->half_y},&recorded);
+                        } else xr.record_rendered_eye(eye,f);
+                    } else xr.record_rendered_eye(eye,v[eye].fov);
+                    d2vr::WarpCamera c{};
                     // the game camera: the tracked view in a play space turned by `yaw` about the world's up (z), at the player
                     const double cs=std::cos(q.yaw),sn=std::sin(q.yaw);const auto& p=v[eye].pose.position;
                     const double lx=-p.z,ly=-p.x;c.pose.position={q.x+cs*lx-sn*ly,q.y+sn*lx+cs*ly,p.y};
@@ -457,6 +533,7 @@ Result run(const Case& k) {
         {std::lock_guard<std::mutex> ol(ov_mutex);for(std::size_t a=0;a<7;++a) for(std::size_t b=a;b<7;++b) if(overlaps[a][b]) {
             out.overlap_text+=std::string(" ")+ov_names[a]+"x"+ov_names[b]+"="+std::to_string(overlaps[a][b]);if(a!=0 && b!=0) out.overlap_other+=overlaps[a][b];if(a!=0 && b!=0 && b<=2) out.overlap_frame+=overlaps[a][b];}}   /* begin/end against begin/end on another thread */
         out.gt=xr.gt_json_();out.real_warp=xr.real_warp_json_();
+        if(lab_real_warp_check) rw_lab.canted=xr.uncanted_eyes;
         if(std::getenv("LAB_COUNTERS")) {const auto b=xr.spacewarp_brief_json();const auto i=b.find("\"pacing\"");std::printf("   pacer: %s | %.160s\n",i==std::string::npos?"?":b.substr(i,b.find('}',i)-i+1).c_str(),xr.pacer_status_json().c_str());}
         if(std::getenv("LAB_COUNTERS")) std::printf("   counters: late_slot %llu late_wait %llu steam aimed %llu gone %llu resets %llu inline_late %llu gen %llu sent %llu\n",
             (unsigned long long)xr.spacewarp_late_slot,(unsigned long long)xr.spacewarp_late_wait,(unsigned long long)xr.spacewarp_steam_aimed,(unsigned long long)xr.spacewarp_steam_gone,
@@ -563,6 +640,18 @@ void safe(const Case& k,const Result& r) {
         require(r.overlap_frame==0,n+": no Begin/End overlapping another Begin/End");require(r.gt.find("\"tripped\":0")!=std::string::npos,n+": the latch did not trip: "+r.gt);}
     require(r.owner_violations<=1,n+": every frame call from one thread (SteamVR; one hand-over to the frame thread): "+std::to_string(r.owner_violations)+" changes");
     if(r.ends_close) std::printf("   %s: %llu frame ends closer than 3/4 period (SteamVR: two submits in one compositor frame)\n",n.c_str(),static_cast<unsigned long long>(r.ends_close));require(r.failures==0,n+": no spacewarp failure");require(r.stuck==0,n+": never stuck");require(r.backwards==0,n+": display times go forward");
+    if(lab_real_warp_check) {
+        std::printf("   real-warp check: %llu frames (%llu canted), pose err max %.2e (%llu over 1e-4), delta max %.3f deg (%llu over 0.05), image max %llu (%llu bad, %llu pixels)%c",
+            static_cast<unsigned long long>(rw_lab.frames),static_cast<unsigned long long>(rw_lab.canted),rw_lab.max_pose,static_cast<unsigned long long>(rw_lab.bad_pose),
+            rw_lab.max_delta,static_cast<unsigned long long>(rw_lab.bad_delta),
+            static_cast<unsigned long long>(rw_lab.max_pixel),static_cast<unsigned long long>(rw_lab.bad_pixel),
+            static_cast<unsigned long long>(rw_lab.pixels),10);
+        require(rw_lab.frames>0,n+": the late warp ran on a real frame with the own device on");
+        require(rw_lab.canted>0,n+": the check ran with the canted render path (uncanted frames)");
+        require(rw_lab.bad_pose==0,n+": a still head submits the unwarped layer pose (within 1e-4)");
+        require(rw_lab.bad_delta==0,n+": a still head has delta ~ identity");
+        require(rw_lab.bad_pixel==0,n+": the warped image equals its source (within 3/255)");
+    }
 }
 }
 int lab(int argc,char** argv);
