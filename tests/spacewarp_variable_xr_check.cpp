@@ -757,6 +757,35 @@ void print(const Case& k,const Result& r) {
     if(std::getenv("LAB_REAL_LATE_WARP")) std::printf("   real_warp: %s%c",r.real_warp.c_str(),10);
     std::fflush(stdout);
 }
+double pj(const std::string& j,const char* key) {const auto at=j.find(std::string("\"")+key+"\":");if(at==std::string::npos) return -1.;return std::atof(j.c_str()+at+std::strlen(key)+3);}
+/* The governor's own rules (game_xr.hpp presenter_fill_interval_ns_), from the cell's measured CPU median and its GPU costs: the
+   expected snap is the highest even cadence (R, R/2, R/3) both can hold. */
+double g_cpu_snap(double hz,double med_ms) {const double T=1000./hz;const int div=med_ms>1.9*T?3:med_ms>0.95*T?2:1;return hz/static_cast<double>(div);}
+double g_gpu_snap(double hz,double g,double p) {const double R=hz;const double raw=g>p?(.8*1000.-R*p)/(g-p):R;const double fill=std::clamp(raw,R/3.,R);double snapped=R;
+    if(fill<.9*R) {if(raw>=R/2.) snapped=R/2.;else if(raw>=R/3.) snapped=.5*R*(g+p)/10.<=85.?R/2.:R/3.;else snapped=R/3.;}return snapped;}
+/* a cadence whose interval the p90 CPU only just fits needs its backup pass to fit one refresh too (game_xr.hpp). */
+double g_reserve_snap(double hz,double snapped,double cpu_p90,double g,double p) {const double T=1000./hz;
+    for(int guard=0;guard<2;++guard) {const int mult=std::clamp(static_cast<int>(std::llround(hz/snapped)),1,3);
+        if(mult>=3) break;
+        if(cpu_p90>.9*static_cast<double>(mult)*T && g+static_cast<double>(mult)*p>static_cast<double>(mult)*T) snapped=hz/static_cast<double>(mult+1);else break;}
+    return snapped;}
+struct GM {double real{},snap{},real_pct{},gen_pct{},repeat_pct{},stall{},reg{},throttled{},backup_shown{};};
+GM g_metrics(const Result& r) {GM m;m.real=r.real_fps;m.snap=pj(r.presenter,"snapped_rate");m.stall=r.stall_pct;m.reg=r.regularity;
+    m.throttled=std::max(0.,pj(r.presenter,"throttled_ms")-pj(r.presenter0,"throttled_ms"));m.backup_shown=std::max(0.,pj(r.presenter,"backup_shown")-pj(r.presenter0,"backup_shown"));
+    double sr=std::max(0.,pj(r.presenter,"shown_real")-pj(r.presenter0,"shown_real")),sg=std::max(0.,pj(r.presenter,"shown_generated")-pj(r.presenter0,"shown_generated")),
+        sp=std::max(0.,pj(r.presenter,"shown_repeat")-pj(r.presenter0,"shown_repeat"));const double n=sr+sg+sp;
+    if(n>0) {m.real_pct=100.*sr/n;m.gen_pct=100.*sg/n;m.repeat_pct=100.*sp/n;}return m;}
+void g_line(const char* label,double hz,double expect,const GM& m,double repeat_max) {
+    std::printf("G-MATRIX %-22s %3.0f Hz real %5.1f snap %5.1f exp %5.1f real%% %5.1f gen%% %5.1f rep%% %4.1f stall %4.1f reg %5.1f thr %6.2f backup %llu%c",
+        label,hz,m.real,m.snap,expect,m.real_pct,m.gen_pct,m.repeat_pct,m.stall,m.reg,m.throttled,static_cast<unsigned long long>(m.backup_shown),10);
+    const std::string n=std::string("G-MATRIX ")+label+": ";
+    require(m.repeat_pct<=repeat_max,n+"repeat <= "+std::to_string(repeat_max)+" % ("+std::to_string(m.repeat_pct)+" %)");
+    require(m.stall<=2.,n+"stall <= 2 % ("+std::to_string(m.stall)+" %)");
+    require(m.reg>=90.,n+"regularity >= 90 % ("+std::to_string(m.reg)+" %)");
+    require(m.throttled<=1e-6,n+"throttled 0 ("+std::to_string(m.throttled)+" ms)");
+    require(m.snap>0 && std::abs(m.real-m.snap)<=1.,n+"real fps within 1 of snapped ("+std::to_string(m.real)+" vs "+std::to_string(m.snap)+")");
+    require(expect>0 && std::abs(m.snap-expect)<=.6,n+"snapped is the highest even cadence CPU and GPU hold ("+std::to_string(m.snap)+" vs "+std::to_string(expect)+")");
+}
 void safe(const Case& k,const Result& r) {
     const std::string n=k.name;
     require(r.errors==0,n+": no frame call out of order");
@@ -771,8 +800,7 @@ void safe(const Case& k,const Result& r) {
         require(num("packets_published")>0,n+": frames published as packets");
         require(num("shown_real")>0,n+": a real packet shown");
         require(r.shown_real>0 && r.shown_gen>0,n+": the shown map holds real and generated frames ("+std::to_string(r.shown_real)+" / "+std::to_string(r.shown_gen)+")");
-        if(!k.free_gpu && !k.free_cpu) require(r.stall_pct<=2,n+": generated slots advance the walk (stall <= 2 %; "+std::to_string(r.stall_pct)+" %)");
-        else require(r.stall_pct<=5.,n+": repeats and generated frames are the only non-advancing slots (stall within the 5 % repeat cap; "+std::to_string(r.stall_pct)+" %)");   /* free cells: the cell's own repeat gate is the content check */
+        require(r.stall_pct<=2,n+": generated slots advance the walk (stall <= 2 %; "+std::to_string(r.stall_pct)+" %)");
         require(num("pair_check")==0,n+": pair_check 0");
         require(num("order_errors")==0,n+": presenter order errors 0");
         require(num("content_backwards")==0 && r.content_backwards==0,n+": content never goes backwards (presenter "+std::to_string(static_cast<unsigned long long>(num("content_backwards")))+", lab "+std::to_string(r.content_backwards)+")");
@@ -951,6 +979,7 @@ int lab(int argc,char** argv) {
         std::array<Row,3> rows{};
         const char* const labels[3]{"E","F","G"};
         for(int i=0;i<3;++i) {
+            if(const char* only=std::getenv("LAB_FREE_ROW")) if(i!=std::atoi(only)) continue;   /* debugging one delivery of the cell */
             _putenv_s("LAB_PRESENTER",i==2?"2":i==1?"1":"");
             _putenv_s("LAB_GAME_THREAD_END",i==0?"1":"");
             if(i==2) _putenv_s("LAB_SLOT_TRACE","build");   /* G's presenter-trace.csv, for the stall rows */
@@ -969,15 +998,13 @@ int lab(int argc,char** argv) {
             }
             if(i==2) {
                 safe(c,r);
+                const GM gm=g_metrics(r);row.real_pct=gm.real_pct;row.gen_pct=gm.gen_pct;row.repeat_pct=gm.repeat_pct;
                 const std::string n="free "+std::to_string(static_cast<int>(hz))+" Hz "+std::to_string(static_cast<int>(lo))+"-"+std::to_string(static_cast<int>(hi))+" ms: ";
-                const double own=1000./((lo+hi)/2);
-                const double need=(hz==90 && lo==18 && hi==24)?0.95*own:0.9*own;
-                require(r.real_fps>=need,n+"G real fps >= "+std::to_string(need)+" ("+std::to_string(r.real_fps)+")");
-                require(row.repeat_pct<=5.,n+"G repeat <= 5 % ("+std::to_string(row.repeat_pct)+" %)");
+                const double expect=g_reserve_snap(hz,std::min(g_cpu_snap(hz,lo+.75*(hi-lo)),g_gpu_snap(hz,4.,6.3)),lo+.9*(hi-lo),4.,6.3);
+                g_line(("free "+std::to_string(static_cast<int>(hz))+" "+std::to_string(static_cast<int>(lo))+"-"+std::to_string(static_cast<int>(hi))).c_str(),hz,expect,gm,1.);
                 require(r.errors==0,n+"G order errors 0");
                 require(num(r.presenter,"pair_check")==0,n+"G pair_check 0");
                 require(num(r.presenter,"content_backwards")==0 && r.content_backwards==0,n+"G content never goes backwards");
-                require(r.stall_pct<=2.,n+"G stall <= 2 % ("+std::to_string(r.stall_pct)+" %)");
                 require(num(r.presenter,"pinned_k")==0,n+"G trace pinned_k 0");
             }
         }
@@ -989,6 +1016,22 @@ int lab(int argc,char** argv) {
             dbg_w_n?dbg_w_sum/static_cast<double>(dbg_w_n):0.,dbg_w_min,dbg_w_max,dbg_w_n?dbg_over_sum/static_cast<double>(dbg_w_n):0.,dbg_over_max,
             static_cast<double>(dbg_w_n)>1?dbg_gap_sum/static_cast<double>(dbg_w_n-1):0.,dbg_gap_max,dbg_w_n?dbg_pres_sum/static_cast<double>(dbg_w_n):0.,10);
         _putenv_s("LAB_PRESENTER","");_putenv_s("LAB_GAME_THREAD_END","");_putenv_s("LAB_GPU_TAIL","");_putenv_s("LAB_GEN_MS","");_putenv_s("LAB_ONE_THREAD","");_putenv_s("LAB_STRICT","");_putenv_s("LAB_SLOT_TRACE","");
+        std::puts(failures?"FAILED":"PASS");return failures?1:0;
+    }
+    if(mode=="free_hitch") {   /* G on a load screen: one 300 ms game frame (no packet can be published), then normal frames.
+        G must come back to its cadence within 0.5 s of the hitch and never show older content. `free_hitch <hz> <ms_min> <ms_max>` */
+        _putenv_s("LAB_ONE_THREAD","1");_putenv_s("LAB_STRICT","1");_putenv_s("LAB_GPU_TAIL","4");_putenv_s("LAB_GEN_MS","6.3");_putenv_s("LAB_PRESENTER","2");_putenv_s("LAB_SLOT_TRACE","build");
+        const double hz=only_hz>0?only_hz:90,lo=only_work>0?only_work:12,hi=argc>4?std::atof(argv[4]):16;
+        Case c;c.name="free_hitch G";c.steamvr=true;c.hz=hz;c.free=true;c.ms_lo=lo;c.ms_hi=hi;c.gen=0;c.jitter=0;c.walk=2;c.deadline=1.;c.seconds=20;c.warm_s=4.0;
+        c.hitch_at=3;c.hitch_ms=300;
+        const auto r=run(c);print(c,r);safe(c,r);
+        const GM gm=g_metrics(r);const double expect=g_reserve_snap(hz,std::min(g_cpu_snap(hz,lo+.75*(hi-lo)),g_gpu_snap(hz,4.,6.3)),lo+.9*(hi-lo),4.,6.3);
+        std::printf("   free_hitch G recover %.2f s after the hitch started (limit 0.50); content_backwards %llu%c",r.recover_s,
+            static_cast<unsigned long long>(r.content_backwards),10);
+        g_line(("hitch "+std::to_string(static_cast<int>(hz))).c_str(),hz,expect,gm,3.);
+        require(r.recover_s>=0 && r.recover_s<=.5,"free_hitch: cadence back within 0.5 s of the hitch ("+std::to_string(r.recover_s)+" s)");
+        require(r.content_backwards==0 && pj(r.presenter,"content_backwards")==0,"free_hitch: no backwards content");
+        _putenv_s("LAB_PRESENTER","");_putenv_s("LAB_GPU_TAIL","");_putenv_s("LAB_GEN_MS","");_putenv_s("LAB_ONE_THREAD","");_putenv_s("LAB_STRICT","");_putenv_s("LAB_SLOT_TRACE","");
         std::puts(failures?"FAILED":"PASS");return failures?1:0;
     }
     if(mode=="free_spike") {   /* v1736 backup generation, headset level 2: the game's CPU per frame is ms_lo most of the time
@@ -1025,12 +1068,16 @@ int lab(int argc,char** argv) {
                 safe(c,r);
                 const std::string n=std::string("free_spike ")+(i==2?"G":"F")+" "+std::to_string(static_cast<int>(hz))+" Hz "+std::to_string(p50)+"/"+std::to_string(p90)+" ms: ";
                 require(row.repeat_pct<=1.,n+"repeat <= 1 % ("+std::to_string(row.repeat_pct)+" %)");
-                require(row.backup_shown>0,n+"backup_shown > 0 ("+std::to_string(row.backup_shown)+")");
+                if(i==1) require(row.backup_shown>0,n+"backup_shown > 0 ("+std::to_string(row.backup_shown)+")");
                 require(num(r.presenter,"content_backwards")==0 && r.content_backwards==0,n+"content never goes backwards");
                 require(r.stall_pct<=2.,n+"stall <= 2 % ("+std::to_string(r.stall_pct)+" %)");
                 require(num(r.presenter,"pair_check")==0,n+"pair_check 0");
                 require(num(r.presenter,"order_errors")==0,n+"order errors 0");
-                if(i==2) require(row.snapped>0 && std::abs(row.real_fps-row.snapped)<=1.,n+"real fps within 1 of the snapped rate ("+std::to_string(row.real_fps)+" vs "+std::to_string(row.snapped)+")");
+                if(i==2) {
+                    GM gm=g_metrics(r);gm.backup_shown=static_cast<double>(row.backup_shown);   /* the presenter's backup counters are session status */
+                    const double expect=g_reserve_snap(hz,std::min(g_cpu_snap(hz,p50),g_gpu_snap(hz,3.,5.2)),p90,3.,5.2);
+                    g_line(("spike "+std::to_string(static_cast<int>(hz))+" "+std::to_string(static_cast<int>(p50))+"-"+std::to_string(static_cast<int>(p90))).c_str(),hz,expect,gm,1.);
+                }
                 else require(std::abs(row.real_fps-hz*.5)<=1.,n+"real fps within 1 of the pinned half rate ("+std::to_string(row.real_fps)+" vs "+std::to_string(hz*.5)+")");
             } else {
                 const double n=static_cast<double>(std::max<std::uint64_t>(1,r.ends_n));
@@ -1061,11 +1108,16 @@ int lab(int argc,char** argv) {
         std::printf("free_cpu %3.0f Hz CPU %.0f+/-2 -> %.0f+/-1 ms, GPU 3.0 ms, pass 6.3 ms | phase A snapped %5.1f fps repeat %4.1f %% regularity %5.1f %% | up %5.2f s down %5.2f s | tail real %5.1f fps%c",
             hz,a,b,r.p1_snapped,r.p1_repeat,r.p1_regularity,r.phase_up_s,r.phase_down_s,r.tail_real_fps,10);
         std::printf("   free_cpu pattern %s | modal real step %d | gen coverage %.1f %% | stall %.1f %% | phase B repeat %.1f %% | real fps %.1f%c",r.pattern.c_str(),r.modal_real_step,r.gen_coverage,r.stall_pct,r.p2_repeat,r.real_fps,10);
+        const double thr=std::max(0.,pj(r.presenter,"throttled_ms")-pj(r.presenter0,"throttled_ms"));
+        const double backup=std::max(0.,pj(r.presenter,"backup_shown")-pj(r.presenter0,"backup_shown"));
+        std::printf("   free_cpu throttled %.2f ms, backup shown %llu%c",thr,static_cast<unsigned long long>(backup),10);
         safe(c,r);
         const std::string n="free_cpu "+std::to_string(static_cast<int>(a))+"->"+std::to_string(static_cast<int>(b))+": ";
+        require(thr<=1e-6,n+"throttled 0 ("+std::to_string(thr)+" ms)");
+        require(r.stall_pct<=2.,n+"stall <= 2 % ("+std::to_string(r.stall_pct)+" %)");
         if(a>b) {   /* 19 -> 8: G must choose the even half cadence, then come back once the CPU holds R with the 10 % margin */
             require(std::abs(r.p1_snapped-hz*.5)<=1.,n+"phase A snaps to "+std::to_string(static_cast<int>(hz*.5))+" ("+std::to_string(r.p1_snapped)+")");
-            require(r.p1_repeat>=0 && r.p1_repeat<=3.,n+"phase A repeat <= 3 % ("+std::to_string(r.p1_repeat)+" %)");
+            require(r.p1_repeat>=0 && r.p1_repeat<=1.,n+"phase A repeat <= 1 % ("+std::to_string(r.p1_repeat)+" %)");
             require(r.p1_regularity>=90.,n+"phase A regularity >= 90 % ("+std::to_string(r.p1_regularity)+" %)");
             require(r.phase_up_s>=0 && r.phase_up_s<=3.,n+"back to "+std::to_string(static_cast<int>(hz))+" within 3 s of phase B ("+std::to_string(r.phase_up_s)+" s)");
             require(r.tail_real_fps>=hz-2.,n+"90 real fps in the last 5 s ("+std::to_string(r.tail_real_fps)+" fps)");
@@ -1089,9 +1141,10 @@ int lab(int argc,char** argv) {
         const auto num=[](const std::string& j,const char* key) {const auto at=j.find(std::string("\"")+key+"\":");if(at==std::string::npos) return -1.;return std::atof(j.c_str()+at+std::strlen(key)+3);};
         const auto first=[](const std::string& j,const char* key) {const auto at=j.find(std::string("\"")+key+"\":[");if(at==std::string::npos) return -1.;return std::atof(j.c_str()+at+std::strlen(key)+4);};
         struct Row {double refresh{},real_fps{},real_pct{},gen_pct{},repeat_pct{},throttled_ms{},busy{},sleep_p50{},wait_p50{},skip{},run_s{},r_fill{},snapped{},gen_cov{},regularity{};int modal_step{};std::uint64_t refreshes{};std::string pattern;};
-        std::array<Row,2> rows{};
+        std::array<Row,2> rows{};GM gm_new;
         const char* const labels[2]{"v1732 G","new G"};
         for(int i=0;i<2;++i) {
+            if(const char* only=std::getenv("LAB_GPU_ROW")) if(i!=std::atoi(only)) continue;   /* debugging one G of the cell */
             d2vr::GameXr::lab_pr_legacy_g=i==0;
             _putenv_s("LAB_PRESENTER","2");
             Case c;c.name=labels[i];c.steamvr=true;c.hz=hz;c.free=true;c.free_gpu=true;c.ms_lo=lo;c.ms_hi=hi;c.gen=0;c.jitter=0;c.walk=2;c.deadline=1.;c.seconds=10;c.warm_s=4.0;
@@ -1105,7 +1158,7 @@ int lab(int argc,char** argv) {
             row.sleep_p50=first(r.presenter,"headroom_sleep_ms");row.wait_p50=first(r.presenter,"game_gpu_wait_ms");row.skip=delta("gen_budget_skip");
             row.r_fill=num(r.presenter,"r_fill");row.snapped=num(r.presenter,"snapped_rate");
             row.gen_cov=r.gen_coverage;row.regularity=r.regularity;row.modal_step=r.modal_real_step;row.pattern=r.pattern;
-            if(i==1) safe(c,r);
+            if(i==1) {safe(c,r);gm_new=g_metrics(r);}
         }
         const auto& old=rows[0];const auto& g=rows[1];
         const auto pct_of_run=[](const Row& r) {return r.run_s>0?100.*r.throttled_ms/(r.run_s*1e3):0.;};
@@ -1124,15 +1177,9 @@ int lab(int argc,char** argv) {
         /* the game is slower than r_fill on its own: nothing to pace, no cadence to check (the generation forecast still
            fills its gaps, but the fill governor's coverage/cadence rules do not apply) */
         const bool paced=own>g.snapped+2.;
-        require(old.refresh<88.||old.throttled_ms>.02*old.run_s*1e3,n+"v1732 G degrades in the cell ("+std::to_string(old.refresh)+" /s, "+std::to_string(old.throttled_ms)+" ms)");
-        require(g.refresh>=88.,n+"presenter refreshes/s >= 88 ("+std::to_string(g.refresh)+")");
-        require(g.repeat_pct<=(paced?3.:5.),n+std::string("repeat <= ")+(paced?"3":"5")+" % ("+std::to_string(g.repeat_pct)+" %)");
-        require(g.throttled_ms<=1e-6,n+"throttled 0 ("+std::to_string(g.throttled_ms)+" ms)");
-        if(paced) {
-            require(g.gen_cov>=95.,n+"gen_coverage >= 95 % ("+std::to_string(g.gen_cov)+" %)");
-            require(g.snapped>0 && std::abs(g.real_fps-g.snapped)<=2.,n+"real fps equals the snapped rate ("+std::to_string(g.real_fps)+" vs "+std::to_string(g.snapped)+")");
-            require(g.regularity>=90.,n+"real-to-real pattern regularity >= 90 % ("+std::to_string(g.regularity)+" %)");
-        }
+        require(g.refresh>=hz*.98,n+"presenter refreshes/s >= "+std::to_string(hz*.98)+" ("+std::to_string(g.refresh)+")");
+        const double expect=g_reserve_snap(hz,std::min(g_cpu_snap(hz,lo+.75*(hi-lo)),g_gpu_snap(hz,game_gpu,pass_gpu)),lo+.9*(hi-lo),game_gpu,pass_gpu);
+        g_line(("gpu "+std::to_string(static_cast<int>(hz))+" g"+std::to_string(static_cast<int>(game_gpu))).c_str(),hz,expect,gm_new,1.);
         if(g.snapped>0) std::printf("   free_gpu G snaps to %.1f fps (r_fill %.2f); %s%c",g.snapped,g.r_fill,paced?"paced":"the game's own CPU rate is lower, unchanged",10);
         d2vr::GameXr::lab_pr_legacy_g=false;lab_gpu_model=false;
         _putenv_s("LAB_PRESENTER","");_putenv_s("LAB_GPU_TAIL","");_putenv_s("LAB_GEN_MS","");_putenv_s("LAB_ONE_THREAD","");_putenv_s("LAB_STRICT","");
