@@ -34,11 +34,11 @@ const double turn_rate=std::getenv("LAB_TURN_RATE")?std::atof(std::getenv("LAB_T
 std::int64_t now_ns() {return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 int failures=0;
 void require(bool ok,const std::string& what) {if(!ok) {std::printf("FAIL %s\n",what.c_str());++failures;}}
-struct Case {double end_block{},hz{72},work{12},jitter{1},gen{1.5},safe_gap{2},grace{0},deadline{.75},far_m{100},walk{0},clock_jitter{.0003};int depth{1};bool resize{},ramp{},switching{},variable{},retarget{true},steamvr{},stalls{},always{true},stress{},authored{},latch{},free{},free_gpu{};double seconds{5},warm_s{0},hitch_at{-1},hitch_ms{40},step_ms{0},step_from{-1},step_to{-1},ms_lo{18},ms_hi{24};const char* name="";};
+struct Case {double end_block{},hz{72},work{12},jitter{1},gen{1.5},safe_gap{2},grace{0},deadline{.75},far_m{100},walk{0},clock_jitter{.0003};int depth{1};bool resize{},ramp{},switching{},variable{},retarget{true},steamvr{},stalls{},always{true},stress{},authored{},latch{},free{},free_gpu{},free_cpu{};double seconds{5},warm_s{0},hitch_at{-1},hitch_ms{40},step_ms{0},step_from{-1},step_to{-1},ms_lo{18},ms_hi{24},ms2_lo{8};const char* name="";};
 struct Result {double real_end_p50{-1},real_end_p95{-1},modal_pct{},mismatch_pct{},late_gen_pct{},after_hitch_ok{-1};int k_end{},modal_step{},flaps{},k_changes{};double recover_s{-1},cost_p50{},cost_p95{},stall_pct{};int excused{};std::uint64_t late_src{},misses{};std::string pin;double real_fps{},shown_fps{},yaw_rms{},yaw_p99{},pos_rms{},pos_p99{},worst_ms{},holes{},late_end{};
     std::array<std::uint64_t,6> block{};double latch_off{-1},latch_back{-1},passes_per_real{};std::array<std::uint64_t,5> src{};std::uint64_t q_queued{},q_cancel{},q_press{},q_pdt{},q_same{},overlap_other{};std::array<std::uint64_t,5> q_wait{};std::string overlap_text;std::uint64_t generated{},submitted{},claimed{},late{},errors{},failures{},stuck{},finish_us{};std::size_t backwards{};std::uint64_t owner_violations{},ends_close{},ends_close_counted{},overlap_frame{};std::string gt;std::string real_warp;std::string presenter;std::string failures_json;std::string skip,slots;
     std::uint64_t shown_real{},shown_gen{},ends_n{},q_gen_drop{};std::size_t adjacent{},content_backwards{};std::string presenter0;double run_s{};
-    double regularity{-1},gen_coverage{-1};int modal_real_step{};std::uint64_t real_steps{};std::string pattern;};
+    double regularity{-1},gen_coverage{-1};int modal_real_step{};std::uint64_t real_steps{};std::string pattern;double p1_snapped{-1},p1_repeat{-1},p1_regularity{-1},p2_repeat{-1},phase_up_s{-1},phase_down_s{-1},tail_real_fps{-1};};
 double dbg_w_sum=0,dbg_w_min=1e9,dbg_w_max=0,dbg_over_sum=0,dbg_over_max=0,dbg_gap_sum=0,dbg_pres_sum=0,dbg_gap_max=0;std::uint64_t dbg_w_n=0;std::int64_t dbg_prev_post=0;
 std::mutex hooks;std::vector<std::pair<XrTime,std::int64_t>> ends;std::map<XrTime,std::pair<int,XrTime>> choice_at;std::vector<char> end_main,end_real;std::vector<std::int64_t> wait_rets;std::thread::id main_thread;struct Call {char what;std::int64_t at;XrTime display;bool main;};std::vector<Call> calls;   // display time, when it was ended
 std::vector<std::pair<std::int64_t,std::int64_t>> rt_hitches;   // LAB_STEAM_COST: the injected runtime End hitches (wall from, to)
@@ -471,10 +471,13 @@ Result run(const Case& k) {
         std::uint64_t ends_close0=0;std::int64_t start=now_ns();const auto t0=start;truth_t0=t0;std::uint64_t reals=0,frame=0,warm_generated=0,passes_before=0;bool counting=false;std::size_t ends0=0;
         std::uint64_t g0=0,s0=0,c0=0,l0=0,e0=0,qgd0=0;double game=0;
         std::array<std::uint64_t,6> block0{};std::array<std::uint64_t,5> src0{},qw0{};std::uint64_t q0=0,qc0=0,qp0=0,qd0=0,qs0=0,pass0=0;bool latch_off_seen=false,latch_back_seen=false;
+        std::size_t phase1_ends=0;bool phase1_seen=false,up_seen=false,down_seen=false;std::int64_t tail_from=0;std::uint64_t tail_reals0=0;   /* v1735 free_cpu */
         struct Sample {double yaw{},x{},y{};d2vr::GameClock clock{};};std::array<Sample,4> samples{};
         while(!counting || now_ns()-start<static_cast<std::int64_t>(k.seconds*1e9)) {
             const bool authored=k.authored && counting && ((now_ns()-start)/400'000'000)%3==2;   // an execution's camera comes and goes
-            double w=k.free?k.ms_lo+(k.ms_hi-k.ms_lo)*uni(rng):k.work+k.jitter*(2*uni(rng)-1);   /* free: a uniform game frame time each frame, the game's own pace */
+            /* free_cpu (v1735): the game's own CPU is uniform in ms_a +/- 2 ms for the first 10 s of the counted run and
+               ms_b +/- 1 ms for the next 10 s; the GPU is the cell's flat 3 ms, the generation pass 6.3 ms. */
+            double w=k.free_cpu?(counting && now_ns()-start>=10'000'000'000?k.ms2_lo+2.*uni(rng)-1.:k.ms_lo+4.*uni(rng)-2.):k.free?k.ms_lo+(k.ms_hi-k.ms_lo)*uni(rng):k.work+k.jitter*(2*uni(rng)-1);   /* free: a uniform game frame time each frame, the game's own pace */
             if(counting) {dbg_w_sum+=w;++dbg_w_n;dbg_w_min=std::min(dbg_w_min,w);dbg_w_max=std::max(dbg_w_max,w);}
             const auto passes=xr.spacewarp_generated+xr.spacewarp_retargeted;w+=k.gen*static_cast<double>(passes-passes_before);passes_before=passes;
             if(k.latch && counting) {   // 2026-12-05 (Fable 5.2 latch row): 3 s of heavy work, then light; variable must come back
@@ -567,6 +570,15 @@ Result run(const Case& k) {
                 if(d>0) pr_gpu_free=std::max<std::int64_t>(pr_gpu_free.load(),gpu_done_at.load())+static_cast<std::int64_t>(pr_gen_ms*1e6*static_cast<double>(d));
             }
             if(counting) {const auto& tm=xr.timing;ph[0]+=tm.wait_ns;ph[1]+=tm.begin_ns;ph[2]+=tm.locate_input_ns;ph[3]+=tm.transfer_ns;ph[4]+=tm.submit_ns;ph[5]+=tm.end_ns-tm.start_ns;++phn;}
+            if(counting && k.free_cpu) {   /* v1735 free_cpu: the phase A boundary and the governor's own up/down times */
+                const double t=static_cast<double>(now_ns()-start)*1e-9;
+                if(!phase1_seen && t>=10.) {std::lock_guard<std::mutex> pl(hooks);phase1_seen=true;phase1_ends=ends.size();out.p1_snapped=xr.pr_snapped_rate_;}
+                if(phase1_seen) {
+                    if(!up_seen && xr.pr_snapped_rate_>=k.hz-0.5) {up_seen=true;out.phase_up_s=t-10.;}
+                    if(!down_seen && xr.pr_snapped_rate_<=k.hz*.5+.5) {down_seen=true;out.phase_down_s=t-10.;}
+                    if(!tail_from && t>=15.) {tail_from=now_ns();tail_reals0=reals;}
+                }
+            }
             if(std::getenv("LAB_CLASS") && (frame%9)==0) {static bool lm=false;const bool m=xr.spacewarp_brief_json().find("\"mode\":true")!=std::string::npos;if(m!=lm) {lm=m;std::printf("   slot mode %d at %.2f s (counting %d)%c",m?1:0,static_cast<double>(now_ns()-t0)*1e-9,counting?1:0,10);}}
             if(std::getenv("LAB_INTERVAL") && (frame%30)==0) {const auto j=xr.spacewarp_brief_json();const auto at=j.find("\"interval_ms\":");if(at!=std::string::npos) std::printf("   interval %.2f s %.2f ms%c",static_cast<double>(now_ns()-t0)*1e-9,std::atof(j.c_str()+at+14),10);}
             if(std::getenv("LAB_KPATH")) {static int lk=-1;if(xr.pacer().k!=lk) {lk=xr.pacer().k;std::printf("   k -> %d at %.2f s (counting %d) why %d misses %u%c",lk,static_cast<double>(now_ns()-t0)*1e-9,counting?1:0,xr.pacer().pin_why,xr.pacer().pin_misses,10);}}
@@ -585,6 +597,20 @@ Result run(const Case& k) {
         out.run_s=s;
         out.real_fps=static_cast<double>(reals)/s;out.generated=xr.spacewarp_generated-g0;out.submitted=xr.spacewarp_submitted-s0;out.claimed=xr.spacewarp_claimed-c0;out.late=xr.spacewarp_late-l0;
         out.errors=sim::summary.protocol_errors-e0;out.q_gen_drop=xr.spacewarp_q_gen_dropped-qgd0;
+        if(k.free_cpu) {   /* v1735 free_cpu: phase A's repeat share and real cadence regularity, and phase B's settled real rate */
+            std::uint64_t nreal=0,ngen=0,nrep=0;XrTime prev=0;std::map<long,int> steps;
+            for(std::size_t i=ends0;i<phase1_ends && i<ends.size();++i) {
+                if(i<end_real.size() && end_real[i]) {++nreal;if(prev>0) ++steps[static_cast<long>((ends[i].first-prev+period/2)/period)];prev=ends[i].first;}
+                else {const auto it=choice_at.find(ends[i].first);const int kind=it==choice_at.end()?-1:it->second.first;if(kind==1) ++ngen;else if(kind==2) ++nrep;}
+            }
+            const double shown_n=static_cast<double>(nreal+ngen+nrep);
+            out.p1_repeat=shown_n>0?100.*static_cast<double>(nrep)/shown_n:-1.;
+            std::uint64_t n2=0,nrep2=0;for(std::size_t i=phase1_ends;i<ends.size();++i) {++n2;const auto it=choice_at.find(ends[i].first);if(it!=choice_at.end() && it->second.first==2) ++nrep2;}
+            out.p2_repeat=n2?100.*static_cast<double>(nrep2)/static_cast<double>(n2):-1.;
+            int tot=0,best=0;for(const auto& [d,c]:steps) {tot+=c;if(c>best) best=c;}
+            out.p1_regularity=tot?100.*static_cast<double>(best)/static_cast<double>(tot):-1.;
+            if(tail_from>0) out.tail_real_fps=static_cast<double>(reals-tail_reals0)/(static_cast<double>(now_ns()-tail_from)*1e-9);
+        }
         if(std::getenv("LAB_GEN_MS")) std::printf("   gpu_model: gen_ms %s total_gen_gpu_ms %.0f mean_real_gpu_done_delay_ms %.2f real_fps %.1f passes_per_real %.2f%c",std::getenv("LAB_GEN_MS"),gm_total,gm_n?gm_delay/static_cast<double>(gm_n):0.,out.real_fps,gm_total/std::atof(std::getenv("LAB_GEN_MS"))/std::max<double>(1,static_cast<double>(reals)),10);
         if(k.steamvr && (std::getenv("LAB_STALE_MODEL") || std::getenv("LAB_STALE_RENEW") || std::getenv("LAB_VSYNC_GRID") || std::getenv("LAB_LATE_GEN_SKIP") || std::getenv("LAB_METER_OFFLINE"))) {const auto b=xr.spacewarp_brief_json();const auto a=b.find("\"steamvr_meter\""),e=b.find("\"steamvr_game_thread_end\"");
             std::printf("   modes: stale_ends %llu late_ends %llu | %s%c",(unsigned long long)stale_ends,(unsigned long long)(steamvr_late_ends-steamvr_late0),a==std::string::npos?"?":b.substr(a,e-a).c_str(),10);
@@ -745,8 +771,8 @@ void safe(const Case& k,const Result& r) {
         require(num("packets_published")>0,n+": frames published as packets");
         require(num("shown_real")>0,n+": a real packet shown");
         require(r.shown_real>0 && r.shown_gen>0,n+": the shown map holds real and generated frames ("+std::to_string(r.shown_real)+" / "+std::to_string(r.shown_gen)+")");
-        if(!k.free_gpu) require(r.stall_pct<=2,n+": generated slots advance the walk (stall <= 2 %; "+std::to_string(r.stall_pct)+" %)");
-        else require(r.stall_pct<=5.,n+": repeats are the only non-advancing slots (stall within the 5 % repeat cap; "+std::to_string(r.stall_pct)+" %)");   /* free_gpu: the cell's own repeat gate is the content check */
+        if(!k.free_gpu && !k.free_cpu) require(r.stall_pct<=2,n+": generated slots advance the walk (stall <= 2 %; "+std::to_string(r.stall_pct)+" %)");
+        else require(r.stall_pct<=5.,n+": repeats and generated frames are the only non-advancing slots (stall within the 5 % repeat cap; "+std::to_string(r.stall_pct)+" %)");   /* free cells: the cell's own repeat gate is the content check */
         require(num("pair_check")==0,n+": pair_check 0");
         require(num("order_errors")==0,n+": presenter order errors 0");
         require(num("content_backwards")==0 && r.content_backwards==0,n+": content never goes backwards (presenter "+std::to_string(static_cast<unsigned long long>(num("content_backwards")))+", lab "+std::to_string(r.content_backwards)+")");
@@ -963,6 +989,33 @@ int lab(int argc,char** argv) {
             dbg_w_n?dbg_w_sum/static_cast<double>(dbg_w_n):0.,dbg_w_min,dbg_w_max,dbg_w_n?dbg_over_sum/static_cast<double>(dbg_w_n):0.,dbg_over_max,
             static_cast<double>(dbg_w_n)>1?dbg_gap_sum/static_cast<double>(dbg_w_n-1):0.,dbg_gap_max,dbg_w_n?dbg_pres_sum/static_cast<double>(dbg_w_n):0.,10);
         _putenv_s("LAB_PRESENTER","");_putenv_s("LAB_GAME_THREAD_END","");_putenv_s("LAB_GPU_TAIL","");_putenv_s("LAB_GEN_MS","");_putenv_s("LAB_ONE_THREAD","");_putenv_s("LAB_STRICT","");_putenv_s("LAB_SLOT_TRACE","");
+        std::puts(failures?"FAILED":"PASS");return failures?1:0;
+    }
+    if(mode=="free_cpu") {   /* v1735 level 2 (headset: game CPU 18 ms, game GPU 3.2 ms, r_fill says 90, an uneven 50 fps): the
+        game's own CPU is uniform ms_a +/- 2 ms for 10 s, then ms_b +/- 1 ms for 10 s; GPU 3 ms, pass 6.3 ms.
+        `free_cpu <hz> <ms_a> <ms_b>`; 19 8: 45 in phase A and back to R; 8 19: down to 45 at once. */
+        _putenv_s("LAB_ONE_THREAD","1");_putenv_s("LAB_STRICT","1");_putenv_s("LAB_GAME_THREAD_END","");
+        const double hz=only_hz>0?only_hz:90,a=only_work>0?only_work:19,b=argc>4?std::atof(argv[4]):8;
+        _putenv_s("LAB_GPU_TAIL","3");_putenv_s("LAB_GEN_MS","6.3");_putenv_s("LAB_PRESENTER","2");
+        d2vr::GameXr::lab_pr_legacy_g=false;
+        Case c;c.name="free_cpu";c.steamvr=true;c.hz=hz;c.free=true;c.free_cpu=true;c.ms_lo=a;c.ms2_lo=b;c.gen=0;c.jitter=0;c.walk=2;c.deadline=1.;c.seconds=20;c.warm_s=5.5;
+        const auto r=run(c);print(c,r);
+        std::printf("free_cpu %3.0f Hz CPU %.0f+/-2 -> %.0f+/-1 ms, GPU 3.0 ms, pass 6.3 ms | phase A snapped %5.1f fps repeat %4.1f %% regularity %5.1f %% | up %5.2f s down %5.2f s | tail real %5.1f fps%c",
+            hz,a,b,r.p1_snapped,r.p1_repeat,r.p1_regularity,r.phase_up_s,r.phase_down_s,r.tail_real_fps,10);
+        std::printf("   free_cpu pattern %s | modal real step %d | gen coverage %.1f %% | stall %.1f %% | phase B repeat %.1f %% | real fps %.1f%c",r.pattern.c_str(),r.modal_real_step,r.gen_coverage,r.stall_pct,r.p2_repeat,r.real_fps,10);
+        safe(c,r);
+        const std::string n="free_cpu "+std::to_string(static_cast<int>(a))+"->"+std::to_string(static_cast<int>(b))+": ";
+        if(a>b) {   /* 19 -> 8: G must choose the even half cadence, then come back once the CPU holds R with the 10 % margin */
+            require(std::abs(r.p1_snapped-hz*.5)<=1.,n+"phase A snaps to "+std::to_string(static_cast<int>(hz*.5))+" ("+std::to_string(r.p1_snapped)+")");
+            require(r.p1_repeat>=0 && r.p1_repeat<=3.,n+"phase A repeat <= 3 % ("+std::to_string(r.p1_repeat)+" %)");
+            require(r.p1_regularity>=90.,n+"phase A regularity >= 90 % ("+std::to_string(r.p1_regularity)+" %)");
+            require(r.phase_up_s>=0 && r.phase_up_s<=3.,n+"back to "+std::to_string(static_cast<int>(hz))+" within 3 s of phase B ("+std::to_string(r.phase_up_s)+" s)");
+            require(r.tail_real_fps>=hz-2.,n+"90 real fps in the last 5 s ("+std::to_string(r.tail_real_fps)+" fps)");
+        } else {   /* 8 -> 19: down to R/2 within 1 s */
+            require(r.p1_snapped>=hz-1.,n+"phase A holds "+std::to_string(static_cast<int>(hz))+" ("+std::to_string(r.p1_snapped)+")");
+            require(r.phase_down_s>=0 && r.phase_down_s<=1.,n+"down to "+std::to_string(static_cast<int>(hz*.5))+" within 1 s of phase B ("+std::to_string(r.phase_down_s)+" s)");
+        }
+        _putenv_s("LAB_PRESENTER","");_putenv_s("LAB_GPU_TAIL","");_putenv_s("LAB_GEN_MS","");_putenv_s("LAB_ONE_THREAD","");_putenv_s("LAB_STRICT","");
         std::puts(failures?"FAILED":"PASS");return failures?1:0;
     }
     if(mode=="free_gpu") {   /* v1733 delivery G under the headset's GPU contention: the game free-runs at a uniform 12-16 ms of CPU

@@ -2892,6 +2892,7 @@ std::int64_t sw_prev_ret_{};
     bool pin_cost_v2{};             /* knob build/pin-cost-v2: the pinned cadence's work = the game's CPU up to its Present (not the mod's time inside it) */
     std::int64_t pc_work_ns_{},pc_game_cpu_ns_{};
     slot_schedule::Ring<64> pc_game_cpu_,pc_in_present_,pc_call_,pc_xr_wait_,pc_inline_,pc_collect_,pc_interval_;
+    slot_schedule::Ring<16> pc_game_cpu_recent_;   /* v1735 G: the CPU cap's p90 window (2 s of hysteresis makes the 64-sample ring's 1.4 s lag matter) */
     std::string pin_cost_parts_json_() const {
         const auto ms=[](const slot_schedule::Ring<64>& r) {return static_cast<double>(r.pct(50))/1e6;};
         std::ostringstream o;
@@ -4128,6 +4129,14 @@ public:
     static constexpr double kPresenterFillFloorShare=1.0/3.0;
     double pr_r_fill_{},pr_snapped_rate_{},pr_snapped_busy_pct_{};
     std::int64_t pr_fill_interval_ns_{},pr_pace_end_ns_{};
+    /* v1735 G: the CPU cap. pr_game_work_from_ns_ is stamped at the end of this Present's hook, after the one-frame-in-flight
+       wait and the pacing sleep: the next Present's timing.start_ns - it is the game's own work only. pr_cpu_p90_ns_ and the
+       cap's state are written at the start of present() and read by presenter_headroom_pace_ in that same present(), on the
+       game's Present thread; the frame thread never touches them. */
+    std::int64_t pr_game_work_from_ns_{};
+    std::int64_t pr_cpu_p90_ns_{};
+    int pr_cpu_div_{1};
+    std::int64_t pr_cpu_up_since_ns_{};
     slot_schedule::Ring<64> pr_pace_work_ns_,pr_pace_tail_ns_;
     std::atomic<int> pr_headroom_pct_{kPresenterHeadroomPct};
     slot_schedule::Ring<64> pr_game_gpu_wait_ns_,pr_headroom_sleep_ns_,pr_wait_gap_ns_;
@@ -4238,6 +4247,14 @@ public:
                 if(d>0 && ref_wall>0) {const auto steps=std::max<std::int64_t>(1,(at-ref_wall+per-1)/per);target=d+steps*per;}
                 else target=at+per;
             }
+            /* The packet ring holds three slots. A target further ahead than the next cadence step is overwritten by a newer
+               packet before its refresh: an early burst once ran the line six refreshes ahead and the display repeated for
+               seconds (v1735 free_cpu at the CPU drop). Keep the line no further than one cadence step past the current Wait. */
+            if(d>0) {
+                const int lead=paced?cad_mult+1:2;
+                const XrTime latest=d+static_cast<XrTime>(lead)*per;
+                if(target>latest) target=latest;
+            }
             f.predictedDisplayTime=target;pr_last_target_=target;
         } else {
             f.predictedDisplayTime=(d>0?d:0)+per;
@@ -4323,6 +4340,7 @@ public:
             std::int64_t game_us=-1,pass_us=-1;presenter_gpu_cost_(game_us,pass_us);
             if(game_us<=0 || pass_us<0) return 0;
             const double R=1e9/static_cast<double>(per),g=static_cast<double>(game_us)/1e3,p=static_cast<double>(pass_us)/1e3;
+            const int prev_div=pr_cpu_div_;
             const double budget=static_cast<double>(std::max(1,pr_headroom_pct_.load(std::memory_order_relaxed)))/100.;
             const double raw=g>p?(budget*1000.-R*p)/(g-p):R;
             const double fill=std::clamp(raw,R*kPresenterFillFloorShare,R);
@@ -4335,6 +4353,33 @@ public:
                     snapped=half_busy<=kPresenterGpuBusyLimitPct?R/2.:R*kPresenterFillFloorShare;
                 }
                 else snapped=R*kPresenterFillFloorShare;
+            }
+            /* v1735: the CPU can cap the rate too (headset level 2: game CPU 18 ms, GPU 3 ms, so r_fill said R and the game
+               ran an uneven 50 fps with repeats). The game's own CPU p90 (pc_game_cpu_, no pacing sleep and no packet wait:
+               see the stamp at the end of present()) picks the even cadence it can hold: R, R/2 or R/3. Down at once; up
+               only after p90 has stayed under 0.9 x the next rate's interval for 2 s, so a 19 ms game at 90 Hz cannot climb
+               back from 45 and flap at the 22.2 ms boundary. Written and read on the game's Present thread only (below). */
+            if(pr_cpu_p90_ns_>0) {
+                const auto thresh_down=[&](int div) {return static_cast<double>(div)*1e9/(0.95*R);};
+                const auto thresh_up=[&](int div) {return static_cast<double>(div)*0.9e9/R;};
+                const double p90=static_cast<double>(pr_cpu_p90_ns_);
+                int need=1;
+                if(p90>thresh_down(2)) need=3;else if(p90>thresh_down(1)) need=2;
+                int can=1;
+                if(p90>thresh_up(2)) can=3;else if(p90>thresh_up(1)) can=2;
+                if(need>pr_cpu_div_) {pr_cpu_div_=need;pr_cpu_up_since_ns_=0;}
+                else if(can<pr_cpu_div_) {
+                    const auto now=cpu_time_ns();
+                    if(!pr_cpu_up_since_ns_) pr_cpu_up_since_ns_=now;
+                    else if(now-pr_cpu_up_since_ns_>=2'000'000'000) {pr_cpu_div_=can;pr_cpu_up_since_ns_=0;}
+                } else pr_cpu_up_since_ns_=0;
+                snapped=std::min(snapped,R/static_cast<double>(pr_cpu_div_));
+            }
+            if(pr_cpu_div_!=prev_div) {
+                /* A cadence change makes the old publish gap and target line wrong for the new one: a 22 ms gap at 90 Hz after
+                   the up would target real packets two refreshes ahead, and the three-slot ring overwrites them before their
+                   refresh (the repeats at the switch). Re-anchor both on the new cadence. */
+                std::lock_guard<std::mutex> l(pr_mutex_);pr_pub_gap_ns_.clear();pr_last_target_=0;
             }
             pr_r_fill_=fill;pr_snapped_rate_=snapped;
             pr_snapped_busy_pct_=snapped>0?(snapped*g+(R-snapped)*p)/10.:0.;
@@ -4363,11 +4408,13 @@ public:
             }
             /* The interval also holds this frame's post-publish work (generation, copies) before the sleep starts. It is
                0.2-0.5 ms and its omission made the publish interval 22.5 ms instead of 22.22, drifting the display target
-               2,2,...,3,1: measure and subtract it too. */
+               2,2,...,3,1: measure and subtract it too. The raw sample, not its p50: the tail is skewed (a generation pass
+               sometimes costs more), and subtracting the p50 left the interval 0.2-0.3 ms long (87-88 fps at a 90 fps
+               target in the v1735 free_cpu cell); the raw tail keeps the mean interval on the target. The ring stays for
+               status. */
             std::int64_t tail=cpu_time_ns()-last_pub;
             if(tail<0 || tail>2*gap) tail=0;
             pr_pace_tail_ns_.add(tail);
-            if(pr_pace_tail_ns_.size()>=4) tail=pr_pace_tail_ns_.pct(50);
             std::int64_t target=presenter_fill_interval_ns_();
             if(target<=0) target=gap;
             if(pr_gpu_busy_pct_>kPresenterGpuBusyLimitPct) {
@@ -4626,6 +4673,7 @@ public:
     bool presenter_gen_ready_(const PresenterGenerated& g) const noexcept {return g.stored?(g.game_v && own_.game_done(g.game_v)):g.ready<=cpu_time_ns();}
     void presenter_seed_(const XrFrameEndInfo& end) noexcept {
         try {
+            pr_game_work_from_ns_=0;pr_cpu_p90_ns_=0;pr_cpu_div_=1;pr_cpu_up_since_ns_=0;pc_game_cpu_recent_.clear();   /* v1735: the CPU cap starts from the game's own measurement, not a past session's */
             std::vector<SwQItem> items;
             if(copy_layers_(end,items) && !items.empty()) {
                 {std::lock_guard<std::mutex> g(pr_mutex_);pr_seed_items_=std::move(items);pr_seed_blend_=end.environmentBlendMode;pr_seed_ok_.store(true);}
@@ -4648,6 +4696,7 @@ public:
         for(auto& p:pr_pkt_) {p.on=false;p.busy=false;p.shown=false;}
         for(auto& p:pr_gen_) {p.on=false;p.busy=false;p.shown=false;}
         pr_prev_pkt_fence_=0;pr_prev_pkt_ready_=0;
+        pr_game_work_from_ns_=0;pr_cpu_p90_ns_=0;pr_cpu_div_=1;pr_cpu_up_since_ns_=0;pc_game_cpu_recent_.clear();
         pr_seed_ok_.store(false);pr_seed_items_.clear();
     }
     XrResult presenter_end_frame_(XrTime& d,std::vector<SwQItem>& items,XrEnvironmentBlendMode blend,std::int64_t wait_ret,int kind) noexcept {
@@ -7213,11 +7262,21 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         const auto call_spent=sw_pinned_?sw_call_spent_ns_:0;sw_call_spent_ns_=0;
         const std::int64_t idle_ns=timing.wait_ns+inline_spent+call_spent+((pacer_.variable || sw_full_)?sw_collect_wait_ns_:0);
         pacer_.pin_work_override=0;
-        if(sw_pinned_ && sw_prev_ret_>0) {   /* the cost parts (status pacer.pin.cost_parts): the work splits into the game's CPU up to its Present and the time inside Present that no wait explains (the mod's own CPU, blocking on GPU / own-device fences) */
+        if(sw_prev_ret_>0) {   /* the cost parts (status pacer.pin.cost_parts): the work splits into the game's CPU up to its Present and the time inside Present that no wait explains (the mod's own CPU, blocking on GPU / own-device fences) */
             const auto& mk=gpu_marks_[present_count_%gpu_marks_.size()];const std::int64_t calls_at_mark=mk.present==present_count_?mk.calls:0;
-            const std::int64_t game_cpu=std::max<std::int64_t>(0,timing.start_ns-sw_prev_ret_-calls_at_mark);
-            if(pacer_.pin_sample) {pc_game_cpu_.add(game_cpu);pc_in_present_.add(waited_ns-timing.start_ns-idle_ns+calls_at_mark>0?waited_ns-timing.start_ns-(idle_ns-calls_at_mark):0);pc_call_.add(call_spent);pc_xr_wait_.add(timing.wait_ns);pc_inline_.add(inline_spent);pc_collect_.add(sw_collect_wait_ns_);pc_interval_.add(waited_ns-sw_prev_ret_);}
-            if(pin_cost_v2 && mk.present==present_count_ && game_cpu>0) pacer_.pin_work_override=game_cpu;}
+            /* G: sw_prev_ret_ is inside the previous hook, before its packet wait and pacing sleep; pr_game_work_from_ns_ is
+               stamped after both, so this is the game's own work (the wait and the sleep must not count: a sleep folded
+               into the measured work would cap the rate at the very cadence it made, R/2 forever). */
+            const bool g=pr_free_run_();
+            const std::int64_t from=g?pr_game_work_from_ns_:sw_prev_ret_;
+            const std::int64_t game_cpu=from>0?std::max<std::int64_t>(0,timing.start_ns-from-(g?0:calls_at_mark)):0;
+            if(game_cpu>0 && (sw_pinned_ || g) && pacer_.pin_sample) {
+                pc_game_cpu_.add(game_cpu);
+                if(g) {pc_game_cpu_recent_.add(game_cpu);pr_cpu_p90_ns_=pc_game_cpu_recent_.size()>=16?pc_game_cpu_recent_.pct(90):0;}
+            }
+            if(sw_pinned_ && pacer_.pin_sample) {pc_in_present_.add(waited_ns-timing.start_ns-idle_ns+calls_at_mark>0?waited_ns-timing.start_ns-(idle_ns-calls_at_mark):0);pc_call_.add(call_spent);pc_xr_wait_.add(timing.wait_ns);pc_inline_.add(inline_spent);pc_collect_.add(sw_collect_wait_ns_);pc_interval_.add(waited_ns-sw_prev_ret_);}
+            if(sw_pinned_ && pin_cost_v2 && mk.present==present_count_ && game_cpu>0) pacer_.pin_work_override=game_cpu;}
+        if(pr_free_run_() && !pacer_.pin_sample) {pr_cpu_p90_ns_=0;pc_game_cpu_recent_.clear();}   /* a menu's work is not the game's: freeze the cap rather than let a stale p90 climb */
         pacer_.update(waited_ns,idle_ns,frame_.predictedDisplayTime,frame_.predictedDisplayPeriod,steady_pacing && !alternate_enabled && spacewarp_paced);   /* v1703 (user): without frame generation the game runs as fast as it can, no half-rate lock */
         sw_prev_ret_=waited_ns;
         if(pacer_.period_changes!=sw_period_changes_) {   // v1584: the measured refresh period changed (the user switched the rate)
@@ -8153,6 +8212,9 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             else {sw_pending_=false;spacewarp_skip=runtime_timing_stalled_?"runtime timing stalled":"real frame not shown";++spacewarp_unusable;if(sw_mid_armed_) {sw_mid_armed_=false;safe_mid::abandon();}}
         }
         if(pr_frame) presenter_headroom_pace_();   /* G: the only pacing (a no-op in F, after its grid sleep) */
+        /* v1735: the game's own next interval starts here: the packet's one-frame-in-flight wait and the pacing sleep above are
+           behind this stamp (the CPU governor reads the next Present's start against it). */
+        if(pr_frame) pr_game_work_from_ns_=cpu_time_ns();
         if((sw_pinned_ || pr_free_run_()) && context_) if(auto& m=gpu_marks_[present_count_%gpu_marks_.size()];m.present==present_count_) {   /* the mod's own tail of this Present is queued (pin_gpu_cost_of) */
             m.passes=gm_passes_acc_;gm_passes_acc_=0;m.ours_end=cpu_time_ns();if(lab_gpu_ours_done_ns) m.lab_ours_done=lab_gpu_ours_done_ns();else if(gpu_clock_) m.ours_value=gpu_clock_->mark(false);}   // no Flush: the mod's tail goes to the GPU when it did before (the game's next flush); its idle wait is bounded in pin_gpu_cost_of
         if(gpu_queue_limit && context_) {
