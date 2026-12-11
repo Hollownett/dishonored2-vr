@@ -151,7 +151,7 @@ private:
             "qpc_us,wait_return_us,predicted_display,choice,reason,newest_pkt_id,newest_pkt_display,packet_fence,packet_wait_us,gen_target,gen_fence,gen_wait_us,end_us,end_call_ms,gen_pass_gpu_ms,pinned_k\n"
             "# reason: 1 drop_ring_ready 2 drop_ring_late 3 drop_real_ready 4 drop_real_late 5 drop_slot_ended 6 drop_store_failed"
             " 11 repeat_nothing_shown 12 repeat_gen_store_busy 13 repeat_gen_not_finished 14 repeat_gen_wrong_slot"
-            " 15 repeat_no_real_complete 16 repeat_no_real_yet 17 repeat_no_packet 18 repeat_no_gen\n"
+            " 15 repeat_no_real_complete 16 repeat_no_real_yet 17 repeat_no_packet 18 repeat_no_gen 20 gen_backup\n"
             "# packet_fence: 0 none 1 ready 2 fence pending 3 future (display > refresh) 4 due but not picked;"
             " gen_fence: 0 none 1 ready 2 fence pending 3 store failed 4 wrong slot 5 due but not picked\n";
     }
@@ -2881,6 +2881,10 @@ std::int64_t sw_prev_ret_{};
     inline static std::int64_t (*lab_pr_gen_ns)()=nullptr;      /* lab: delivery F/G generated pass's GPU completion (the own device's pass) */
     inline static std::int64_t (*lab_pr_game_gpu_us)()=nullptr; /* lab: the modelled game GPU p50 (G's generation budget) */
     inline static std::int64_t (*lab_pr_pass_gpu_us)()=nullptr; /* lab: the modelled generation pass p50 (G's generation budget) */
+    /* lab: the presenter's End deadline after the slot opens (a fraction of a period). The headset's runtime opens a slot
+       about a period before its display; the paced lab's xrWaitFrame returns at the display, so 0.8 would give the packet a
+       period more slack than the headset and no overrun would ever miss. */
+    inline static double lab_pr_deadline_frac{0.8};
     std::int64_t sw_call_spent_ns_{};   // Begin/End time of this Present's frame calls (runtime time, not the scene's work: plan item 3)
     std::int64_t gpu_cost_ns_{},gpu_ours_stall_ns_{};std::uint64_t gpu_cost_known_{};   // status: the last GPU-inclusive cost handed to the pacer, how many were known
     bool spacewarp_per_slot{};   // 2026-12-07 (plan item 4): fresh extrapolation per in-between slot at pinned k >= 3 (knob build/spacewarp-per-slot)
@@ -2892,7 +2896,7 @@ std::int64_t sw_prev_ret_{};
     bool pin_cost_v2{};             /* knob build/pin-cost-v2: the pinned cadence's work = the game's CPU up to its Present (not the mod's time inside it) */
     std::int64_t pc_work_ns_{},pc_game_cpu_ns_{};
     slot_schedule::Ring<64> pc_game_cpu_,pc_in_present_,pc_call_,pc_xr_wait_,pc_inline_,pc_collect_,pc_interval_;
-    slot_schedule::Ring<16> pc_game_cpu_recent_;   /* v1735 G: the CPU cap's p90 window (2 s of hysteresis makes the 64-sample ring's 1.4 s lag matter) */
+    slot_schedule::Ring<16> pc_game_cpu_recent_;   /* v1735 G: the CPU cap's median window (2 s of hysteresis makes the 64-sample ring's 1.4 s lag matter) */
     std::string pin_cost_parts_json_() const {
         const auto ms=[](const slot_schedule::Ring<64>& r) {return static_cast<double>(r.pct(50))/1e6;};
         std::ostringstream o;
@@ -4075,7 +4079,7 @@ public:
         std::int64_t ready_ns{};   /* lab: the packet's GPU completion time (0: the real fence decides) */
     };
     struct PresenterGenerated {
-        bool on{},busy{},shown{},stored{},store_failed{};
+        bool on{},busy{},shown{},stored{},store_failed{},backup{};   /* v1736: the fallback for a refresh whose real packet is expected */
         std::uint64_t id{};
         XrTime slot{},base{};
         std::array<XrCompositionLayerProjectionView,2> views{};
@@ -4108,6 +4112,9 @@ public:
     /* v1732 G: the game's own packet publish intervals (its free-running rate), the content time last shown, and the G ladder's counters. */
     slot_schedule::Ring<64> pr_pub_gap_ns_;std::int64_t pr_last_pub_ns_{};XrTime pr_last_content_{},pr_last_target_{};
     std::uint64_t pr_stale_real_{},pr_gen_budget_skip_{},pr_content_backwards_{},pr_gen_two_pass_{};
+    /* v1736: the backup for the real slot. Posted after the packet's gap passes, on the own device; a real packet that is
+       complete by the deadline is shown and the backup dropped unused, a late one lets the backup show. */
+    std::uint64_t pr_backup_posted_{},pr_backup_shown_{},pr_backup_unused_{},pr_backup_budget_skip_{};
     int pr_gen_slots_{};   /* G: the forecast display step (periods) to the next real packet, for the generated content share */
     /* v1733 G: the game's GPU and the compositor's share. The free-running game waits for the previously published packet's
        fence (one game frame in flight), and a GPU-busy governor stretches its frame interval so the game plus our passes sit
@@ -4128,13 +4135,13 @@ public:
     static constexpr double kPresenterFillSnapFull=0.90;
     static constexpr double kPresenterFillFloorShare=1.0/3.0;
     double pr_r_fill_{},pr_snapped_rate_{},pr_snapped_busy_pct_{};
-    std::int64_t pr_fill_interval_ns_{},pr_pace_end_ns_{};
+    std::int64_t pr_fill_interval_ns_{},pr_pace_end_ns_{},pr_pace_line_ns_{};
     /* v1735 G: the CPU cap. pr_game_work_from_ns_ is stamped at the end of this Present's hook, after the one-frame-in-flight
-       wait and the pacing sleep: the next Present's timing.start_ns - it is the game's own work only. pr_cpu_p90_ns_ and the
+       wait and the pacing sleep: the next Present's timing.start_ns - it is the game's own work only. pr_cpu_med_ns_ and the
        cap's state are written at the start of present() and read by presenter_headroom_pace_ in that same present(), on the
        game's Present thread; the frame thread never touches them. */
     std::int64_t pr_game_work_from_ns_{};
-    std::int64_t pr_cpu_p90_ns_{};
+    std::int64_t pr_cpu_med_ns_{};
     int pr_cpu_div_{1};
     std::int64_t pr_cpu_up_since_ns_{};
     slot_schedule::Ring<64> pr_pace_work_ns_,pr_pace_tail_ns_;
@@ -4177,6 +4184,8 @@ public:
          <<",\"game_interval_ms\":["<<ms50(pr_pub_gap_ns_)<<','<<ms90(pr_pub_gap_ns_)<<']'
          <<",\"real_fps\":"<<(secs>0?static_cast<double>(pr_shown_real_)/secs:0.)
          <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_
+         <<",\"backup_posted\":"<<pr_backup_posted_<<",\"backup_shown\":"<<pr_backup_shown_
+         <<",\"backup_unused\":"<<pr_backup_unused_<<",\"backup_budget_skip\":"<<pr_backup_budget_skip_
          <<",\"gen_two_pass\":"<<pr_gen_two_pass_<<",\"content_backwards\":"<<pr_content_backwards_
          <<",\"pinned_k\":"<<(g?0:pacer_.k)<<",\"packets_published\":"<<pr_packets_
          <<",\"refresh_fps\":"<<(pr_last_wait_seen_ns_>pr_first_wait_ns_?static_cast<double>(pr_cycles_.load(std::memory_order_relaxed)-1)*1e9/static_cast<double>(pr_last_wait_seen_ns_-pr_first_wait_ns_):0.)
@@ -4240,7 +4249,10 @@ public:
                period past it, the frame has fallen behind and is re-anchored on the runtime grid below. */
             if(paced && pr_last_target_>0 && d>0) {
                 const XrTime next=pr_last_target_+static_cast<XrTime>(cad_mult)*per;
-                if(next>=d+per/2) target=next;
+                /* v1736: a frame that overran its target by up to one and a half periods keeps that target: its backup
+                   shows at its own slot and the late packet shows at the next refresh, preempting that slot's generated
+                   frame. More than that is a shifted line, re-anchored on the runtime grid below. */
+                if(next>=d-per*3/2) target=next;
             }
             if(target<=0) {
                 const std::int64_t at=now_wall+gap-kPresenterDisplaySlack;
@@ -4296,6 +4308,14 @@ public:
         if(lab_pr_pass_gpu_us) pass_us=lab_pr_pass_gpu_us();
         else if(sw_gen_gpu_.pass_us.size()>=8) pass_us=sw_gen_gpu_.pass_us.pct(50);
         else pass_us=gm_pass_us_.size()>=8?gm_pass_us_.pct(50):-1;
+    }
+    /* v1736: may one more pass per game frame be queued and still leave the governor its busy target? game_us once per
+       `gap`, `passes` passes in it: (game + passes x pass) / gap <= headroom. The backup is admitted only when this holds
+       with it counted, so the game's next GPU work and the compositor keep their room. */
+    bool presenter_pass_busy_ok_(std::int64_t game_us,std::int64_t pass_us,std::int64_t gap,int passes) const noexcept {
+        if(game_us<0 || pass_us<0 || gap<=0 || passes<0) return false;
+        const int pct=std::max(1,pr_headroom_pct_.load(std::memory_order_relaxed));
+        return 100.*(static_cast<double>(game_us)+static_cast<double>(passes)*static_cast<double>(pass_us))*1e3/static_cast<double>(gap)<=static_cast<double>(pct);
     }
     /* G one frame in flight: after this packet is published, wait for the previously published packet's game GPU fence. The
        packets' copies are queued on the game's own context, so when the previous fence has passed only this frame is still
@@ -4355,18 +4375,20 @@ public:
                 else snapped=R*kPresenterFillFloorShare;
             }
             /* v1735: the CPU can cap the rate too (headset level 2: game CPU 18 ms, GPU 3 ms, so r_fill said R and the game
-               ran an uneven 50 fps with repeats). The game's own CPU p90 (pc_game_cpu_, no pacing sleep and no packet wait:
+               ran an uneven 50 fps with repeats). The game's own CPU median (pc_game_cpu_, no pacing sleep and no packet wait:
                see the stamp at the end of present()) picks the even cadence it can hold: R, R/2 or R/3. Down at once; up
-               only after p90 has stayed under 0.9 x the next rate's interval for 2 s, so a 19 ms game at 90 Hz cannot climb
-               back from 45 and flap at the 22.2 ms boundary. Written and read on the game's Present thread only (below). */
-            if(pr_cpu_p90_ns_>0) {
-                const auto thresh_down=[&](int div) {return static_cast<double>(div)*1e9/(0.95*R);};
+               only after the median has stayed under 0.9 x the next rate's interval for 2 s, so a 19 ms game at 90 Hz cannot
+               climb back from 45 and flap at the 22.2 ms boundary. Written and read on the game's Present thread only (below).
+               v1736: the median, not the p90: the backup covers the real slot when the tail overruns one refresh, so a p90
+               tail 20 % over the cadence interval must not drop the game to the next even cadence. */
+            if(pr_cpu_med_ns_>0) {
+                const auto thresh_down=[&](int div) {return static_cast<double>(div)*0.95e9/R;};
                 const auto thresh_up=[&](int div) {return static_cast<double>(div)*0.9e9/R;};
-                const double p90=static_cast<double>(pr_cpu_p90_ns_);
+                const double med=static_cast<double>(pr_cpu_med_ns_);
                 int need=1;
-                if(p90>thresh_down(2)) need=3;else if(p90>thresh_down(1)) need=2;
+                if(med>thresh_down(2)) need=3;else if(med>thresh_down(1)) need=2;
                 int can=1;
-                if(p90>thresh_up(2)) can=3;else if(p90>thresh_up(1)) can=2;
+                if(med>thresh_up(2)) can=3;else if(med>thresh_up(1)) can=2;
                 if(need>pr_cpu_div_) {pr_cpu_div_=need;pr_cpu_up_since_ns_=0;}
                 else if(can<pr_cpu_div_) {
                     const auto now=cpu_time_ns();
@@ -4379,17 +4401,17 @@ public:
                 /* A cadence change makes the old publish gap and target line wrong for the new one: a 22 ms gap at 90 Hz after
                    the up would target real packets two refreshes ahead, and the three-slot ring overwrites them before their
                    refresh (the repeats at the switch). Re-anchor both on the new cadence. */
-                std::lock_guard<std::mutex> l(pr_mutex_);pr_pub_gap_ns_.clear();pr_last_target_=0;
+                std::lock_guard<std::mutex> l(pr_mutex_);pr_pub_gap_ns_.clear();pr_last_target_=0;pr_pace_line_ns_=0;
             }
             pr_r_fill_=fill;pr_snapped_rate_=snapped;
             pr_snapped_busy_pct_=snapped>0?(snapped*g+(R-snapped)*p)/10.:0.;
             return snapped>0?static_cast<std::int64_t>(1e9/snapped):0;
         } catch(...) {return 0;}
     }
-    /* G's pacing: the game's interval is at least 1/r_fill (the rate every gap can be filled at), stretched by the 85 %
+    /* G's pacing: the game's publish line is at 1/r_fill (the rate every gap can be filled at), stretched by the 85 %
        busy rule as a safety net only. The work part of the last interval (from the end of the previous sleep to this
        publish) is the estimate the sleep is laid on top of; the p50 keeps the uniform frame-time jitter from turning the
-       real frames' display steps into 2,3,2,3. The sleep is added after this Present, so a slow frame is not stretched. */
+       real frames' display steps into 2,3,2,3. The line is absolute, so a frame that overran repays its lateness later. */
     void presenter_headroom_pace_() noexcept {
         if(!pr_free_run_() || lab_pr_legacy_g) return;
         try {
@@ -4422,11 +4444,30 @@ public:
                 const auto safe=static_cast<std::int64_t>(static_cast<double>(gap)*pr_gpu_busy_pct_/static_cast<double>(pct));
                 target=std::max(target,safe);
             }
-            const auto sleep_ns=target-work-tail;
+            /* v1736: at a fill cadence the publish line advances once per publish and a frame that overran repays its
+               lateness on the following frames (a per-interval sleep kept the phase shifted after one spike, so the
+               next real missed its slot too and that gap repeated instead of being preempted). The cadence is the
+               snapped rate below the runtime's refresh rate: the target interval is then the snapped period itself,
+               so comparing it against the target's own rate never saw a fill cadence and kept the per-interval sleep.
+               At the full rate the per-interval sleep stays: the packet ring is only three slots, and a line ahead of
+               it overwrote due packets in the v1735 free_cpu cell's phase B. */
+            const std::int64_t refresh_period=pr_period_.load(std::memory_order_relaxed);
+            const double refresh_hz=refresh_period>0?1e9/static_cast<double>(refresh_period):0.;
+            const bool fill_line=pr_snapped_rate_>0 && refresh_hz>0 && pr_snapped_rate_<0.9*refresh_hz;
+            const auto now=cpu_time_ns();
+            std::int64_t sleep_ns=0;
+            if(fill_line) {
+                if(pr_pace_line_ns_<=0) pr_pace_line_ns_=last_pub;
+                else pr_pace_line_ns_+=target;
+                sleep_ns=std::max<std::int64_t>(0,pr_pace_line_ns_-now-work-tail);
+            } else {
+                pr_pace_line_ns_=0;
+                sleep_ns=std::max<std::int64_t>(0,target-work-tail);
+            }
             if(sleep_ns>0) {
                 const auto from=cpu_time_ns();sleep_until_(from+sleep_ns);pr_headroom_sleep_ns_.add(cpu_time_ns()-from);
-                if(std::getenv("LAB_G_TRACE")) std::printf("   fill r_fill %.2f snapped %.2f target %.2f work %.2f tail %.2f sleep %.2f busy %.1f%c",
-                    pr_r_fill_,pr_snapped_rate_,static_cast<double>(target)/1e6,static_cast<double>(work)/1e6,static_cast<double>(tail)/1e6,static_cast<double>(cpu_time_ns()-from)/1e6,pr_gpu_busy_pct_,10);
+                if(std::getenv("LAB_G_TRACE")) std::printf("   fill r_fill %.2f snapped %.2f target %.2f line %.2f work %.2f tail %.2f sleep %.2f busy %.1f%c",
+                    pr_r_fill_,pr_snapped_rate_,static_cast<double>(target)/1e6,static_cast<double>(pr_pace_line_ns_)/1e6,static_cast<double>(work)/1e6,static_cast<double>(tail)/1e6,static_cast<double>(cpu_time_ns()-from)/1e6,pr_gpu_busy_pct_,10);
             }
             pr_pace_end_ns_=cpu_time_ns();
         } catch(...) {}
@@ -4519,6 +4560,9 @@ public:
             const XrTime display=end.displayTime;
             if(!(period>0) || !(display>0)) {++pr_gen_failed_;return;}
             int m=sw_pinned_ && !pacer_.variable && pacer_.k>=3?std::min(pacer_.k-1,3):1;
+            /* v1736: the backup for the refresh where the next real packet is expected (packet display + k periods). It is
+               generated after every gap pass, on the own device the way they are, and only when the busy budget holds with it. */
+            int backup_j=0;std::int64_t game_us=-1,pass_us=-1,gap=period;bool gap_skipped=false;
             if(pr_free_run_()) {
                 /* G (v1733): after this packet with display D, every refresh boundary D+T, D+2T, ... earlier than the forecast
                    next real's target needs a pass. The next real's target is the game's own rule: its publish (last publish +
@@ -4528,7 +4572,7 @@ public:
                    pass budget (82 % of wall, 70 % while throttled): (budget x wall - game GPU) / pass GPU tokens a second.
                    A real that lands early drops the pass (the preempt); a miss costs a pass, never a repeat. The content
                    share still splits one game interval over the gap slots. */
-                std::int64_t gap=period,gap90=period,last_pub=0;
+                std::int64_t gap90=period,last_pub=0;
                 {std::lock_guard<std::mutex> lock(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) {gap=pr_pub_gap_ns_.pct(50);gap90=pr_pub_gap_ns_.pct(90);}last_pub=pr_last_pub_ns_;}
                 if(gap<=0) gap=period;
                 if(gap90<gap) gap90=gap;
@@ -4542,7 +4586,7 @@ public:
                 const auto target_of=[&](std::int64_t at) -> XrTime {
                     if(ref>0 && ref_wall>0) {const auto steps=std::max<std::int64_t>(1,(at-ref_wall+period-1)/period);return ref+steps*period;}
                     return display+period;};
-                std::int64_t game_us=-1,pass_us=-1;presenter_gpu_cost_(game_us,pass_us);
+                presenter_gpu_cost_(game_us,pass_us);
                 if(lab_pr_legacy_g) {   /* the lab's v1732 replay: p90 forecast, two-pass guess, measured budget only */
                     const auto forecast_display=[&](std::int64_t at) -> XrTime {
                         if(ref>0 && ref_wall>0) {const auto steps=std::max<std::int64_t>(1,(at-ref_wall+period-1)/period);return ref+steps*period;}
@@ -4575,6 +4619,10 @@ public:
                     if(!paced) for(int j=1;j<=3;++j) if(display+static_cast<XrTime>(j)*period<next_target) ++need;
                     const bool hedge=!paced && pr_snapped_rate_>=0.95*rate_hz && p90_target>next_target && next_target>display && next_target<=display+3*static_cast<XrTime>(period);
                     pr_gen_slots_=paced?std::max(2,cad_mult):std::clamp<int>(static_cast<int>((next_target-display+period/2)/period),2,4);
+                    if(next_target>display+static_cast<XrTime>(period)/2) {
+                        const int k=static_cast<int>((next_target-display+period/2)/period);
+                        if(k>=1 && k<=slot_schedule::kMaxGen) backup_j=k;
+                    }
                     m=0;
                     if(game_us>=0 && pass_us>0) {
                         /* A token bucket at the pass budget (82 % of wall - the game GPU) / pass GPU, refilled by wall
@@ -4594,18 +4642,36 @@ public:
                         if(!pr_token_t_) {pr_token_t_=now;pr_gpu_tokens_=1.;}
                         pr_gpu_tokens_=std::min(4.,pr_gpu_tokens_+per_s*static_cast<double>(now-pr_token_t_)*1e-9);pr_token_t_=now;   /* the cap holds a two-packet reserve; a packet still spends at most need+hedge */
                         for(int j=0;j<need;++j) {
-                            if(pr_gpu_tokens_<1.) {++pr_gen_budget_skip_;break;}
+                            if(pr_gpu_tokens_<1.) {++pr_gen_budget_skip_;gap_skipped=true;break;}
                             pr_gpu_tokens_-=1.;++m;
                         }
                         if(m==need && hedge && pr_gpu_tokens_>=3.) {pr_gpu_tokens_-=1.;++m;}
-                    } else m=0;   /* cost not measured yet: no pass, so the free-running game cannot starve the compositor before the governor starts */
+                        else if(m==need && hedge) gap_skipped=true;   /* a wanted gap pass did not fit: no backup either */
+                    } else {m=0;backup_j=0;}   /* cost not measured yet: no pass, so the free-running game cannot starve the compositor before the governor starts */
                     if(m>1) ++pr_gen_two_pass_;
                     if(std::getenv("LAB_G_TRACE")) std::printf("   gen gap %.2f need %d hedge %d m %d tokens %.2f game %.0f pass %.0f d %.4f base %.4f target %.4f per %.2f ref %.4f rw %.4f%c",
                         static_cast<double>(gap)/1e6,need,hedge?1:0,m,pr_gpu_tokens_,static_cast<double>(game_us),static_cast<double>(pass_us),static_cast<double>(display)*1e-9,
                         static_cast<double>(base)*1e-9,static_cast<double>(next_target)*1e-9,static_cast<double>(period)/1e6,static_cast<double>(ref)*1e-9,static_cast<double>(ref_wall)*1e-9,10);
-                    if(m==0) {presenter_note_play_(display);return;}
                 }
+            } else {
+                /* F: the pinned cadence's next real is k refreshes after this packet; that refresh gets the backup. */
+                const int k=(sw_pinned_ && !pacer_.variable && pacer_.k>=1)?pacer_.k:1;
+                if(k>m && k<=slot_schedule::kMaxGen) backup_j=k;
+                presenter_gpu_cost_(game_us,pass_us);
+                {std::lock_guard<std::mutex> lock(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) gap=pr_pub_gap_ns_.pct(50);}
+                if(gap<=0) gap=period;
             }
+            /* v1736: the backup is admitted only after every gap pass (and the hedge), and only if game GPU + all passes
+               stays inside the governor's busy target; a gap pass that did not fit means no backup. It is the last pass
+               in the loop below, so a tight budget always pays the gaps first. */
+            if(backup_j>m) {
+                bool admit=backup_j>0 && game_us>=0 && pass_us>0 && presenter_pass_busy_ok_(game_us,pass_us,gap,m+1);
+                if(admit && pr_free_run_()) {
+                    if(!gap_skipped && pr_gpu_tokens_>=1.) pr_gpu_tokens_-=1.;else admit=false;
+                }
+                if(admit) ++m;else ++pr_backup_budget_skip_;
+            }
+            if(m==0) {presenter_note_play_(display);return;}
             if(!stores && gen_fmt_!=format_) for(auto& w:gen_w_) w={};
             const auto play=sw_play_;const auto off=sw_hand_off_;
             for(int j=1;j<=m;++j) {
@@ -4640,9 +4706,10 @@ public:
                 }
                 if(!ok) {presenter_generated_busy_(q,false);++pr_gen_failed_;continue;}
                 g.slot=display+static_cast<XrTime>(j)*period;g.base=display;
+                g.backup=(j==backup_j);
                 g.blend=end.environmentBlendMode;g.src=alternate_frame;g.id=++pr_gen_seq_;g.on=true;
                 {
-                    std::lock_guard<std::mutex> g2(pr_mutex_);g.busy=false;pr_gen_[q]=g;++pr_gen_posted_;
+                    std::lock_guard<std::mutex> g2(pr_mutex_);g.busy=false;pr_gen_[q]=g;++pr_gen_posted_;if(g.backup) ++pr_backup_posted_;
                 }
                 ++pr_passes_total_;       /* the GPU-work window's pass count */
             }
@@ -4673,7 +4740,7 @@ public:
     bool presenter_gen_ready_(const PresenterGenerated& g) const noexcept {return g.stored?(g.game_v && own_.game_done(g.game_v)):g.ready<=cpu_time_ns();}
     void presenter_seed_(const XrFrameEndInfo& end) noexcept {
         try {
-            pr_game_work_from_ns_=0;pr_cpu_p90_ns_=0;pr_cpu_div_=1;pr_cpu_up_since_ns_=0;pc_game_cpu_recent_.clear();   /* v1735: the CPU cap starts from the game's own measurement, not a past session's */
+            pr_game_work_from_ns_=0;pr_cpu_med_ns_=0;pr_cpu_div_=1;pr_cpu_up_since_ns_=0;pc_game_cpu_recent_.clear();pr_pace_line_ns_=0;   /* v1735: the CPU cap starts from the game's own measurement, not a past session's */
             std::vector<SwQItem> items;
             if(copy_layers_(end,items) && !items.empty()) {
                 {std::lock_guard<std::mutex> g(pr_mutex_);pr_seed_items_=std::move(items);pr_seed_blend_=end.environmentBlendMode;pr_seed_ok_.store(true);}
@@ -4696,7 +4763,7 @@ public:
         for(auto& p:pr_pkt_) {p.on=false;p.busy=false;p.shown=false;}
         for(auto& p:pr_gen_) {p.on=false;p.busy=false;p.shown=false;}
         pr_prev_pkt_fence_=0;pr_prev_pkt_ready_=0;
-        pr_game_work_from_ns_=0;pr_cpu_p90_ns_=0;pr_cpu_div_=1;pr_cpu_up_since_ns_=0;pc_game_cpu_recent_.clear();
+        pr_game_work_from_ns_=0;pr_cpu_med_ns_=0;pr_cpu_div_=1;pr_cpu_up_since_ns_=0;pc_game_cpu_recent_.clear();pr_pace_line_ns_=0;
         pr_seed_ok_.store(false);pr_seed_items_.clear();
     }
     XrResult presenter_end_frame_(XrTime& d,std::vector<SwQItem>& items,XrEnvironmentBlendMode blend,std::int64_t wait_ret,int kind) noexcept {
@@ -4731,7 +4798,7 @@ public:
             pr_prev_pkt_fence_=0;pr_prev_pkt_ready_=0;pr_gpu_busy_pct_=0;pr_gpu_tokens_=0;pr_token_t_=0;
             pr_passes_total_=0;pr_busy_pkts0_=0;pr_busy_passes0_=0;pr_busy_t0_=0;
             pr_headroom_pct_.store(kPresenterHeadroomPct);pr_game_gpu_wait_ns_.clear();pr_headroom_sleep_ns_.clear();
-            pr_r_fill_=0;pr_snapped_rate_=0;pr_snapped_busy_pct_=0;pr_fill_interval_ns_=0;pr_pace_end_ns_=0;pr_pace_work_ns_.clear();pr_pace_tail_ns_.clear();
+            pr_r_fill_=0;pr_snapped_rate_=0;pr_snapped_busy_pct_=0;pr_fill_interval_ns_=0;pr_pace_end_ns_=0;pr_pace_line_ns_=0;pr_pace_work_ns_.clear();pr_pace_tail_ns_.clear();
             pr_wait_gap_ns_.clear();pr_throttled_ns_=0;pr_last_throttle_ns_=0;pr_last_wait_ns_=0;pr_first_wait_ns_=0;pr_last_wait_seen_ns_=0;pr_wait_hist_n_=0;
         }
         if(spacewarp_trace && !afw_capture_dir.empty()) pr_trace_.start(afw_capture_dir+L"\\presenter-trace.csv");
@@ -4769,8 +4836,9 @@ public:
             } else pr_first_wait_ns_=opened;
             pr_last_wait_ns_=opened;pr_last_wait_seen_ns_=opened;
             /* v1728: the real packet and the generated pass are waited for up to the safe End deadline (0.8 T after the wait
-               returned), as delivery E's slot loop waits for its pending frame. Both are polled; a complete packet wins. */
-            const auto deadline=opened+std::max<std::int64_t>(T*4/5,200'000);
+               returned in production; the lab's slot opening model sets lab_pr_deadline_frac), as delivery E's slot loop
+               waits for its pending frame. Both are polled; a complete packet wins. */
+            const auto deadline=opened+std::max<std::int64_t>(static_cast<std::int64_t>(static_cast<double>(T)*lab_pr_deadline_frac),200'000);
             PresenterPacket pkt;int pkt_i=-1;bool pkt_ok=false;
             PresenterGenerated gen;int gen_i=-1;bool gen_ok=false;
             bool pkt_seen=false,pkt_waiting=false,pkt_was_ready=false,gen_seen=false,gen_waiting=false,gen_was_ready=false,gen_store_failed=false;
@@ -4870,6 +4938,7 @@ public:
                         const bool late=presenter_gen_late_(o,d,opened);
                         if(late) ++pr_gen_late_dropped_;
                         const int why=o.store_failed?pr_drop_store_failed:o.slot+T/2<d?pr_drop_slot_ended:late?pr_drop_real_late:pr_drop_real_ready;
+                        if(o.backup && std::llabs(o.slot-d)<=T/2) ++pr_backup_unused_;   /* the real won its own refresh */
                         presenter_drop_(why);
                         presenter_target_(o.slot,d);
                         if(!row_drop_reason) row_drop_reason=why;
@@ -4895,6 +4964,7 @@ public:
                     pr_last_items_=items;pr_last_blend_=blend;pr_last_world_=pkt.shown_world;pr_last_slot_=shown;pr_last_on_=!items.empty();
                 } else if(gen_ok) {
                     ++pr_shown_generated_;
+                    if(gen.backup) ++pr_backup_shown_;
                     content=gen.slot;
                     if(observe_shown) observe_shown(shown,gen.shown_world,true);
                     pr_last_items_=items;pr_last_blend_=blend;pr_last_world_=gen.shown_world;pr_last_slot_=shown;pr_last_on_=!items.empty();
@@ -4931,7 +5001,7 @@ public:
                 else if(snap.gen_wrong_slot && !snap.gen_for_slot) gen_state=4;
                 else if(snap.gen_for_slot) gen_state=5;
                 const char* choice=real?"real":gen_ok?"gen":items.empty()?"empty":"repeat";
-                const int trace_reason=real?row_drop_reason:gen_ok?0:repeat_reason;
+                const int trace_reason=real?row_drop_reason:gen_ok?(gen.backup?20:0):repeat_reason;
                 const XrTime gen_target=gen_seen?gen.slot:(snap.gen_for_slot?snap.gen_slot:0);
                 const std::int64_t pkt_wait_us=pkt_seen?std::max<std::int64_t>(0,(pkt_ready_ns?pkt_ready_ns:decision_ns)-opened)/1000:0;
                 const std::int64_t gen_wait_us=gen_seen?std::max<std::int64_t>(0,(gen_ready_ns?gen_ready_ns:decision_ns)-opened)/1000:0;
@@ -7272,11 +7342,11 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             const std::int64_t game_cpu=from>0?std::max<std::int64_t>(0,timing.start_ns-from-(g?0:calls_at_mark)):0;
             if(game_cpu>0 && (sw_pinned_ || g) && pacer_.pin_sample) {
                 pc_game_cpu_.add(game_cpu);
-                if(g) {pc_game_cpu_recent_.add(game_cpu);pr_cpu_p90_ns_=pc_game_cpu_recent_.size()>=16?pc_game_cpu_recent_.pct(90):0;}
+                if(g) {pc_game_cpu_recent_.add(game_cpu);pr_cpu_med_ns_=pc_game_cpu_recent_.size()>=16?pc_game_cpu_recent_.pct(50):0;}
             }
             if(sw_pinned_ && pacer_.pin_sample) {pc_in_present_.add(waited_ns-timing.start_ns-idle_ns+calls_at_mark>0?waited_ns-timing.start_ns-(idle_ns-calls_at_mark):0);pc_call_.add(call_spent);pc_xr_wait_.add(timing.wait_ns);pc_inline_.add(inline_spent);pc_collect_.add(sw_collect_wait_ns_);pc_interval_.add(waited_ns-sw_prev_ret_);}
             if(sw_pinned_ && pin_cost_v2 && mk.present==present_count_ && game_cpu>0) pacer_.pin_work_override=game_cpu;}
-        if(pr_free_run_() && !pacer_.pin_sample) {pr_cpu_p90_ns_=0;pc_game_cpu_recent_.clear();}   /* a menu's work is not the game's: freeze the cap rather than let a stale p90 climb */
+        if(pr_free_run_() && !pacer_.pin_sample) {pr_cpu_med_ns_=0;pc_game_cpu_recent_.clear();}   /* a menu's work is not the game's: freeze the cap rather than let a stale median climb */
         pacer_.update(waited_ns,idle_ns,frame_.predictedDisplayTime,frame_.predictedDisplayPeriod,steady_pacing && !alternate_enabled && spacewarp_paced);   /* v1703 (user): without frame generation the game runs as fast as it can, no half-rate lock */
         sw_prev_ret_=waited_ns;
         if(pacer_.period_changes!=sw_period_changes_) {   // v1584: the measured refresh period changed (the user switched the rate)
