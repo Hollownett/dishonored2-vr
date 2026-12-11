@@ -26,5 +26,5 @@ Dishonored 2 **v1739** and Death of the Outsider **v145964**. Everything below i
 
 ## Known spacewarp framegen limits
 
-- At 90 Hz the real rate is capped at 45 fps, even if the game could do more.
+- On SteamVR at 90 Hz the real rate is capped at 45 fps, even if the game could do more. Virtual Desktop has no such cap.
 - Entering a heavy area can give a few seconds of uneven rhythm before Auto settles.
