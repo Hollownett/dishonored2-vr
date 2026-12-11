@@ -16,16 +16,15 @@ Dishonored 2 **v1739** and Death of the Outsider **v145964**. Everything below i
 ## How to set it up for the smoothest play
 
 - **Keep the defaults:** in VR Settings, Frame delivery **E** and SteamVR cadence **Auto**. If you changed them while experimenting, set them back.
-- **Make the game fit the rhythm.** At 90 Hz each real frame must be ready within 22 ms (two refreshes). Virtual Desktop forgives a frame that is a little late; SteamVR shows a repeat instead, which feels like a stutter.
-- **Use FSR at about 80 %** if you see stutters in heavier levels. In testing this alone took SteamVR from uneven to as smooth as Virtual Desktop.
+- **Make the game fit the rhythm.** At 90 Hz each real frame must be ready within 22 ms (45 fps). Virtual Desktop forgives a frame that is a little late; SteamVR shows a repeat instead, which feels like a stutter.
+- **Use FSR/DLSS at about 80 %,** or lower the render resolution or game graphics settings, if you see stutters in heavier levels. In testing this alone took SteamVR from uneven to as smooth as Virtual Desktop.
 - **Keep the mod resolution at 1.0.** At 1.1 the game plus generation no longer fits at 90 Hz.
-- **90 Hz is the safest refresh rate.** 120 Hz gives 60 real plus 60 generated, but only if your PC can render a frame in about 16 ms.
+- **90 Hz is the safest refresh rate.** 120 Hz gives 60 real plus 60 generated, but only if your PC can render a frame in about 16 ms (60 fps).
 - **Leave SteamVR Motion Smoothing off for the game.** The launcher switches it off for you.
 - **If a level still stutters,** set SteamVR cadence to 3 for that level. You get 30 real frames with two generated frames between each, which is steadier than a 45 that keeps missing.
+- **Death of the Outsider** has the same steady rhythm and Auto, and runs well with the same settings.
 
-## Known limits
+## Known spacewarp framegen limits
 
 - At 90 Hz the real rate is capped at 45 fps, even if the game could do more.
 - Entering a heavy area can give a few seconds of uneven rhythm before Auto settles.
-- Steam Link's own pipeline adds some latency. This is outside the mod.
-- Death of the Outsider has the steady rhythm and Auto, but not yet the new hand-off. That comes in a later update.
