@@ -2984,6 +2984,9 @@ std::int64_t sw_prev_ret_{};
     // 0 as configured (v1692 default: layer pose = render pose, no replace / late / hole moves), 1 v1689's pose moves, 2 no generated frames (a missing
     // refresh repeats the last real frame), 3 reserved slots off (the pinned pacer). Status "delivery_ab".
     int delivery_variant{4};   /* v1721: E by default (headset v1720: E + Auto as smooth as VD); only the SteamVR one-thread path (sw_full_) reads it */std::uint64_t delivery_switches{};   // v1703: D (the pinned pacer) by default: headset v1702 slot mode showed real frames 1-6+ refreshes apart (judder, lag then snap); v1700's liked session was the pinned pacer
+    int frame_delivery_knob{-1};   /* v1741: build/frame-delivery 0..6; -1 = the per-runtime default (E, or G free-running on a strict runtime once the presenter can start) */
+    bool free_run_off{};           /* v1741: build/no-free-run keeps the pinned cadence (delivery E) */
+    bool delivery_default_done_{}; /* v1741: the startup default was decided this session; the menu row overrides it afterwards */
 bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
     bool slot_gen_on{true};
     // v1690 prediction drift: the head and grips located for a display time, located again one Present later for the SAME display time.
@@ -7224,6 +7227,17 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(sl_mode_ && !slot_wanted) slot_leave_();
         if(sl_off_.load() && !sl_off_logged_) {sl_off_logged_=true;refresh_log_((std::string("reserved slots: off for this session (")+sl_off_why_+")").c_str());}
         const bool slot_real=slot_wanted && sl_mode_,slot_entering=slot_wanted && !sl_mode_;
+        // v1741: free-running delivery on strict runtimes. E holds every runtime but Virtual Desktop at a fixed cadence (45 real fps at
+        // 90 Hz); here the game keeps its own rate and presenter_generate_ makes a frame only for a refresh the forecast next real frame
+        // misses, which is the Virtual Desktop behaviour done by the mod. Decided once, as soon as the one-thread presenter can run
+        // (sw_full_: the own device and the single frame-call thread are up). build/frame-delivery 0..6 forces a variant,
+        // build/no-free-run keeps E; the VR menu row still overrides for the session.
+        if(!delivery_default_done_ && state==XR_SESSION_STATE_FOCUSED && spacewarp_enabled) {
+            const bool vd=xr_runtime_name.find("VirtualDesktop")!=std::string::npos;
+            if(frame_delivery_knob>=0) {delivery_default_done_=true;if(frame_delivery_knob!=delivery_variant) set_delivery_variant(frame_delivery_knob);}
+            else if(vd) delivery_default_done_=true;
+            else if(!free_run_off && sw_full_ && sw_thread_ok_ && !alternate_enabled && !spacewarp_truth && !sl_mode_) {delivery_default_done_=true;set_delivery_variant(6);}
+        }
         // Delivery F: the presenter starts after one normal End, which seeds the repeat image. The first F Present runs the
         // old path; every later one publishes a packet and never waits for the frame thread.
         const bool pr_selected=presenter_selected_();
