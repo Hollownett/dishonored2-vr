@@ -4116,6 +4116,9 @@ public:
     /* v1732 G: the game's own packet publish intervals (its free-running rate), the content time last shown, and the G ladder's counters. */
     slot_schedule::Ring<64> pr_pub_gap_ns_;std::int64_t pr_last_pub_ns_{};XrTime pr_last_content_{},pr_last_target_{};
     std::uint64_t pr_stale_real_{},pr_gen_budget_skip_{},pr_content_backwards_{},pr_gen_two_pass_{};
+    /* v1742: why a real frame posted no generated pass: sw_keep_ off, generation off in the session, or the frame thread not
+       ready. pr_gen_bootstrap_ counts the passes posted while the pass-cost meter is still empty. */
+    std::uint64_t pr_gen_skip_keep_{},pr_gen_skip_gen_{},pr_gen_skip_ready_{},pr_gen_bootstrap_{};
     /* v1736: the backup for the real slot. Posted after the packet's gap passes, on the own device; a real packet that is
        complete by the deadline is shown and the backup dropped unused, a late one lets the backup show. */
     std::uint64_t pr_backup_posted_{},pr_backup_shown_{},pr_backup_unused_{},pr_backup_budget_skip_{},pr_backup_skipped_margin_{};
@@ -4191,7 +4194,7 @@ public:
         o<<"{\"on\":"<<(pr_on_.load(std::memory_order_relaxed)?1:0)<<",\"mode\":\""<<(g?"G":"F")<<"\""
          <<",\"game_interval_ms\":["<<ms50(pr_pub_gap_ns_)<<','<<ms90(pr_pub_gap_ns_)<<']'
          <<",\"real_fps\":"<<(secs>0?static_cast<double>(pr_shown_real_)/secs:0.)
-         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_
+         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_
          <<",\"backup_posted\":"<<pr_backup_posted_<<",\"backup_shown\":"<<pr_backup_shown_
          <<",\"backup_unused\":"<<pr_backup_unused_<<",\"backup_budget_skip\":"<<pr_backup_budget_skip_
          <<",\"backup_skipped_margin\":"<<pr_backup_skipped_margin_
@@ -4586,6 +4589,9 @@ public:
     // (own device) or, without one, into the existing generated pool chain for that slot. At a pinned k >= 3 every
     // in-between slot gets its own pass; each pass sees the play history of the last real frame, not of the pass before it.
     void presenter_generate_(const XrFrameEndInfo& end) noexcept {
+        if(!sw_keep_) ++pr_gen_skip_keep_;
+        if(!slot_gen_on || !spacewarp_enabled) ++pr_gen_skip_gen_;
+        if(!spacewarp_thread_ready_()) ++pr_gen_skip_ready_;
         if(!sw_keep_ || !slot_gen_on || !spacewarp_enabled || sl_gen_broken_ || !spacewarp_thread_ready_()) return;
         int q=-1;bool stores=false;
         try {
@@ -4699,7 +4705,15 @@ public:
                             if(m==need && hedge && pr_gpu_tokens_>=3.) {pr_gpu_tokens_-=1.;++m;}
                             else if(m==need && hedge) gap_skipped=true;   /* a wanted gap pass did not fit: no backup either */
                         }
-                    } else {m=0;backup_j=0;}   /* cost not measured yet: no pass, so the free-running game cannot starve the compositor before the governor starts */
+                    } else {
+                        /* v1742: the pass cost is measured only from passes that ran, so a session that starts in F/G can never
+                           post one and the budget never learns it - the headset session of 2026-12-13 posted no generated frame in
+                           5,316 refreshes for exactly this. Until the meter holds samples (pass_us -1), post one gap pass per real
+                           frame; the packet's GPU fence still gates its slot and a real frame that lands early drops the pass. */
+                        m=(need>0)?1:0;
+                        backup_j=0;
+                        ++pr_gen_bootstrap_;
+                    }
                     if(std::getenv("LAB_G_TRACE")) std::printf("   gen gap %.2f need %d hedge %d m %d paced_budget %d game %.0f pass %.0f d %.4f base %.4f target %.4f per %.2f ref %.4f rw %.4f%c",
                         static_cast<double>(gap)/1e6,need,hedge?1:0,m,paced_budget,static_cast<double>(game_us),static_cast<double>(pass_us),static_cast<double>(display)*1e-9,
                         static_cast<double>(base)*1e-9,static_cast<double>(next_target)*1e-9,static_cast<double>(period)/1e6,static_cast<double>(ref)*1e-9,static_cast<double>(ref_wall)*1e-9,10);
