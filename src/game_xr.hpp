@@ -3036,7 +3036,7 @@ bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
     void set_delivery_variant(int v) noexcept {
         v=((v%7)+7)%7;
         if(!dv_base_saved_) {dv_base_saved_=true;dv_base_replace_=slot_replace;dv_base_pacing_=slot_pacing;}
-        delivery_variant=v;apply_delivery_();++delivery_switches;settings_.set_delivery(v);
+        delivery_variant=v;apply_delivery_();++delivery_switches;settings_.set_delivery(v);delivery_default_done_=true;   /* v1741: an explicit choice wins over the startup default */
         try {refresh_log_(("delivery A/B: variant "+std::to_string(v)).c_str());} catch(...) {}
     }
     bool slot_pacing{},slot_replace{true},slot_priority{};   /* slot_priority: knob build/slot-high-priority (v1675 default on: heavy sim real frames 83 -> 65 fps with it and the pace change) */int slot_guard_pct{97},slot_cutoff_pct{50};   // slot_replace (stage 6; knob build/slot-no-replace: off): real frames re-placed to their slot by pose   // 2026-12-08 reserved slots (knobs build/slot-pacing, slot-guard, slot-cutoff)

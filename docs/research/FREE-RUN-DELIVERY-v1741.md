@@ -1,4 +1,4 @@
-# Free-running frame delivery on strict runtimes (v1741)
+﻿# Free-running frame delivery on strict runtimes (v1741)
 
 Status: built, C++ checks run. **No headset session yet** (see "What is unverified"). This note covers the change made on
 top of v1739; it does not replace `docs/research/PRESENTER-DESIGN.md`, which is the design, or
@@ -43,6 +43,31 @@ startup default for the session, and the menu choice is written to the session s
 5. `presenter_headroom_pace_` sleeps the game only when the GPU cannot fill the gaps at the current rate (`r_fill`, 85 % busy
    ceiling, 70 % while the runtime throttles). That is the "as fast as it can, given the generation cost" rule, not a cap.
 
+Note on the real frame's pose: this presenter does **not** run the `late_warp` pass on the real frame (`real_late_warp` is off
+on the presenter path). Instead the game is given its packet's target display time one refresh ahead
+(`presenter_frame_state_`), so the packet is rendered for the refresh it will be shown at, and the runtime's own rotation
+correction covers the residual. The per-refresh cheap warp (`src/late_warp.hpp`, ~1 ms stereo) stays step a of
+`docs/research/PRESENTER-DESIGN.md`, off.
+
+## Lab result (WARP XR lab, no game)
+
+`tests/spacewarp_variable_xr_check.cpp`, mode `free <hz> <ms_min> <ms_max>`: drives the real `GameXr` against the paced
+OpenXR simulator with modelled game and pass GPU costs, and gates G.
+
+| Cell | Delivery | Real fps | Shown fps | Holes | Generated coverage | Repeats | Pair/order errors |
+|---|---|---|---|---|---|---|---|
+| 90 Hz, game 18-24 ms | E | 45.2 | 90.1 | 0.0 % | 0 | â€” | 0 |
+| | F | 30.0 | 90.1 | 0.0 % | 0 | â€” | 0 |
+| | **G** | 30.0 | **90.1** | **0.0 %** | **99.35 %** | 5 | 0 |
+| 90 Hz, game 12-18 ms | E | 55.6 | 90.1 | 0.0 % | 0 | â€” | 0 |
+| | F | 45.0 | 90.1 | 0.0 % | 0 | â€” | 0 |
+| | **G** | 45.0 | **90.1** | **0.0 %** | **99.35 %** | 4 | 0 |
+
+G's counters there: `shown_real` 387/615, `shown_generated` 762/607, `shown_repeat` 5/4, `content_backwards` 0, `pair_check` 0,
+`order_errors` 0, `ring_overwrites` 0, `gen_coverage_pct` 99.35, `throttled_ms` 0, `snapped_rate` 30/45. Both cells exit 0.
+The real rate follows the headroom governor's fill cadence (`cpu_div` 3 and 2), i.e. "as fast as the fill budget allows", not
+a fixed k.
+
 ## What to look at in `%LOCALAPPDATA%\DishonoredVR\artifacts\xr-live-status.json`
 
 - `delivery_ab.variant` should read 6 after the session starts.
@@ -72,7 +97,7 @@ startup default for the session, and the menu choice is written to the session s
   `C4996 getenv` in `src\game_xr.hpp` and `C4244` in `src\sun_sprite_aspect.hpp` are errors under `/WX`. The DLL was linked with
   those warnings allowed; none of them come from this change.
 - `build\d2vr_render_probe_arm_v1741.dll`, 20,686,336 bytes, sha256
-  `2cf5c1852339c069a1305a3306db31268c1295fcf0c3a4c67ef05d7dd6438d87`. Both new strings (`G: free-running (game never waits)`,
+  `c14b79b6217010ec642d2a326c780ef11504fb103f8d20be56a4ac094bb94889`. Both new strings (`G: free-running (game never waits)`,
   `frame-delivery`) are present in the binary.
 - Checks run by hand with the same flags but `/W3`: `frame_pacer_check`, `slot_schedule_check`, `refresh_rate_policy_check`,
   `vr_settings_native_check` PASS. `frame_pacer_pin_check` fails its lab expectations (k-path/flap assertions) but is not part of
@@ -86,3 +111,4 @@ startup default for the session, and the menu choice is written to the session s
 - GPU-bound behaviour: the 85 %/70 % headroom rule and the fill cadence were tuned in the lab matrix (`72/90/120`,
   `free_cpu`, `free_spike` cells per the v1736-v1738 notes), not in this headset.
 - Death of the Outsider shares the path and was not launched for this change.
+
