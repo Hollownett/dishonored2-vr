@@ -2986,6 +2986,8 @@ std::int64_t sw_prev_ret_{};
     int delivery_variant{4};   /* v1721: E by default (headset v1720: E + Auto as smooth as VD); only the SteamVR one-thread path (sw_full_) reads it */std::uint64_t delivery_switches{};   // v1703: D (the pinned pacer) by default: headset v1702 slot mode showed real frames 1-6+ refreshes apart (judder, lag then snap); v1700's liked session was the pinned pacer
     int frame_delivery_knob{-1};   /* v1741: build/frame-delivery 0..6; -1 = the per-runtime default (E, or G free-running on a strict runtime once the presenter can start) */
     bool free_run_off{};           /* v1741: build/no-free-run keeps the pinned cadence (delivery E) */
+    bool free_run_unpaced{};       /* v1743: build/free-run-unpaced: G never sleeps the game onto a fill cadence (the real frame runs at its own
+                                      rate and only the refreshes it misses are generated). A/B against the paced cadence, which is the default. */
     bool delivery_default_done_{}; /* v1741: the startup default was decided this session; the menu row overrides it afterwards */
 bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
     bool slot_gen_on{true};
@@ -4194,7 +4196,7 @@ public:
         o<<"{\"on\":"<<(pr_on_.load(std::memory_order_relaxed)?1:0)<<",\"mode\":\""<<(g?"G":"F")<<"\""
          <<",\"game_interval_ms\":["<<ms50(pr_pub_gap_ns_)<<','<<ms90(pr_pub_gap_ns_)<<']'
          <<",\"real_fps\":"<<(secs>0?static_cast<double>(pr_shown_real_)/secs:0.)
-         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_
+         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)
          <<",\"backup_posted\":"<<pr_backup_posted_<<",\"backup_shown\":"<<pr_backup_shown_
          <<",\"backup_unused\":"<<pr_backup_unused_<<",\"backup_budget_skip\":"<<pr_backup_budget_skip_
          <<",\"backup_skipped_margin\":"<<pr_backup_skipped_margin_
@@ -4447,7 +4449,7 @@ public:
        publish) is the estimate the sleep is laid on top of; the p50 keeps the uniform frame-time jitter from turning the
        real frames' display steps into 2,3,2,3. The line is absolute, so a frame that overran repays its lateness later. */
     void presenter_headroom_pace_() noexcept {
-        if(!pr_free_run_() || lab_pr_legacy_g) return;
+        if(!pr_free_run_() || lab_pr_legacy_g || free_run_unpaced) return;
         try {
             std::int64_t gap=pr_period_.load(std::memory_order_relaxed),last_pub=0;
             {std::lock_guard<std::mutex> l(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) gap=pr_pub_gap_ns_.pct(50);last_pub=pr_last_pub_ns_;}
