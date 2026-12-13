@@ -7236,7 +7236,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             const bool vd=xr_runtime_name.find("VirtualDesktop")!=std::string::npos;
             if(frame_delivery_knob>=0) {delivery_default_done_=true;if(frame_delivery_knob!=delivery_variant) set_delivery_variant(frame_delivery_knob);}
             else if(vd) delivery_default_done_=true;
-            else if(!free_run_off && sw_full_ && sw_thread_ok_ && !alternate_enabled && !spacewarp_truth && !sl_mode_) {delivery_default_done_=true;set_delivery_variant(6);}
+            else if(!free_run_off && !spacewarp_always && sw_full_ && sw_thread_ok_ && !alternate_enabled && !spacewarp_truth && !sl_mode_) {delivery_default_done_=true;set_delivery_variant(6);}
         }
         // Delivery F: the presenter starts after one normal End, which seeds the repeat image. The first F Present runs the
         // old path; every later one publishes a packet and never waits for the frame thread.
@@ -7384,7 +7384,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(settings_enabled_ && settings_.cadence()==0) steamvr_pinned_k_menu=0;
         sw_pinned_=steamvr_half_pinned && spacewarp_paced && (sw_full_ || (spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_vd_pin_);pacer_.pin_auto=sw_pinned_;const int forced_k=steamvr_pinned_k_menu>0?steamvr_pinned_k_menu:steamvr_pinned_k_force;pacer_.pin_frozen=forced_k>0;if(!pacer_.pin_auto) pacer_.pinned_k=0;else if(pacer_.pin_frozen) pacer_.pinned_k=forced_k;   // a forced k still measures (lab: the cost at a fixed k)
         sw_flow_=steamvr_pacing && sw_full_ && spacewarp_paced && !sw_pinned_;   // flow: the one thread queues every real frame (queue_wanted); variable's claim/retarget machinery stays off, so there is no variable enter/exit to flap
-        pacer_.variable=spacewarp_variable && spacewarp_paced && sw_thread_ok_ && sw_variable_on_ && !sw_flow_ && !sw_pinned_;   // v1589 (user 2026-12-02): with one thread too (SteamVR)
+        pacer_.variable=spacewarp_variable && spacewarp_paced && sw_thread_ok_ && sw_variable_on_ && !sw_flow_ && !sw_pinned_ && !pr_frame;   // v1589 (user 2026-12-02): with one thread too (SteamVR); v1741: never beside the F/G presenter, which owns the pacing
         if(spacewarp_variable && spacewarp_paced && pacer_.k>1) ++spacewarp_variable_frames[pacer_.variable?0u:1u];
         const bool steam=spacewarp_paced && ((spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_full_);   // v1581: SteamVR's one-thread path
         pacer_.backoff_enabled=sw_flow_;

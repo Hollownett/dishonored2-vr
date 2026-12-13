@@ -1154,6 +1154,10 @@ sealed class MainForm : Form
         try { await RefreshChecks(); } // never trust a cached ready: the game may have been updated while the launcher sat open
         finally { checking = false; }
         if (!ready) { launch.Enabled = Ready; SetStatus("Cannot launch", Ui.Bad, "Fix the red items under Setup checks first."); return; }
+        // v1741: the Settings rows only reach the knob files on Save, but Launch reads those files (build\spacewarp, alternate-eye,
+        // performance mode). A row changed and not saved therefore started a different frame generation than the one on screen
+        // (user 2026-12-13: Spacewarp selected, performance mode still on, so neither the spacewarp knob nor its exclusivity applied).
+        SaveSettings();
         launching = true; stopping = false; launch.Enabled = false; stop.Enabled = true;
         log.Clear(); ShowLog(true);
         Append(log, $"Launching {candidate!.Dll} from {env.Root}", Ui.Teal);
