@@ -7631,7 +7631,10 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         // 2026-12-05 (Fable 5.2): on SteamVR's one thread the real frame waits for its slot in the collect/hold above, never in xrWaitFrame: idle
         // with variable off too (else the work read 2T, variable could never come back and the pacer never left half rate before a menu)
         if(const auto rc=render_change_ns_.load(std::memory_order_relaxed);rc!=render_change_seen_) {   // a render size / FSR mode change: the pacer drops the spike (frame_pacer.hpp begin_resize)
-            render_change_seen_=rc;if(steamvr_resize_recover) {pacer_.begin_resize(waited_ns);for(auto& prev:sw_prev_) prev.valid=false;sw_settle_until_=GetTickCount64()+1000;sw_settle_min_=GetTickCount64()+250;}}
+            render_change_seen_=rc;if(steamvr_resize_recover) {pacer_.begin_resize(waited_ns);for(auto& prev:sw_prev_) prev.valid=false;sw_settle_until_=GetTickCount64()+1000;sw_settle_min_=GetTickCount64()+250;
+                /* v1759: a resolution / upscale change invalidates the own-queue targets and the packet-store pointers: drop them so
+                   the next gap pass and publish rebuild everything at the new size (frames were misplaced after a size change). */
+                for(auto& t:sw_own_target_) t.Reset();for(auto& g:sw_own_game_) g.Reset();for(auto& r:sw_own_rtv_) r.Reset();pr_own_valid_=false;}}
         // 2026-12-07 (PLAN-pacing-crossreview): the one thread's slot is the only clock (no pacing sleep); the pinned cadence samples focused gameplay only, its work leaves the runtime's
         // Begin/End time out, and its down rule reads the GPU-inclusive cost of the Present before this one (max(arrival, GPU done) - the slot before; not done yet: now, a lower bound)
         pacer_.thread_paced=(sw_full_ && !pr_frame) || (pr_frame && pr_free_run_());pacer_.pin_k1=steamvr_pin_k1;pacer_.pin_rt_stall=sw_rt_max_ns_.exchange(0);   /* delivery F: no blocking Wait of the game, so the pacer grid is a real sleep; G: free-run, no sleep */
