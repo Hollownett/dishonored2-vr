@@ -7974,7 +7974,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 if(mirror_rects[0] || mirror_rects[1]) mirror_->begin(desktop_desc.Width,desktop_desc.Height,desktop_desc.Format);
             }
             // Spacewarp: this Present's eyes are the next generated frame's source while the pacer holds half rate in true-stereo gameplay
-            sw_keep_=spacewarp_enabled && !alternate_enabled && pacer_.active && (pacer_.k>1 || spacewarp_truth || slot_real) && gameplay && world_scene && !authored_camera &&
+            sw_keep_=spacewarp_enabled && !alternate_enabled && pacer_.active && (pacer_.k>1 || pr_frame || spacewarp_truth || slot_real) && gameplay && world_scene && !authored_camera &&
                 !authored_scene_render && !settings_.open() && tracked_pair_() && !slot_entering;   // reserved slots: planned frames (slot_generate_), none in the Present that enters
             sw_kept_={false,false};
             if(spacewarp_enabled && gameplay && !sw_keep_) {
