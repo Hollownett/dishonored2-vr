@@ -4455,18 +4455,16 @@ public:
                panel): two packets then competed for one refresh, the three-slot ring overwrote due packets (1,141 in the
                2026-12-14 session) and SteamVR throttled the app for 0.63 s. The headset cannot show more than one frame a
                refresh, so never publish a second inside a period; everything above that stays free-run.
-               v1745, for every runtime: the period is NOT predictedDisplayPeriod (SteamVR reports a throttle value there, and
-               Meta/WMR/Monado/WiVRn report their own flavours). It is the cadence this presenter actually receives frames at -
-               the p50 of its own Wait-to-Wait intervals - so a runtime that hands out a slot every 2 periods caps the game at
-               that, and a full-rate runtime caps at the refresh. Falls back to the reported period, then to the measured
-               refresh. */
+               v1745/v1746, for every runtime: the period is NOT predictedDisplayPeriod (SteamVR reports a throttle value there,
+               and Meta/WMR/Monado/WiVRn report their own flavours) and NOT the p50 of the Wait-to-Wait intervals either - the
+               2026-12-14 11:17 session inherited SteamVR's 946 ms of throttling through those gaps and the cap then held the game
+               at the throttled cadence. It is the measured refresh, pacer_.base (the shortest runtime period seen), which is the
+               same quantity on every runtime; the reported period is the fallback and the wait-gap p50 only the last resort. */
             try {
-                std::int64_t last_pub=0,cadence=0;
-                {std::lock_guard<std::mutex> l(pr_mutex_);
-                 if(pr_wait_gap_ns_.size()>=4) cadence=pr_wait_gap_ns_.pct(50);
-                 last_pub=pr_last_pub_ns_;}
+                std::int64_t last_pub=0,cadence=pacer_.base;
+                {std::lock_guard<std::mutex> l(pr_mutex_);last_pub=pr_last_pub_ns_;}
                 if(cadence<=0) cadence=pr_period_.load(std::memory_order_relaxed);
-                if(cadence<=0) cadence=pacer_.base;
+                if(cadence<=0) {std::lock_guard<std::mutex> l(pr_mutex_);if(pr_wait_gap_ns_.size()>=4) cadence=pr_wait_gap_ns_.pct(50);}
                 if(last_pub>0 && cadence>0) {const auto target=last_pub+cadence;if(target>cpu_time_ns()) sleep_until_(target);}
             } catch(...) {}
             return;
@@ -4684,6 +4682,11 @@ public:
                     const XrTime p90_target=paced?next_target:target_of(base+2*gap90-kPresenterDisplaySlack);
                     int need=paced?std::max(0,cad_mult-1):0;
                     if(!paced) for(int j=1;j<=3;++j) if(display+static_cast<XrTime>(j)*period<next_target) ++need;
+                    /* v1746: unpaced posts one gap pass per real frame at most. The 2 x gap forecast asked for two or three
+                       passes on most frames of the 2026-12-14 11:17 session (19,723 posted, 7,985 dropped, 23 ms of mod CPU);
+                       at 40-70 real fps a real frame rarely leaves more than one refresh unfilled, and the next real's own
+                       publish drops a surplus pass anyway. */
+                    if(pr_free_run_() && free_run_unpaced) need=std::min(need,1);
                     const bool hedge=!paced && pr_snapped_rate_>=0.95*rate_hz && p90_target>next_target && next_target>display && next_target<=display+3*static_cast<XrTime>(period);
                     pr_gen_slots_=paced?std::max(2,cad_mult):std::clamp<int>(static_cast<int>((next_target-display+period/2)/period),2,4);
                     if(next_target>display+static_cast<XrTime>(period)/2) {
