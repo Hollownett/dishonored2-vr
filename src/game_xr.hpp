@@ -2995,7 +2995,8 @@ std::int64_t sw_prev_ret_{};
     /* v1750: build/free-run-gen-half - gap frames (unpaced G) are rendered by the full SpacewarpV2 pass at half width/height and
        upscaled into the store, the TTWVR "fillhalf" practice (a ~4x cheaper pass). The upscale is one bilinear fullscreen draw. */
     bool gen_half_{};
-    std::uint64_t gap_half_frames_{},gap_half_try_{},gap_half_ready_fail_{},gap_half_pass_fail_{};
+    std::uint64_t gap_half_frames_{},gap_half_try_{},gap_half_ready_fail_{},gap_half_pass_fail_;
+    std::array<std::int64_t,5> gap_half_info_{};   /* target format, width, height, misc flags, HRESULT of the failed half-target creation */
     bool gap_scale_ready_{};
     Microsoft::WRL::ComPtr<ID3D11Texture2D> gap_half_tex_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> gap_half_rtv_;
@@ -3033,14 +3034,21 @@ float4 PS(V v):SV_TARGET{return Src.SampleLevel(Smp,v.uv,0);}
             return true;
         } catch(...) {return false;}
     }
-    bool gap_half_ready_(ID3D11Device* device,const D3D11_TEXTURE2D_DESC& td) noexcept {
+    bool gap_half_ready_(ID3D11Device* device,const D3D11_TEXTURE2D_DESC& td,DXGI_FORMAT fmt) noexcept {
         try {
             if(!gap_half_tex_) {
                 D3D11_TEXTURE2D_DESC h=td;h.Width=std::max<UINT>(1,td.Width/2);h.Height=std::max<UINT>(1,td.Height/2);h.MipLevels=1;h.ArraySize=1;h.Usage=D3D11_USAGE_DEFAULT;
                 h.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;h.CPUAccessFlags=0;h.MiscFlags=0;
-                if(FAILED(device->CreateTexture2D(&h,nullptr,&gap_half_tex_))) return false;
-                if(FAILED(device->CreateRenderTargetView(gap_half_tex_.Get(),nullptr,&gap_half_rtv_))) return false;
-                if(FAILED(device->CreateShaderResourceView(gap_half_tex_.Get(),nullptr,&gap_half_srv_))) return false;
+                /* v1752: use the resolved view format (the pool/swapchain target can be TYPELESS; a nullptr view desc then fails). */
+                h.Format=fmt;
+                gap_half_info_[0]=h.Format;gap_half_info_[1]=td.Width;gap_half_info_[2]=td.Height;gap_half_info_[3]=td.MiscFlags;
+                HRESULT hr=device->CreateTexture2D(&h,nullptr,&gap_half_tex_);
+                if(FAILED(hr)) {gap_half_info_[4]=hr;return false;}
+                hr=device->CreateRenderTargetView(gap_half_tex_.Get(),nullptr,&gap_half_rtv_);
+                if(FAILED(hr)) {gap_half_info_[4]=hr;gap_half_tex_.Reset();return false;}
+                hr=device->CreateShaderResourceView(gap_half_tex_.Get(),nullptr,&gap_half_srv_);
+                if(FAILED(hr)) {gap_half_info_[4]=hr;gap_half_tex_.Reset();gap_half_rtv_.Reset();return false;}
+                gap_half_info_[4]=0;
             }
             return gap_half_rtv_ && gap_half_srv_;
         } catch(...) {return false;}
@@ -4253,7 +4261,7 @@ public:
         o<<"{\"on\":"<<(pr_on_.load(std::memory_order_relaxed)?1:0)<<",\"mode\":\""<<(g?"G":"F")<<"\""
          <<",\"game_interval_ms\":["<<ms50(pr_pub_gap_ns_)<<','<<ms90(pr_pub_gap_ns_)<<']'
          <<",\"real_fps\":"<<(secs>0?static_cast<double>(pr_shown_real_)/secs:0.)
-         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)<<",\"cheap_gap\":["<<cheap_gap_frames_<<','<<cheap_gap_refused_<<']'<<",\"gap_half\":"<<gap_half_frames_<<",\"gap_half_dbg\":["<<gap_half_try_<<','<<gap_half_ready_fail_<<','<<gap_half_pass_fail_<<']'
+         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)<<",\"cheap_gap\":["<<cheap_gap_frames_<<','<<cheap_gap_refused_<<']'<<",\"gap_half\":"<<gap_half_frames_<<",\"gap_half_dbg\":["<<gap_half_try_<<','<<gap_half_ready_fail_<<','<<gap_half_pass_fail_<<','<<gap_half_info_[0]<<','<<gap_half_info_[1]<<','<<gap_half_info_[2]<<','<<gap_half_info_[3]<<','<<gap_half_info_[4]<<']'
          <<",\"backup_posted\":"<<pr_backup_posted_<<",\"backup_shown\":"<<pr_backup_shown_
          <<",\"backup_unused\":"<<pr_backup_unused_<<",\"backup_budget_skip\":"<<pr_backup_budget_skip_
          <<",\"backup_skipped_margin\":"<<pr_backup_skipped_margin_
@@ -6103,7 +6111,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     if(SUCCEEDED(device->CreateRenderTargetView(target,&rv,&rtv))) {
                         if(cheap_done) drawn=true;
                         else if(extra>0 && gen_half_) {
-                            if(!gap_half_ready_(device.Get(),td)) ++gap_half_ready_fail_;
+                            if(!gap_half_ready_(device.Get(),td,rv.Format)) ++gap_half_ready_fail_;
                             else {
                                 ++gap_half_try_;
                                 const UINT hw=std::max<UINT>(1,td.Width/2),hh=std::max<UINT>(1,td.Height/2);
