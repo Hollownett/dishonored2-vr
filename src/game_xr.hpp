@@ -2999,7 +2999,7 @@ std::int64_t sw_prev_ret_{};
                                  which is what everything before v1753 did; delete the file to roll back at any time). */
     /* v1756 own-queue gap pass */
     std::unique_ptr<SpacewarpV2> sw_v2_own_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> sw_own_target_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> sw_own_target_,sw_own_game_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> sw_own_rtv_;
     bool sw_own_copy_skip_{};
     std::uint64_t sw_own_v_{},own_queue_frames_{},own_queue_refused_{};
@@ -6174,14 +6174,16 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                                     D3D11_SHADER_RESOURCE_VIEW_DESC sd{};sd.Format=f;sd.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;sd.Texture2D.MipLevels=1;
                                     return od && t && SUCCEEDED(od->CreateShaderResourceView(t,&sd,&out));
                                 };
-                                if(od && srv(pr_own_colour_[eye],DXGI_FORMAT_R8G8B8A8_UNORM,oc) && srv(pr_own_depth_[eye],DXGI_FORMAT_R32_FLOAT,odp) &&
+                                DXGI_FORMAT cfmt=DXGI_FORMAT_R8G8B8A8_UNORM;
+                                if(sw_colour_srv_[eye]) {D3D11_SHADER_RESOURCE_VIEW_DESC cs{};sw_colour_srv_[eye]->GetDesc(&cs);cfmt=cs.Format;}
+                                if(od && srv(pr_own_colour_[eye],cfmt,oc) && srv(pr_own_depth_[eye],DXGI_FORMAT_R32_FLOAT,odp) &&
                                    srv(pr_own_motion_[eye],DXGI_FORMAT_R16G16B16A16_FLOAT,om) && srv(pr_own_rig_[eye],DXGI_FORMAT_R8_UINT,org)) {
                                     D3D11_TEXTURE2D_DESC sdesc=td;sdesc.Width=width_;sdesc.Height=height_;sdesc.MipLevels=1;sdesc.ArraySize=1;sdesc.Usage=D3D11_USAGE_DEFAULT;
-                                    sdesc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;sdesc.CPUAccessFlags=0;sdesc.MiscFlags=0;sdesc.Format=rv.Format;
-                                    D3D11_TEXTURE2D_DESC have{};if(sw_own_target_) sw_own_target_->GetDesc(&have);
-                                    if(!sw_own_target_ || have.Width!=sdesc.Width || have.Height!=sdesc.Height || have.Format!=sdesc.Format) {
-                                        sw_own_target_.Reset();sw_own_rtv_.Reset();
-                                        if(SUCCEEDED(od->CreateTexture2D(&sdesc,nullptr,&sw_own_target_))) {if(FAILED(od->CreateRenderTargetView(sw_own_target_.Get(),nullptr,&sw_own_rtv_))) {sw_own_rtv_.Reset();sw_own_target_.Reset();}}
+                                    sdesc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;sdesc.CPUAccessFlags=0;sdesc.MiscFlags=0;sdesc.Format=td.Format;
+                                    D3D11_TEXTURE2D_DESC have{};if(sw_own_game_) sw_own_game_->GetDesc(&have);
+                                    if(!sw_own_game_ || have.Width!=sdesc.Width || have.Height!=sdesc.Height || have.Format!=sdesc.Format) {
+                                        sw_own_target_.Reset();sw_own_game_.Reset();sw_own_rtv_.Reset();
+                                        if(own_.make_store(sdesc,sw_own_game_,sw_own_target_)) {if(FAILED(od->CreateRenderTargetView(sw_own_target_.Get(),&rv,&sw_own_rtv_))) {sw_own_rtv_.Reset();sw_own_target_.Reset();sw_own_game_.Reset();}}
                                     }
                                     if(!sw_v2_own_ && sw_own_rtv_) sw_v2_own_=std::make_unique<SpacewarpV2>(od);
                                     if(sw_v2_own_ && sw_own_rtv_) {
@@ -6200,8 +6202,11 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                                         if(skel_all) {q.hand_joint=p.hand_joint;q.skel_side=spacewarp_v2_skel_side;q.skel_fill=spacewarp_v2_skel_fill;q.skel_wrist=spacewarp_v2_skel_wrist;q.skel_hole=spacewarp_v2_hole;}
                                         const SpacewarpV2Inputs vv{oc.Get(),odp.Get(),om.Get(),org.Get(),in.width,in.height,nullptr,nullptr,nullptr};
                                         if(own_.wait_game(pr_own_fence_) && sw_v2_own_->run(own_.context(),vv,q,sw_own_rtv_.Get(),width_,height_)) {
-                                            own_.context()->CopySubresourceRegion(gen_store_[pool].on_own.Get(),0,eye*width_,0,0,sw_own_target_.Get(),0,nullptr);
-                                            drawn=true;sw_own_copy_skip_=true;++own_queue_frames_;
+                                            /* v1757: own result back into the game scratch, so the overlay pass (reticle, prompts, wheel) and
+                                               the store copy run exactly as on the game-context path. */
+                                            const auto v=own_.signal_work();
+                                            if(v && own_.game_waits_own(v)) {context_->CopySubresourceRegion(target,0,0,0,0,sw_own_game_.Get(),0,nullptr);drawn=true;++own_queue_frames_;}
+                                            else ++own_queue_refused_;
                                         } else ++own_queue_refused_;
                                     }
                                 } else ++own_queue_refused_;
@@ -7466,7 +7471,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
             const bool vd=xr_runtime_name.find("VirtualDesktop")!=std::string::npos;
             if(frame_delivery_knob>=0) {delivery_default_done_=true;if(frame_delivery_knob!=delivery_variant) set_delivery_variant(frame_delivery_knob);}
             else if(vd) delivery_default_done_=true;
-            else if(!free_run_off && !spacewarp_always && sw_full_ && sw_thread_ok_ && !alternate_enabled && !spacewarp_truth && !sl_mode_) {delivery_default_done_=true;set_delivery_variant(6);}
+            else if(!free_run_off && !spacewarp_always && sw_full_ && sw_thread_ok_ && SpacewarpV2::warm_done() && !alternate_enabled && !spacewarp_truth && !sl_mode_) {delivery_default_done_=true;set_delivery_variant(6);}
         }
         // Delivery F: the presenter starts after one normal End, which seeds the repeat image. The first F Present runs the
         // old path; every later one publishes a packet and never waits for the frame thread.

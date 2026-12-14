@@ -133,6 +133,11 @@ public:
         if(!own_ctx4_ || !game_fence_on_own_ || !value) return false;
         own_ctx4_->Wait(game_fence_on_own_.Get(),value);return true;
     }
+    /* v1757: the reverse direction - the game's context waits for work the own device signalled (own-queue gap frame). */
+    bool game_waits_own(std::uint64_t value) noexcept {
+        if(!game_ctx4_ || !own_fence_on_game_ || !value) return false;
+        game_ctx4_->Wait(own_fence_on_game_.Get(),value);return true;
+    }
     // The caller's work is queued on context(): signal the fence the runtime image's next draw waits on (released(...,false,v)).
     std::uint64_t signal_work() noexcept {
         if(!own_ctx_ || !own_ctx4_ || !own_fence_) return 0;
