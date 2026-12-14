@@ -2995,7 +2995,7 @@ std::int64_t sw_prev_ret_{};
     /* v1750: build/free-run-gen-half - gap frames (unpaced G) are rendered by the full SpacewarpV2 pass at half width/height and
        upscaled into the store, the TTWVR "fillhalf" practice (a ~4x cheaper pass). The upscale is one bilinear fullscreen draw. */
     bool gen_half_{};
-    std::uint64_t gap_half_frames_{};
+    std::uint64_t gap_half_frames_{},gap_half_try_{},gap_half_ready_fail_{},gap_half_pass_fail_{};
     bool gap_scale_ready_{};
     Microsoft::WRL::ComPtr<ID3D11Texture2D> gap_half_tex_;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> gap_half_rtv_;
@@ -4253,7 +4253,7 @@ public:
         o<<"{\"on\":"<<(pr_on_.load(std::memory_order_relaxed)?1:0)<<",\"mode\":\""<<(g?"G":"F")<<"\""
          <<",\"game_interval_ms\":["<<ms50(pr_pub_gap_ns_)<<','<<ms90(pr_pub_gap_ns_)<<']'
          <<",\"real_fps\":"<<(secs>0?static_cast<double>(pr_shown_real_)/secs:0.)
-         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)<<",\"cheap_gap\":["<<cheap_gap_frames_<<','<<cheap_gap_refused_<<']'<<",\"gap_half\":"<<gap_half_frames_
+         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)<<",\"cheap_gap\":["<<cheap_gap_frames_<<','<<cheap_gap_refused_<<']'<<",\"gap_half\":"<<gap_half_frames_<<",\"gap_half_dbg\":["<<gap_half_try_<<','<<gap_half_ready_fail_<<','<<gap_half_pass_fail_<<']'
          <<",\"backup_posted\":"<<pr_backup_posted_<<",\"backup_shown\":"<<pr_backup_shown_
          <<",\"backup_unused\":"<<pr_backup_unused_<<",\"backup_budget_skip\":"<<pr_backup_budget_skip_
          <<",\"backup_skipped_margin\":"<<pr_backup_skipped_margin_
@@ -6102,11 +6102,15 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     }
                     if(SUCCEEDED(device->CreateRenderTargetView(target,&rv,&rtv))) {
                         if(cheap_done) drawn=true;
-                        else if(extra>0 && gen_half_ && gap_half_ready_(device.Get(),td)) {
-                            const UINT hw=std::max<UINT>(1,td.Width/2),hh=std::max<UINT>(1,td.Height/2);
-                            bool half=(spacewarp_v2 && run_v2(gap_half_rtv_.Get(),p,false,hw,hh)) || sw_pass_->run(context_.Get(),in,p,gap_half_rtv_.Get(),hw,hh);
-                            if(half) half=gap_half_blit_(device.Get(),rtv.Get(),td.Width,td.Height);
-                            if(half) {drawn=true;++gap_half_frames_;}
+                        else if(extra>0 && gen_half_) {
+                            if(!gap_half_ready_(device.Get(),td)) ++gap_half_ready_fail_;
+                            else {
+                                ++gap_half_try_;
+                                const UINT hw=std::max<UINT>(1,td.Width/2),hh=std::max<UINT>(1,td.Height/2);
+                                bool half=(spacewarp_v2 && run_v2(gap_half_rtv_.Get(),p,false,hw,hh)) || sw_pass_->run(context_.Get(),in,p,gap_half_rtv_.Get(),hw,hh);
+                                if(half) half=gap_half_blit_(device.Get(),rtv.Get(),td.Width,td.Height);
+                                if(half) {drawn=true;++gap_half_frames_;} else ++gap_half_pass_fail_;
+                            }
                         }
                         if(!drawn) drawn=(spacewarp_v2 && run_v2(rtv.Get(),p)) || sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_);
                     }

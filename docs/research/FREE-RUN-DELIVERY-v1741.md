@@ -97,7 +97,7 @@ a fixed k.
   `C4996 getenv` in `src\game_xr.hpp` and `C4244` in `src\sun_sprite_aspect.hpp` are errors under `/WX`. The DLL was linked with
   those warnings allowed; none of them come from this change.
 - `build\d2vr_render_probe_arm_v1741.dll`, 20,686,336 bytes, sha256
-  `791ca914eeb97955607a85c2e79d0bfcd546694374cc5bcac8d9a20389f7ee18`. Both new strings (`G: free-running (game never waits)`,
+  `becab46e2621da0fd4eaa8f962ea3add601036e6d44a951f2ccf56953cdb2ad5`. Both new strings (`G: free-running (game never waits)`,
   `frame-delivery`) are present in the binary.
 - Checks run by hand with the same flags but `/W3`: `frame_pacer_check`, `slot_schedule_check`, `refresh_rate_policy_check`,
   `vr_settings_native_check` PASS. `frame_pacer_pin_check` fails its lab expectations (k-path/flap assertions) but is not part of
@@ -111,6 +111,7 @@ a fixed k.
 - GPU-bound behaviour: the 85 %/70 % headroom rule and the fill cadence were tuned in the lab matrix (`72/90/120`,
   `free_cpu`, `free_spike` cells per the v1736-v1738 notes), not in this headset.
 - Death of the Outsider shares the path and was not launched for this change.
+
 
 
 
