@@ -4454,11 +4454,20 @@ public:
             /* v1744: one real frame per refresh at most. Unpaced let the game publish every 8.5-9.9 ms at 90 Hz (faster than the
                panel): two packets then competed for one refresh, the three-slot ring overwrote due packets (1,141 in the
                2026-12-14 session) and SteamVR throttled the app for 0.63 s. The headset cannot show more than one frame a
-               refresh, so never publish a second inside a period; everything above that stays free-run. */
+               refresh, so never publish a second inside a period; everything above that stays free-run.
+               v1745, for every runtime: the period is NOT predictedDisplayPeriod (SteamVR reports a throttle value there, and
+               Meta/WMR/Monado/WiVRn report their own flavours). It is the cadence this presenter actually receives frames at -
+               the p50 of its own Wait-to-Wait intervals - so a runtime that hands out a slot every 2 periods caps the game at
+               that, and a full-rate runtime caps at the refresh. Falls back to the reported period, then to the measured
+               refresh. */
             try {
-                std::int64_t last_pub=0,period=pr_period_.load(std::memory_order_relaxed);
-                {std::lock_guard<std::mutex> l(pr_mutex_);last_pub=pr_last_pub_ns_;}
-                if(last_pub>0 && period>0) {const auto target=last_pub+period;if(target>cpu_time_ns()) sleep_until_(target);}
+                std::int64_t last_pub=0,cadence=0;
+                {std::lock_guard<std::mutex> l(pr_mutex_);
+                 if(pr_wait_gap_ns_.size()>=4) cadence=pr_wait_gap_ns_.pct(50);
+                 last_pub=pr_last_pub_ns_;}
+                if(cadence<=0) cadence=pr_period_.load(std::memory_order_relaxed);
+                if(cadence<=0) cadence=pacer_.base;
+                if(last_pub>0 && cadence>0) {const auto target=last_pub+cadence;if(target>cpu_time_ns()) sleep_until_(target);}
             } catch(...) {}
             return;
         }
