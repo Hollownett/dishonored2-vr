@@ -2988,6 +2988,10 @@ std::int64_t sw_prev_ret_{};
     bool free_run_off{};           /* v1741: build/no-free-run keeps the pinned cadence (delivery E) */
     bool free_run_unpaced{};       /* v1743: build/free-run-unpaced: G never sleeps the game onto a fill cadence (the real frame runs at its own
                                       rate and only the refreshes it misses are generated). A/B against the paced cadence, which is the default. */
+    bool spacewarp_gen_cheap{};    /* v1747: build/free-run-cheap-gap: a gap frame is the cheap LateWarp (~1 ms stereo) instead of the full
+                                      SpacewarpV2 pass (5 ms) in unpaced G, the TTWVR practice (their gap picture is a ~0.57 ms reprojection).
+                                      No motion vectors: moving objects hold, depth-aware camera motion is kept. Full pass remains the fallback. */
+    std::uint64_t cheap_gap_frames_{}, cheap_gap_refused_{};
     bool delivery_default_done_{}; /* v1741: the startup default was decided this session; the menu row overrides it afterwards */
 bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
     bool slot_gen_on{true};
@@ -4196,7 +4200,7 @@ public:
         o<<"{\"on\":"<<(pr_on_.load(std::memory_order_relaxed)?1:0)<<",\"mode\":\""<<(g?"G":"F")<<"\""
          <<",\"game_interval_ms\":["<<ms50(pr_pub_gap_ns_)<<','<<ms90(pr_pub_gap_ns_)<<']'
          <<",\"real_fps\":"<<(secs>0?static_cast<double>(pr_shown_real_)/secs:0.)
-         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)
+         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)<<",\"cheap_gap\":["<<cheap_gap_frames_<<','<<cheap_gap_refused_<<']'
          <<",\"backup_posted\":"<<pr_backup_posted_<<",\"backup_shown\":"<<pr_backup_shown_
          <<",\"backup_unused\":"<<pr_backup_unused_<<",\"backup_budget_skip\":"<<pr_backup_budget_skip_
          <<",\"backup_skipped_margin\":"<<pr_backup_skipped_margin_
@@ -6019,7 +6023,19 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     p.encode_srgb=rv.Format==td.Format && (td.Format==DXGI_FORMAT_R8G8B8A8_UNORM || td.Format==DXGI_FORMAT_B8G8R8A8_UNORM);  // typed UNORM: encode ourselves
                     if(p.encode_srgb) rv.Format=td.Format;
                     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
-                    if(SUCCEEDED(device->CreateRenderTargetView(target,&rv,&rtv))) drawn=(spacewarp_v2 && run_v2(rtv.Get(),p)) || sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_);
+                    bool cheap_done=false;
+                    if(extra>0 && spacewarp_gen_cheap && sw_colour_[eye] && in.depth) {
+                        /* v1747 (build/free-run-cheap-gap): the TTWVR practice - a gap frame is a cheap depth-aware reprojection of
+                           the kept image to the gap's view instead of the 5 ms splat/fill/resolve pass. LateWarp is ~1 ms for both
+                           eyes (two fixed-point iterations, one bilinear sample); moving objects hold (no motion vectors), camera
+                           motion and parallax are kept. On any refusal the full pass below runs, so this can only cost time. */
+                        if(!real_warp_) real_warp_=std::make_unique<LateWarp>();
+                        LateWarp::Eye e{};
+                        if(LateWarp::build_eye(rendered_views_[eye].pose,image_fov,rendered_cameras_[eye].m10,rendered_cameras_[eye].m11,sw_to_pose(head*Vimg),e) &&
+                           real_warp_->run(context_.Get(),target,sw_colour_[eye].Get(),in.depth,e)) {cheap_done=true;++cheap_gap_frames_;}
+                        else ++cheap_gap_refused_;
+                    }
+                    if(SUCCEEDED(device->CreateRenderTargetView(target,&rv,&rtv))) drawn=cheap_done||(spacewarp_v2 && run_v2(rtv.Get(),p)) || sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_);
                     if(drawn && !side_pass && eye==0 && spacewarp_capture_requested.load()>0 && !afw_capture_dir.empty()) {  // `spacewarp capture`
                         wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-",sw_capture_index_);
                         afw_capture_save_(sw_colour_[0].Get(),std::wstring(n)+L"real");afw_capture_save_(target,std::wstring(n)+L"generated");
