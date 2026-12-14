@@ -143,7 +143,11 @@ public:
         return stage3;
     }
     slot_schedule::Ring<64> pass_us,stage_us[groups],copy_us,overlay_us,other_us;std::uint64_t n{},disjoint{},dropped{};
+    /* v1764: clear the measurements (render-size / upscale change: the old samples describe another scene). Pending queries finish normally. */
+    void reset_stats() noexcept {pass_us.clear();for(auto& r:stage_us) r.clear();copy_us.clear();overlay_us.clear();other_us.clear();n=0;}
     bool open() const noexcept {return cur_>=0;}
+    /* v1764: do not record this call's sample (an own-queue gap pass: the game-context span includes the wait for the own pass and the overlay round trip, not the pass cost). */
+    void discard() noexcept {if(cur_>=0) rec_[static_cast<unsigned>(cur_)].bad=true;}
     // false: nothing recorded (already open, or queries unavailable): the caller must not call end()
     bool begin(ID3D11DeviceContext* c) noexcept {
         if(!c || cur_>=0) return false;

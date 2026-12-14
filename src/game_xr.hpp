@@ -2825,6 +2825,8 @@ public:
     // slot_generate_/generate_spacewarp_ of this Present, so it also holds the mod's other tail work: an upper bound). game = done(Present mark) - max(done(previous gen mark), this CPU start):
     // approximate (the GPU may have idled before this frame's first command, which counts as game time only when the CPU start is later). Resolved two Presents later, never blocking.
     SwGenGpuTimer sw_gen_gpu_;   // V1710: GPU time of each generate_spacewarp_ call (pass, stage groups, copies), always on
+    SwGenGpuTimer sw_gen_own_gpu_;   /* v1764: the same meter for the own-queue gap pass, stamped on the own device (pass only - no
+                                        wait for the game frame, no overlay round trip). The budget and the trace prefer it. */
     slot_schedule::Ring<64> gm_game_us_,gm_gen_us_,gm_pass_us_,gm_queue_us_;std::uint64_t gm_n_{};std::uint32_t gm_passes_acc_{};std::int64_t gm_last_[3]{};   // last resolved: game_us,gen_us,passes (slot-trace R rows)
     void gpu_meas_resolve_() noexcept {
         const auto done_of=[&](const GpuMark& g,bool ours) -> std::int64_t {return ours?(g.lab_ours_done?g.lab_ours_done:gpu_clock_?gpu_clock_->done_at(g.ours_value):0):(g.lab_done?g.lab_done:gpu_clock_?gpu_clock_->done_at(g.value):0);};
@@ -4403,6 +4405,7 @@ public:
     void presenter_gpu_cost_(std::int64_t& game_us,std::int64_t& pass_us) const noexcept {
         game_us=lab_pr_game_gpu_us?lab_pr_game_gpu_us():(gm_game_us_.size()>=8?gm_game_us_.pct(50):-1);
         if(lab_pr_pass_gpu_us) pass_us=lab_pr_pass_gpu_us();
+        else if(sw_gen_own_gpu_.pass_us.size()>=8) pass_us=sw_gen_own_gpu_.pass_us.pct(50);   /* v1764: the own-queue pass meter (own device, pass only) */
         else if(sw_gen_gpu_.pass_us.size()>=8) pass_us=sw_gen_gpu_.pass_us.pct(50);
         else pass_us=gm_pass_us_.size()>=8?gm_pass_us_.pct(50):-1;
     }
@@ -5223,7 +5226,7 @@ public:
                 const XrTime gen_target=gen_seen?gen.slot:(snap.gen_for_slot?snap.gen_slot:0);
                 const std::int64_t pkt_wait_us=pkt_seen?std::max<std::int64_t>(0,(pkt_ready_ns?pkt_ready_ns:decision_ns)-opened)/1000:0;
                 const std::int64_t gen_wait_us=gen_seen?std::max<std::int64_t>(0,(gen_ready_ns?gen_ready_ns:decision_ns)-opened)/1000:0;
-                const double gpu_ms=sw_gen_gpu_.pass_us.size()?static_cast<double>(sw_gen_gpu_.pass_us.back(0))/1e3:-1.;
+                const double gpu_ms=(gen_own_queue_ && sw_gen_own_gpu_.pass_us.size())?static_cast<double>(sw_gen_own_gpu_.pass_us.back(0))/1e3:(sw_gen_gpu_.pass_us.size()?static_cast<double>(sw_gen_gpu_.pass_us.back(0))/1e3:-1.);
                 char row[PresenterTraceWriter::row_len];
                 std::snprintf(row,sizeof row,"%lld,%lld,%lld,%s,%d,%llu,%lld,%d,%lld,%lld,%d,%lld,%lld,%.3f,%.3f,%d",
                     static_cast<long long>(cpu_time_ns()/1000),static_cast<long long>(opened/1000),static_cast<long long>(d/1000),choice,trace_reason,
@@ -6201,7 +6204,15 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                                         q.self_occlusion=spacewarp_v2_self;q.body_fill=spacewarp_v2_body_fill;q.rig_background=skel_all && spacewarp_v2_skel_fill && spacewarp_v2_rigbg;
                                         if(skel_all) {q.hand_joint=p.hand_joint;q.skel_side=spacewarp_v2_skel_side;q.skel_fill=spacewarp_v2_skel_fill;q.skel_wrist=spacewarp_v2_skel_wrist;q.skel_hole=spacewarp_v2_hole;}
                                         const SpacewarpV2Inputs vv{oc.Get(),odp.Get(),om.Get(),org.Get(),in.width,in.height,nullptr,nullptr,nullptr};
-                                        if(own_.wait_game(pr_own_fence_) && sw_v2_own_->run(own_.context(),vv,q,sw_own_rtv_[eye].Get(),width_,height_)) {
+                                        sw_gen_gpu_.discard();   /* v1764: the game-context span here is the wait + overlay round trip, not the pass cost */
+                                        const bool own_stamp=sw_gen_own_gpu_.begin(own_.context());
+                                        GenMarkCtx own_mark{&sw_gen_own_gpu_,own_.context(),own_stamp,false};
+                                        if(own_stamp) {sw_v2_own_->mark=[](void* c,const char* name) {auto* m=static_cast<GenMarkCtx*>(c);if(m->stamp) m->t->stamp(SwGenGpuTimer::tag_of(name));};
+                                            sw_v2_own_->mark_ctx=&own_mark;sw_gen_own_gpu_.stamp(SwGenGpuTimer::stage_begin);}
+                                        const bool own_ran=own_.wait_game(pr_own_fence_) && sw_v2_own_->run(own_.context(),vv,q,sw_own_rtv_[eye].Get(),width_,height_);
+                                        sw_v2_own_->mark=nullptr;sw_v2_own_->mark_ctx=nullptr;
+                                        if(own_stamp) sw_gen_own_gpu_.end();
+                                        if(own_ran) {
                                             /* v1757: own result back into the game scratch, so the overlay pass (reticle, prompts, wheel) and
                                                the store copy run exactly as on the game-context path.
                                                v1758: per-eye own target - with one shared target the next eye's pass overwrote it while the game
@@ -7631,7 +7642,9 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         // 2026-12-05 (Fable 5.2): on SteamVR's one thread the real frame waits for its slot in the collect/hold above, never in xrWaitFrame: idle
         // with variable off too (else the work read 2T, variable could never come back and the pacer never left half rate before a menu)
         if(const auto rc=render_change_ns_.load(std::memory_order_relaxed);rc!=render_change_seen_) {   // a render size / FSR mode change: the pacer drops the spike (frame_pacer.hpp begin_resize)
-            render_change_seen_=rc;if(steamvr_resize_recover) {pacer_.begin_resize(waited_ns);for(auto& prev:sw_prev_) prev.valid=false;sw_settle_until_=GetTickCount64()+1000;sw_settle_min_=GetTickCount64()+250;}}
+            render_change_seen_=rc;if(steamvr_resize_recover) {pacer_.begin_resize(waited_ns);for(auto& prev:sw_prev_) prev.valid=false;sw_settle_until_=GetTickCount64()+1000;sw_settle_min_=GetTickCount64()+250;
+                /* v1764: the pass-cost meters describe the old scene; clear them so the scheduler re-learns the pass cost at the new size. */
+                sw_gen_gpu_.reset_stats();sw_gen_own_gpu_.reset_stats();}}
         // 2026-12-07 (PLAN-pacing-crossreview): the one thread's slot is the only clock (no pacing sleep); the pinned cadence samples focused gameplay only, its work leaves the runtime's
         // Begin/End time out, and its down rule reads the GPU-inclusive cost of the Present before this one (max(arrival, GPU done) - the slot before; not done yet: now, a lower bound)
         pacer_.thread_paced=(sw_full_ && !pr_frame) || (pr_frame && pr_free_run_());pacer_.pin_k1=steamvr_pin_k1;pacer_.pin_rt_stall=sw_rt_max_ns_.exchange(0);   /* delivery F: no blocking Wait of the game, so the pacer grid is a real sleep; G: free-run, no sleep */
