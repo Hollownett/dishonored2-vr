@@ -4792,7 +4792,7 @@ public:
                        passes on most frames of the 2026-12-14 11:17 session (19,723 posted, 7,985 dropped, 23 ms of mod CPU);
                        at 40-70 real fps a real frame rarely leaves more than one refresh unfilled, and the next real's own
                        publish drops a surplus pass anyway. */
-                    if(pr_free_run_() && free_run_unpaced) need=std::min(need,1);
+                    if(pr_free_run_() && free_run_unpaced) need=std::min(need,2);   /* v1763: real fps below half the refresh rate leaves two refreshes per real frame; the one-pass cap (v1746) could then never fill them (2026-12-14 21:07: 41.4 real fps at 88.2 Hz, 82.8/s max shown, 591 slot-ended repeats). The token bucket below still bounds cost. */
                     const bool hedge=!paced && pr_snapped_rate_>=0.95*rate_hz && p90_target>next_target && next_target>display && next_target<=display+3*static_cast<XrTime>(period);
                     pr_gen_slots_=paced?std::max(2,cad_mult):std::clamp<int>(static_cast<int>((next_target-display+period/2)/period),2,4);
                     if(next_target>display+static_cast<XrTime>(period)/2) {
