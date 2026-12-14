@@ -2999,8 +2999,8 @@ std::int64_t sw_prev_ret_{};
                                  which is what everything before v1753 did; delete the file to roll back at any time). */
     /* v1756 own-queue gap pass */
     std::unique_ptr<SpacewarpV2> sw_v2_own_;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> sw_own_target_,sw_own_game_;
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> sw_own_rtv_;
+    std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_own_target_,sw_own_game_;
+    std::array<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>,2> sw_own_rtv_;
     bool sw_own_copy_skip_{};
     std::uint64_t sw_own_v_{},own_queue_frames_{},own_queue_refused_{};
     bool pr_own_valid_{};
@@ -6180,13 +6180,13 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                                    srv(pr_own_motion_[eye],DXGI_FORMAT_R16G16B16A16_FLOAT,om) && srv(pr_own_rig_[eye],DXGI_FORMAT_R8_UINT,org)) {
                                     D3D11_TEXTURE2D_DESC sdesc=td;sdesc.Width=width_;sdesc.Height=height_;sdesc.MipLevels=1;sdesc.ArraySize=1;sdesc.Usage=D3D11_USAGE_DEFAULT;
                                     sdesc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;sdesc.CPUAccessFlags=0;sdesc.MiscFlags=0;sdesc.Format=td.Format;
-                                    D3D11_TEXTURE2D_DESC have{};if(sw_own_game_) sw_own_game_->GetDesc(&have);
-                                    if(!sw_own_game_ || have.Width!=sdesc.Width || have.Height!=sdesc.Height || have.Format!=sdesc.Format) {
-                                        sw_own_target_.Reset();sw_own_game_.Reset();sw_own_rtv_.Reset();
-                                        if(own_.make_store(sdesc,sw_own_game_,sw_own_target_)) {if(FAILED(od->CreateRenderTargetView(sw_own_target_.Get(),&rv,&sw_own_rtv_))) {sw_own_rtv_.Reset();sw_own_target_.Reset();sw_own_game_.Reset();}}
+                                    D3D11_TEXTURE2D_DESC have{};if(sw_own_game_[eye]) sw_own_game_[eye]->GetDesc(&have);
+                                    if(!sw_own_game_[eye] || have.Width!=sdesc.Width || have.Height!=sdesc.Height || have.Format!=sdesc.Format) {
+                                        sw_own_target_[eye].Reset();sw_own_game_[eye].Reset();sw_own_rtv_[eye].Reset();
+                                        if(own_.make_store(sdesc,sw_own_game_[eye],sw_own_target_[eye])) {if(FAILED(od->CreateRenderTargetView(sw_own_target_[eye].Get(),&rv,&sw_own_rtv_[eye]))) {sw_own_rtv_[eye].Reset();sw_own_target_[eye].Reset();sw_own_game_[eye].Reset();}}
                                     }
-                                    if(!sw_v2_own_ && sw_own_rtv_) sw_v2_own_=std::make_unique<SpacewarpV2>(od);
-                                    if(sw_v2_own_ && sw_own_rtv_) {
+                                    if(!sw_v2_own_ && sw_own_rtv_[eye]) sw_v2_own_=std::make_unique<SpacewarpV2>(od);
+                                    if(sw_v2_own_ && sw_own_rtv_[eye]) {
                                         SpacewarpV2Params q{};q.source_tan=p.source_tan;q.target_tan=p.target_tan;q.m10=p.m10;q.m11=p.m11;q.m=p.m;q.c=p.c;
                                         q.jitter={stale_depth_jitter_[eye][0],stale_depth_jitter_[eye][1]};
                                         q.colour_camera=p.colour_camera;q.colour_m=p.colour_m;q.colour_tan=p.colour_tan;
@@ -6201,11 +6201,13 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                                         q.self_occlusion=spacewarp_v2_self;q.body_fill=spacewarp_v2_body_fill;q.rig_background=skel_all && spacewarp_v2_skel_fill && spacewarp_v2_rigbg;
                                         if(skel_all) {q.hand_joint=p.hand_joint;q.skel_side=spacewarp_v2_skel_side;q.skel_fill=spacewarp_v2_skel_fill;q.skel_wrist=spacewarp_v2_skel_wrist;q.skel_hole=spacewarp_v2_hole;}
                                         const SpacewarpV2Inputs vv{oc.Get(),odp.Get(),om.Get(),org.Get(),in.width,in.height,nullptr,nullptr,nullptr};
-                                        if(own_.wait_game(pr_own_fence_) && sw_v2_own_->run(own_.context(),vv,q,sw_own_rtv_.Get(),width_,height_)) {
+                                        if(own_.wait_game(pr_own_fence_) && sw_v2_own_->run(own_.context(),vv,q,sw_own_rtv_[eye].Get(),width_,height_)) {
                                             /* v1757: own result back into the game scratch, so the overlay pass (reticle, prompts, wheel) and
-                                               the store copy run exactly as on the game-context path. */
+                                               the store copy run exactly as on the game-context path.
+                                               v1758: per-eye own target - with one shared target the next eye's pass overwrote it while the game
+                                               context was still copying the first eye (left eye generated at the right eye's angle, 2026-12-14). */
                                             const auto v=own_.signal_work();
-                                            if(v && own_.game_waits_own(v)) {context_->CopySubresourceRegion(target,0,0,0,0,sw_own_game_.Get(),0,nullptr);drawn=true;++own_queue_frames_;}
+                                            if(v && own_.game_waits_own(v)) {context_->CopySubresourceRegion(target,0,0,0,0,sw_own_game_[eye].Get(),0,nullptr);drawn=true;++own_queue_frames_;}
                                             else ++own_queue_refused_;
                                         } else ++own_queue_refused_;
                                     }
