@@ -2992,6 +2992,59 @@ std::int64_t sw_prev_ret_{};
                                       SpacewarpV2 pass (5 ms) in unpaced G, the TTWVR practice (their gap picture is a ~0.57 ms reprojection).
                                       No motion vectors: moving objects hold, depth-aware camera motion is kept. Full pass remains the fallback. */
     std::uint64_t cheap_gap_frames_{}, cheap_gap_refused_{};
+    /* v1750: build/free-run-gen-half - gap frames (unpaced G) are rendered by the full SpacewarpV2 pass at half width/height and
+       upscaled into the store, the TTWVR "fillhalf" practice (a ~4x cheaper pass). The upscale is one bilinear fullscreen draw. */
+    bool gen_half_{};
+    std::uint64_t gap_half_frames_{};
+    bool gap_scale_ready_{};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> gap_half_tex_;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> gap_half_rtv_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> gap_half_srv_;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> gap_scale_vs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> gap_scale_ps_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> gap_scale_ss_;
+    bool gap_half_blit_(ID3D11Device* device,ID3D11RenderTargetView* rtv,UINT w,UINT h) noexcept {
+        try {
+            if(!gap_scale_ready_) {
+                static const char src[]=R"(
+struct V{float4 p:SV_POSITION;float2 uv:TEXCOORD0;};
+V VS(uint id:SV_VertexID){float2 uv=float2((id<<1)&2,id&2);V v;v.uv=uv;v.p=float4(uv*float2(2,-2)+float2(-1,1),0,1);return v;}
+Texture2D<float4> Src; SamplerState Smp;
+float4 PS(V v):SV_TARGET{return Src.SampleLevel(Smp,v.uv,0);}
+)";
+                auto compile=[&](const char* entry,const char* profile) {Microsoft::WRL::ComPtr<ID3DBlob> b,e;if(FAILED(D3DCompile(src,sizeof src-1,"D2VR gap half",nullptr,nullptr,entry,profile,D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&b,&e))) return Microsoft::WRL::ComPtr<ID3DBlob>{};return b;};
+                auto v=compile("VS","vs_5_0"),p=compile("PS","ps_5_0");if(!v || !p) return false;
+                if(FAILED(device->CreateVertexShader(v->GetBufferPointer(),v->GetBufferSize(),nullptr,&gap_scale_vs_)) ||
+                   FAILED(device->CreatePixelShader(p->GetBufferPointer(),p->GetBufferSize(),nullptr,&gap_scale_ps_))) return false;
+                D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.MaxLOD=D3D11_FLOAT32_MAX;
+                if(FAILED(device->CreateSamplerState(&sd,&gap_scale_ss_))) return false;
+                gap_scale_ready_=true;
+            }
+            if(!gap_half_srv_) return false;
+            context_->OMSetRenderTargets(1,&rtv,nullptr);
+            D3D11_VIEWPORT vp{};vp.TopLeftX=0;vp.TopLeftY=0;vp.Width=static_cast<float>(w);vp.Height=static_cast<float>(h);vp.MaxDepth=1;
+            context_->RSSetViewports(1,&vp);
+            ID3D11ShaderResourceView* srvs[]{gap_half_srv_.Get()};ID3D11SamplerState* smps[]{gap_scale_ss_.Get()};
+            context_->PSSetShaderResources(0,1,srvs);context_->PSSetSamplers(0,1,smps);
+            context_->VSSetShader(gap_scale_vs_.Get(),nullptr,0);context_->PSSetShader(gap_scale_ps_.Get(),nullptr,0);
+            context_->IASetInputLayout(nullptr);context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context_->Draw(3,0);
+            ID3D11ShaderResourceView* none=nullptr;context_->PSSetShaderResources(0,1,&none);
+            return true;
+        } catch(...) {return false;}
+    }
+    bool gap_half_ready_(ID3D11Device* device,const D3D11_TEXTURE2D_DESC& td) noexcept {
+        try {
+            if(!gap_half_tex_) {
+                D3D11_TEXTURE2D_DESC h=td;h.Width=std::max<UINT>(1,td.Width/2);h.Height=std::max<UINT>(1,td.Height/2);h.MipLevels=1;h.ArraySize=1;h.Usage=D3D11_USAGE_DEFAULT;
+                h.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;h.CPUAccessFlags=0;h.MiscFlags=0;
+                if(FAILED(device->CreateTexture2D(&h,nullptr,&gap_half_tex_))) return false;
+                if(FAILED(device->CreateRenderTargetView(gap_half_tex_.Get(),nullptr,&gap_half_rtv_))) return false;
+                if(FAILED(device->CreateShaderResourceView(gap_half_tex_.Get(),nullptr,&gap_half_srv_))) return false;
+            }
+            return gap_half_rtv_ && gap_half_srv_;
+        } catch(...) {return false;}
+    }
     bool delivery_default_done_{}; /* v1741: the startup default was decided this session; the menu row overrides it afterwards */
 bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
     bool slot_gen_on{true};
@@ -4200,7 +4253,7 @@ public:
         o<<"{\"on\":"<<(pr_on_.load(std::memory_order_relaxed)?1:0)<<",\"mode\":\""<<(g?"G":"F")<<"\""
          <<",\"game_interval_ms\":["<<ms50(pr_pub_gap_ns_)<<','<<ms90(pr_pub_gap_ns_)<<']'
          <<",\"real_fps\":"<<(secs>0?static_cast<double>(pr_shown_real_)/secs:0.)
-         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)<<",\"cheap_gap\":["<<cheap_gap_frames_<<','<<cheap_gap_refused_<<']'
+         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)<<",\"cheap_gap\":["<<cheap_gap_frames_<<','<<cheap_gap_refused_<<']'<<",\"gap_half\":"<<gap_half_frames_
          <<",\"backup_posted\":"<<pr_backup_posted_<<",\"backup_shown\":"<<pr_backup_shown_
          <<",\"backup_unused\":"<<pr_backup_unused_<<",\"backup_budget_skip\":"<<pr_backup_budget_skip_
          <<",\"backup_skipped_margin\":"<<pr_backup_skipped_margin_
@@ -5860,7 +5913,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 // v2 (spacewarp_v2.hpp) - one motion per layer, ownership from the rig mask only: the world by the camera (depth unprojected with its
                 // jitter), movers by their motion vectors at the display share, arms/held items by their side's rigid hand step, the body by the play
                 // space's step; forward splat with a depth test, holes from the background only. Same inputs as v1 (p, in); no mask: v1.
-                const auto run_v2=[&](ID3D11RenderTargetView* target_view,const SpacewarpParams& pp,bool alt=false)->bool {
+                const auto run_v2=[&](ID3D11RenderTargetView* target_view,const SpacewarpParams& pp,bool alt=false,unsigned ow=0,unsigned oh=0)->bool {
                     if(!rig_mask) {++spacewarp_v2_no_mask;return false;}
                     if(!sw_v2_) {   // v1602 (sim 2026-12-04: the game froze ~70-90 s in D3DCompile at the first generated frame): compile off the render thread, v1 meanwhile
                         if(!SpacewarpV2::warm_done()) {
@@ -5907,7 +5960,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     {const bool stamp=sw_gen_gpu_.open(),flush=slot_gen_flush && sw_slot_pool_>=0;   /* V1710 measurement: stage timestamps of both eyes' runs (summed); v1712: a slot pass flushes the game's context at each stage mark, so the runtime's GPU work waits at most one stage */
                      if(stamp || flush) {sw_mark_ctx_={&sw_gen_gpu_,context_.Get(),stamp,flush};
                         sw_v2_->mark=[](void* c,const char* name) {auto* m=static_cast<GenMarkCtx*>(c);if(m->stamp) m->t->stamp(SwGenGpuTimer::tag_of(name));if(m->flush) m->c->Flush();};sw_v2_->mark_ctx=&sw_mark_ctx_;if(stamp) sw_gen_gpu_.stamp(SwGenGpuTimer::stage_begin);}}
-                    const bool v2_ran=sw_v2_->run(context_.Get(),v,q,target_view,width_,height_);sw_v2_->mark=nullptr;sw_v2_->mark_ctx=nullptr;
+                    const bool v2_ran=sw_v2_->run(context_.Get(),v,q,target_view,ow?ow:width_,oh?oh:height_);sw_v2_->mark=nullptr;sw_v2_->mark_ctx=nullptr;
                     if(!v2_ran) return false;
                     if(spacewarp_dump_v2_inputs) {sw_v2_dump_q_[eye]=q;sw_v2_dump_glass_[eye]=glass;sw_v2_dump_side_[eye]=held_side;}
                     ++spacewarp_v2_eyes;if(q.glass_vote) ++spacewarp_glass_vote_eyes;if(q.glass_vote && q.glass_strips) ++spacewarp_glass_strips_eyes;if(q.glass_vote && q.held_glass_vote && (q.prev_hand_on[0] || q.prev_hand_on[1])) ++spacewarp_held_glass_eyes;if(q.self_occlusion) ++spacewarp_v2_self_eyes;if(q.skel_side || q.skel_fill || q.skel_wrist) {++spacewarp_v2_skel_eyes;if(q.skel_hole) ++spacewarp_v2_hole_eyes;}if(q.rig_background && q.hand_on[0] && q.hand_on[1]) ++spacewarp_v2_rigbg_eyes;if(q.body_fill) ++spacewarp_v2_body_fill_eyes;return true;
@@ -6047,7 +6100,16 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                            real_warp_->run(context_.Get(),target,sw_colour_[eye].Get(),in.depth,e)) {cheap_done=true;++cheap_gap_frames_;}
                         else ++cheap_gap_refused_;
                     }
-                    if(SUCCEEDED(device->CreateRenderTargetView(target,&rv,&rtv))) drawn=cheap_done||(spacewarp_v2 && run_v2(rtv.Get(),p)) || sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_);
+                    if(SUCCEEDED(device->CreateRenderTargetView(target,&rv,&rtv))) {
+                        if(cheap_done) drawn=true;
+                        else if(extra>0 && gen_half_ && gap_half_ready_(device.Get(),td)) {
+                            const UINT hw=std::max<UINT>(1,td.Width/2),hh=std::max<UINT>(1,td.Height/2);
+                            bool half=(spacewarp_v2 && run_v2(gap_half_rtv_.Get(),p,false,hw,hh)) || sw_pass_->run(context_.Get(),in,p,gap_half_rtv_.Get(),hw,hh);
+                            if(half) half=gap_half_blit_(device.Get(),rtv.Get(),td.Width,td.Height);
+                            if(half) {drawn=true;++gap_half_frames_;}
+                        }
+                        if(!drawn) drawn=(spacewarp_v2 && run_v2(rtv.Get(),p)) || sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_);
+                    }
                     if(drawn && !side_pass && eye==0 && spacewarp_capture_requested.load()>0 && !afw_capture_dir.empty()) {  // `spacewarp capture`
                         wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-",sw_capture_index_);
                         afw_capture_save_(sw_colour_[0].Get(),std::wstring(n)+L"real");afw_capture_save_(target,std::wstring(n)+L"generated");
