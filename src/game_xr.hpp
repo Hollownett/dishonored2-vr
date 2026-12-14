@@ -4718,7 +4718,13 @@ public:
         try {
             std::lock_guard<std::mutex> lock(pr_mutex_);
             int best=-1;const bool free_run=pr_free_run_();
-            for(int i=0;i<kPresenterGenRing;++i) {const auto& p=pr_gen_[i];if(p.on && !p.shown && !p.busy && p.id>pr_last_gen_id_ && p.slot<=d+kPresenterDisplaySlack && p.slot+T/2>=d && p.slot>pr_last_slot_ && (!free_run || p.slot>=pr_last_content_)) {if(best<0 || p.id>pr_gen_[best].id) best=i;}}
+            for(int i=0;i<kPresenterGenRing;++i) {const auto& p=pr_gen_[i];if(p.on && !p.shown && !p.busy && p.id>pr_last_gen_id_ && p.slot<=d+kPresenterDisplaySlack && p.slot+T/2>=d && p.slot>pr_last_slot_ && (!free_run || p.slot>=pr_last_content_)) {
+                /* v1766: a ready frame beats a newer one that is not ready yet. After a real frame the newer gap pass for the same
+                   slot is generated from that frame; the previous packet's gap for the same slot is already complete. Picking by id
+                   alone waited on the newer pass and repeated the slot (slot ended) while the ready frame existed. */
+                if(best<0) {best=i;continue;}
+                const bool r=presenter_gen_ready_(p),br=presenter_gen_ready_(pr_gen_[best]);
+                if(r!=br) {if(r) best=i;} else if(p.id>pr_gen_[best].id) best=i;}}
             if(best<0) return false;
             auto& p=pr_gen_[best];p.busy=true;out=p;idx=best;return true;
         } catch(...) {return false;}
