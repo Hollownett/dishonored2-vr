@@ -2997,8 +2997,6 @@ std::int64_t sw_prev_ret_{};
     bool gen_half_{};
     bool gen_own_queue_{};   /* v1753: build/free-run-own-queue - gap generation on the presenter's own device queue (OFF = the game-context path,
                                  which is what everything before v1753 did; delete the file to roll back at any time). */
-    bool free_run_vd_{};     /* v1760: build/free-run-vd - let G (free-running + own-queue gaps) run on Virtual Desktop's runtime too (needs
-                                 build/xr-own-device all, and VD's own SSW off). Default off: VD keeps its runtime-reprojection path. */
     /* v1756 own-queue gap pass */
     std::unique_ptr<SpacewarpV2> sw_v2_own_;
     std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_own_target_,sw_own_game_;
@@ -7474,7 +7472,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(!delivery_default_done_ && state==XR_SESSION_STATE_FOCUSED && spacewarp_enabled) {
             const bool vd=xr_runtime_name.find("VirtualDesktop")!=std::string::npos;
             if(frame_delivery_knob>=0) {delivery_default_done_=true;if(frame_delivery_knob!=delivery_variant) set_delivery_variant(frame_delivery_knob);}
-            else if(vd) {if(free_run_vd_ && sw_full_ && sw_thread_ok_ && SpacewarpV2::warm_done() && !alternate_enabled && !spacewarp_truth && !sl_mode_) {delivery_default_done_=true;set_delivery_variant(6);} else delivery_default_done_=true;}
+            else if(vd) delivery_default_done_=true;
             else if(!free_run_off && !spacewarp_always && sw_full_ && sw_thread_ok_ && SpacewarpV2::warm_done() && !alternate_enabled && !spacewarp_truth && !sl_mode_) {delivery_default_done_=true;set_delivery_variant(6);}
         }
         // Delivery F: the presenter starts after one normal End, which seeds the repeat image. The first F Present runs the
@@ -7633,13 +7631,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         // 2026-12-05 (Fable 5.2): on SteamVR's one thread the real frame waits for its slot in the collect/hold above, never in xrWaitFrame: idle
         // with variable off too (else the work read 2T, variable could never come back and the pacer never left half rate before a menu)
         if(const auto rc=render_change_ns_.load(std::memory_order_relaxed);rc!=render_change_seen_) {   // a render size / FSR mode change: the pacer drops the spike (frame_pacer.hpp begin_resize)
-            render_change_seen_=rc;if(steamvr_resize_recover) {pacer_.begin_resize(waited_ns);for(auto& prev:sw_prev_) prev.valid=false;sw_settle_until_=GetTickCount64()+1000;sw_settle_min_=GetTickCount64()+250;
-                /* v1759: a resolution / upscale change invalidates the own-queue targets and the packet-store pointers: drop them so
-                   the next gap pass and publish rebuild everything at the new size (frames were misplaced after a size change). */
-                for(auto& t:sw_own_target_) t.Reset();for(auto& g:sw_own_game_) g.Reset();for(auto& r:sw_own_rtv_) r.Reset();pr_own_valid_=false;
-                /* v1761: also drop every generated frame and every packet's own-queue stores, so nothing made at the old size can be
-                   shown or reused after the change (frames still went off place with the target reset alone). */
-                try {std::lock_guard<std::mutex> l(pr_mutex_);for(auto& g:pr_gen_) {g.on=false;g.busy=false;}for(auto& p:pr_pkt_) for(UINT e=0;e<2;++e) {p.own_colour[e]={};p.own_depth[e]={};p.own_motion[e]={};p.own_rig[e]={};}} catch(...) {}}}
+            render_change_seen_=rc;if(steamvr_resize_recover) {pacer_.begin_resize(waited_ns);for(auto& prev:sw_prev_) prev.valid=false;sw_settle_until_=GetTickCount64()+1000;sw_settle_min_=GetTickCount64()+250;}}
         // 2026-12-07 (PLAN-pacing-crossreview): the one thread's slot is the only clock (no pacing sleep); the pinned cadence samples focused gameplay only, its work leaves the runtime's
         // Begin/End time out, and its down rule reads the GPU-inclusive cost of the Present before this one (max(arrival, GPU done) - the slot before; not done yet: now, a lower bound)
         pacer_.thread_paced=(sw_full_ && !pr_frame) || (pr_frame && pr_free_run_());pacer_.pin_k1=steamvr_pin_k1;pacer_.pin_rt_stall=sw_rt_max_ns_.exchange(0);   /* delivery F: no blocking Wait of the game, so the pacer grid is a real sleep; G: free-run, no sleep */
