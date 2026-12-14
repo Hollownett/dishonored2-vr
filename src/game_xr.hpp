@@ -4146,6 +4146,7 @@ public:
         std::array<ID3D11Texture2D*,2> depth{};std::array<bool,2> depth_ok{};
         SwRigid shown_world{};
         GenStore store{};
+        GenStore own_depth[2],own_motion[2],own_rig[2];   /* v1754: own-queue gap inputs - shared copies of the game's stale depth, motion and rig mask, one per eye */
         std::uint64_t fence{};
         std::int64_t published_ns{};
         std::int64_t ready_ns{};   /* lab: the packet's GPU completion time (0: the real fence decides) */
@@ -4625,6 +4626,22 @@ public:
                 if(m[0] && m[1]) {
                     context_->CopySubresourceRegion(p.store.game.Get(),0,0,0,0,m[0],0,nullptr);
                     context_->CopySubresourceRegion(p.store.game.Get(),0,width_,0,0,m[1],0,nullptr);
+                    if(gen_own_queue_) {
+                        const auto push=[&](GenStore* dst,const std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2>& src,const std::array<std::uint64_t,2>& fr) {
+                            for(UINT e=0;e<2;++e) {
+                                if(!src[e] || fr[e]!=alternate_frame) continue;
+                                D3D11_TEXTURE2D_DESC d{};src[e]->GetDesc(&d);
+                                D3D11_TEXTURE2D_DESC have{};if(dst[e].game) dst[e].game->GetDesc(&have);
+                                if(!dst[e].game || have.Width!=d.Width || have.Height!=d.Height || have.Format!=d.Format) {
+                                    if(!own_.make_store(d,dst[e].game,dst[e].on_own)) {dst[e]={};continue;}
+                                }
+                                context_->CopyResource(dst[e].game.Get(),src[e].Get());
+                            }
+                        };
+                        push(p.own_depth,stale_depth_,stale_depth_frame_);
+                        push(p.own_motion,stale_motion_,stale_motion_frame_);
+                        push(p.own_rig,stale_rig_,stale_rig_frame_);
+                    }
                     p.fence=own_.mark_game();
                 }
             }
