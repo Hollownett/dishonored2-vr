@@ -2997,6 +2997,15 @@ std::int64_t sw_prev_ret_{};
     bool gen_half_{};
     bool gen_own_queue_{};   /* v1753: build/free-run-own-queue - gap generation on the presenter's own device queue (OFF = the game-context path,
                                  which is what everything before v1753 did; delete the file to roll back at any time). */
+    /* v1756 own-queue gap pass */
+    std::unique_ptr<SpacewarpV2> sw_v2_own_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> sw_own_target_;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> sw_own_rtv_;
+    bool sw_own_copy_skip_{};
+    std::uint64_t sw_own_v_{},own_queue_frames_{},own_queue_refused_{};
+    bool pr_own_valid_{};
+    std::uint64_t pr_own_fence_{};
+    std::array<ID3D11Texture2D*,2> pr_own_colour_{},pr_own_depth_{},pr_own_motion_{},pr_own_rig_{};
     std::uint64_t gap_half_frames_{},gap_half_try_{},gap_half_ready_fail_{},gap_half_pass_fail_;
     std::array<std::int64_t,5> gap_half_info_{};   /* target format, width, height, misc flags, HRESULT of the failed half-target creation */
     bool gap_scale_ready_{};
@@ -4147,6 +4156,7 @@ public:
         SwRigid shown_world{};
         GenStore store{};
         GenStore own_depth[2],own_motion[2],own_rig[2];   /* v1754: own-queue gap inputs - shared copies of the game's stale depth, motion and rig mask, one per eye */
+        GenStore own_colour[2];                           /* v1756: per-eye colour copies for the own-queue gap pass */
         std::uint64_t fence{};
         std::int64_t published_ns{};
         std::int64_t ready_ns{};   /* lab: the packet's GPU completion time (0: the real fence decides) */
@@ -4265,7 +4275,7 @@ public:
         o<<"{\"on\":"<<(pr_on_.load(std::memory_order_relaxed)?1:0)<<",\"mode\":\""<<(g?"G":"F")<<"\""
          <<",\"game_interval_ms\":["<<ms50(pr_pub_gap_ns_)<<','<<ms90(pr_pub_gap_ns_)<<']'
          <<",\"real_fps\":"<<(secs>0?static_cast<double>(pr_shown_real_)/secs:0.)
-         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)<<",\"cheap_gap\":["<<cheap_gap_frames_<<','<<cheap_gap_refused_<<']'<<",\"gap_half\":"<<gap_half_frames_<<",\"own_queue\":"<<(gen_own_queue_?1:0)<<",\"gap_half_dbg\":["<<gap_half_try_<<','<<gap_half_ready_fail_<<','<<gap_half_pass_fail_<<','<<gap_half_info_[0]<<','<<gap_half_info_[1]<<','<<gap_half_info_[2]<<','<<gap_half_info_[3]<<','<<gap_half_info_[4]<<']'
+         <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)<<",\"cheap_gap\":["<<cheap_gap_frames_<<','<<cheap_gap_refused_<<']'<<",\"gap_half\":"<<gap_half_frames_<<",\"own_queue\":"<<(gen_own_queue_?1:0)<<",\"own_done\":"<<own_queue_frames_<<",\"own_refused\":"<<own_queue_refused_<<",\"gap_half_dbg\":["<<gap_half_try_<<','<<gap_half_ready_fail_<<','<<gap_half_pass_fail_<<','<<gap_half_info_[0]<<','<<gap_half_info_[1]<<','<<gap_half_info_[2]<<','<<gap_half_info_[3]<<','<<gap_half_info_[4]<<']'
          <<",\"backup_posted\":"<<pr_backup_posted_<<",\"backup_shown\":"<<pr_backup_shown_
          <<",\"backup_unused\":"<<pr_backup_unused_<<",\"backup_budget_skip\":"<<pr_backup_budget_skip_
          <<",\"backup_skipped_margin\":"<<pr_backup_skipped_margin_
@@ -4642,8 +4652,19 @@ public:
                         push(p.own_depth,stale_depth_,stale_depth_frame_);
                         push(p.own_motion,stale_motion_,stale_motion_frame_);
                         push(p.own_rig,stale_rig_,stale_rig_frame_);
+                        for(UINT e=0;e<2;++e) if(sw_colour_[e]) {
+                            D3D11_TEXTURE2D_DESC d{};sw_colour_[e]->GetDesc(&d);
+                            D3D11_TEXTURE2D_DESC have{};if(p.own_colour[e].game) p.own_colour[e].game->GetDesc(&have);
+                            if(!p.own_colour[e].game || have.Width!=d.Width || have.Height!=d.Height || have.Format!=d.Format) {
+                                if(!own_.make_store(d,p.own_colour[e].game,p.own_colour[e].on_own)) {p.own_colour[e]={};continue;}
+                            }
+                            context_->CopyResource(p.own_colour[e].game.Get(),sw_colour_[e].Get());
+                        }
+                        for(UINT e=0;e<2;++e) {pr_own_colour_[e]=p.own_colour[e].on_own.Get();pr_own_depth_[e]=p.own_depth[e].on_own.Get();pr_own_motion_[e]=p.own_motion[e].on_own.Get();pr_own_rig_[e]=p.own_rig[e].on_own.Get();}
+                        pr_own_valid_=pr_own_colour_[0] && pr_own_colour_[1] && pr_own_depth_[0] && pr_own_depth_[1] && pr_own_motion_[0] && pr_own_motion_[1] && pr_own_rig_[0] && pr_own_rig_[1];
                     }
                     p.fence=own_.mark_game();
+                    if(gen_own_queue_) pr_own_fence_=p.fence;
                 }
             }
             {std::lock_guard<std::mutex> g(pr_mutex_);
@@ -4898,7 +4919,7 @@ public:
                     g.views=sw_extra_views_[static_cast<std::size_t>(j)];g.shown_world=sw_extra_shown_[static_cast<std::size_t>(j)];
                     g.items=real;for(auto& it:g.items) if(it.kind==0) it.views=g.views;
                     g.stored=stores;g.pool=q;
-                    if(stores) g.game_v=own_.mark_game();else g.ready=lab_pr_gen_ns?lab_pr_gen_ns():cpu_time_ns();
+                    if(stores) {if(sw_own_v_) g.own_v=sw_own_v_; else g.game_v=own_.mark_game();}else g.ready=lab_pr_gen_ns?lab_pr_gen_ns():cpu_time_ns();
                     ok=true;
                 }
                 if(!ok) {presenter_generated_busy_(q,false);++pr_gen_failed_;continue;}
@@ -5372,6 +5393,7 @@ public:
     // grips) into its own swapchains (gen_chains_[j-2]); like a retarget pass it changes nothing the next pass starts from (the caller restores the play history) and posts nothing
     void generate_spacewarp_(const XrFrameEndInfo& real,bool retarget=false,int extra=0) noexcept {
         ++gm_passes_acc_;const bool side_pass=retarget || extra>0;const XrTime slot_j=extra>0?extra:1;
+        sw_own_copy_skip_=false;sw_own_v_=0;   /* v1756: per pass */
         struct PrevSwap {GameXr& g;~PrevSwap() {for(UINT eye=0;eye<2;++eye) if(g.sw_prev_swap_[eye]) {   // v1547: see keep_spacewarp_prev_
             std::swap(g.sw_prev_colour_[eye],g.sw_colour_[eye]);std::swap(g.sw_prev_colour_srv_[eye],g.sw_colour_srv_[eye]);g.sw_prev_swap_[eye]=false;g.sw_kept_[eye]=false;}}} prev_swap{*this};
         struct GenGpu {SwGenGpuTimer& t;bool on;ModGpuScope span;explicit GenGpu(GameXr& g) : t(g.sw_gen_gpu_),on(t.begin(g.context_.Get())),span(g.context_.Get(),ModSpan::spacewarp_gen) {} ~GenGpu() {if(on) t.end();}} gen_gpu{*this};   // V1710 measurement: this call's GPU time, always on
@@ -6140,6 +6162,51 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                                 if(half) {drawn=true;++gap_half_frames_;} else ++gap_half_pass_fail_;
                             }
                         }
+                        else if(extra>0 && gen_own_queue_ && own_device_active_ && pr_own_valid_) {
+                            /* v1756: the gap pass on the presenter's own device queue, from the packet's shared copies (colour, depth,
+                               motion, rig). The own context waits on the packet's game fence, runs an own-device SpacewarpV2, copies
+                               the eye into the generated store on the own context. Any failure falls through to the game-context pass
+                               below (rollback path untouched). */
+                            try {
+                                ID3D11Device* od=own_.device();
+                                Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> oc,odp,om,org;
+                                const auto srv=[&](ID3D11Texture2D* t,DXGI_FORMAT f,Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& out) {
+                                    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};sd.Format=f;sd.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;sd.Texture2D.MipLevels=1;
+                                    return od && t && SUCCEEDED(od->CreateShaderResourceView(t,&sd,&out));
+                                };
+                                if(od && srv(pr_own_colour_[eye],DXGI_FORMAT_R8G8B8A8_UNORM,oc) && srv(pr_own_depth_[eye],DXGI_FORMAT_R32_FLOAT,odp) &&
+                                   srv(pr_own_motion_[eye],DXGI_FORMAT_R16G16B16A16_FLOAT,om) && srv(pr_own_rig_[eye],DXGI_FORMAT_R8_UINT,org)) {
+                                    D3D11_TEXTURE2D_DESC sdesc=td;sdesc.Width=width_;sdesc.Height=height_;sdesc.MipLevels=1;sdesc.ArraySize=1;sdesc.Usage=D3D11_USAGE_DEFAULT;
+                                    sdesc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;sdesc.CPUAccessFlags=0;sdesc.MiscFlags=0;sdesc.Format=rv.Format;
+                                    D3D11_TEXTURE2D_DESC have{};if(sw_own_target_) sw_own_target_->GetDesc(&have);
+                                    if(!sw_own_target_ || have.Width!=sdesc.Width || have.Height!=sdesc.Height || have.Format!=sdesc.Format) {
+                                        sw_own_target_.Reset();sw_own_rtv_.Reset();
+                                        if(SUCCEEDED(od->CreateTexture2D(&sdesc,nullptr,&sw_own_target_))) {if(FAILED(od->CreateRenderTargetView(sw_own_target_.Get(),nullptr,&sw_own_rtv_))) {sw_own_rtv_.Reset();sw_own_target_.Reset();}}
+                                    }
+                                    if(!sw_v2_own_ && sw_own_rtv_) sw_v2_own_=std::make_unique<SpacewarpV2>(od);
+                                    if(sw_v2_own_ && sw_own_rtv_) {
+                                        SpacewarpV2Params q{};q.source_tan=p.source_tan;q.target_tan=p.target_tan;q.m10=p.m10;q.m11=p.m11;q.m=p.m;q.c=p.c;
+                                        q.jitter={stale_depth_jitter_[eye][0],stale_depth_jitter_[eye][1]};
+                                        q.colour_camera=p.colour_camera;q.colour_m=p.colour_m;q.colour_tan=p.colour_tan;
+                                        q.rest=p.rest;q.hand=p.hand;q.hand_on=p.hand_on;
+                                        for(unsigned side=0;side<2;++side) {q.palm[side]={p.palm[side][0],p.palm[side][1],p.palm[side][2]};q.tip[side]={p.weapon[side][3],p.weapon[side][4],p.weapon[side][5]};q.tip_on[side]=p.weapon[side][6]>0;}
+                                        for(unsigned side=0;side<2;++side) if((cam.elbow_bits&cam.hand_bits)>>side&1u) {const auto ec=Si.apply({cam.elbows[side].x,cam.elbows[side].y,cam.elbows[side].z});q.elbow_at[side]={ec[0],ec[1],ec[2],1};}
+                                        q.body_on=p.body_on;q.body_up=p.body_up;q.body_axis=p.body_axis;q.legs_on=p.legs_on;q.leg_point=p.leg_point;q.leg_step=p.leg_step;
+                                        q.leg_cap=p.leg_cap;q.legs_local=p.legs_local;q.torso_on=p.torso_on;q.torso_step=p.torso_step;q.torso_rho=p.torso_rho;
+                                        q.torso_pelvis_h=p.torso_pelvis_h;q.torso_neck_h=p.torso_neck_h;
+                                        q.world_to_source=p.world_to_source;q.motion_share=p.motion_share;q.mover_cap=p.mover_cap;q.sharp=p.sharp_resample;q.encode_srgb=p.encode_srgb;
+                                        const bool skel_all=cam.hand_bits!=0 && (cam.hand_bits&cam.hand_joint_bits)==cam.hand_bits;
+                                        q.self_occlusion=spacewarp_v2_self;q.body_fill=spacewarp_v2_body_fill;q.rig_background=skel_all && spacewarp_v2_skel_fill && spacewarp_v2_rigbg;
+                                        if(skel_all) {q.hand_joint=p.hand_joint;q.skel_side=spacewarp_v2_skel_side;q.skel_fill=spacewarp_v2_skel_fill;q.skel_wrist=spacewarp_v2_skel_wrist;q.skel_hole=spacewarp_v2_hole;}
+                                        const SpacewarpV2Inputs vv{oc.Get(),odp.Get(),om.Get(),org.Get(),in.width,in.height,nullptr,nullptr,nullptr};
+                                        if(own_.wait_game(pr_own_fence_) && sw_v2_own_->run(own_.context(),vv,q,sw_own_rtv_.Get(),width_,height_)) {
+                                            own_.context()->CopySubresourceRegion(gen_store_[pool].on_own.Get(),0,eye*width_,0,0,sw_own_target_.Get(),0,nullptr);
+                                            drawn=true;sw_own_copy_skip_=true;++own_queue_frames_;
+                                        } else ++own_queue_refused_;
+                                    }
+                                } else ++own_queue_refused_;
+                            } catch(...) {++own_queue_refused_;}
+                        }
                         if(!drawn) drawn=(spacewarp_v2 && run_v2(rtv.Get(),p)) || sw_pass_->run(context_.Get(),in,p,rtv.Get(),width_,height_);
                     }
                     if(drawn && !side_pass && eye==0 && spacewarp_capture_requested.load()>0 && !afw_capture_dir.empty()) {  // `spacewarp capture`
@@ -6167,7 +6234,8 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                         if(eye==0 && sw_capture_pending_ && sw_capture_frame_==alternate_frame) {
                             wchar_t n[64];swprintf_s(n,L"sw-capture-%02d-generated-ui",sw_capture_index_);afw_capture_save_(target,n);}
                     }
-                    if(shared && drawn) {SwGenCopyScope copy_scope(sw_gen_gpu_);context_->CopySubresourceRegion(chain_texture,0,eye*width_,0,0,target,0,nullptr);}
+                    if(shared && drawn && !sw_own_copy_skip_) {SwGenCopyScope copy_scope(sw_gen_gpu_);context_->CopySubresourceRegion(chain_texture,0,eye*width_,0,0,target,0,nullptr);}
+                    if(sw_own_copy_skip_ && eye==1 && sw_own_v_==0) sw_own_v_=own_.signal_work();
                 } catch(...) {if(!shared && !into) xrReleaseSwapchainImage(chain,&release);throw;}   // a pool image: the guard releases it (a store: nothing held)
                 if(extra>0) {   // its own chain: released after the second eye (its last released image is what its slot shows)
                     if(!stored && (eye==1 || !drawn)) {pool_held=XR_NULL_HANDLE;if(XR_FAILED(xrReleaseSwapchainImage(chain,&release))) {sw_fail_(4337);return;}}
