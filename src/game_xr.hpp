@@ -3040,7 +3040,7 @@ bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
         const int v=delivery_variant;const bool moves=dv_base_replace_;   // v1695: B = real frames as drawn (v1694), no longer the layer move
         slot_replace=moves;slot_late_move=moves||slot_hold_move;slot_gen_on=v!=2;slot_pacing=v>=3?false:dv_base_pacing_;}
     void set_delivery_variant(int v) noexcept {
-        v=((v%7)+7)%7;
+        v=((v%8)+8)%8;
         if(!dv_base_saved_) {dv_base_saved_=true;dv_base_replace_=slot_replace;dv_base_pacing_=slot_pacing;}
         delivery_variant=v;apply_delivery_();++delivery_switches;settings_.set_delivery(v);delivery_default_done_=true;   /* v1741: an explicit choice wins over the startup default */
         try {refresh_log_(("delivery A/B: variant "+std::to_string(v)).c_str());} catch(...) {}
@@ -4187,9 +4187,9 @@ public:
     void presenter_target_(XrTime target,XrTime slot) noexcept {if(target>0&&slot>0) pr_gen_target_us_.add((target-slot)/1000);}
     slot_schedule::Ring<64> pr_game_block_ns_,pr_age_ns_;
     bool presenter_selected_() const noexcept {
-        return (delivery_variant==5 || delivery_variant==6) && sw_full_ && spacewarp_enabled && !alternate_enabled && !spacewarp_truth && !sl_mode_ && !pr_fault_.load(std::memory_order_relaxed);
+        return (delivery_variant==5 || delivery_variant==6 || delivery_variant==7) && sw_full_ && spacewarp_enabled && !alternate_enabled && !spacewarp_truth && !sl_mode_ && !pr_fault_.load(std::memory_order_relaxed);
     }
-    bool pr_free_run_() const noexcept {return delivery_variant==6;}   /* G: the game is not paced and targets its own refresh per packet */
+    bool pr_free_run_() const noexcept {return delivery_variant==6 || delivery_variant==7;}   /* G: the game is not paced and targets its own refresh per packet; 7 = G with the cheap gap warp (live menu choice) */
     std::string presenter_json_() const {
         const auto ms50=[](const slot_schedule::Ring<64>& r) {return static_cast<double>(r.pct(50))/1e6;};
         const auto ms90=[](const slot_schedule::Ring<64>& r) {return static_cast<double>(r.pct(90))/1e6;};
@@ -6024,7 +6024,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     if(p.encode_srgb) rv.Format=td.Format;
                     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
                     bool cheap_done=false;
-                    if(extra>0 && spacewarp_gen_cheap && sw_colour_[eye] && in.depth) {
+                    if(extra>0 && (spacewarp_gen_cheap || delivery_variant==7) && sw_colour_[eye] && in.depth) {
                         /* v1747 (build/free-run-cheap-gap): the TTWVR practice - a gap frame is a cheap depth-aware reprojection of
                            the kept image to the gap's view instead of the 5 ms splat/fill/resolve pass. LateWarp is ~1 ms for both
                            eyes (two fixed-point iterations, one bilinear sample); moving objects hold (no motion vectors), camera
