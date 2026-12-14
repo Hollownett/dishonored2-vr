@@ -221,6 +221,8 @@ public:
         own_ctx_->CopySubresourceRegion(dst,0,x,0,0,src,0,nullptr);const auto v=++store_value_;own_ctx4_->Signal(store_fence_.Get(),v);own_ctx_->Flush();return v;
     }
     bool store_done(std::uint64_t v) const noexcept {return !v || (store_fence_ && store_fence_->GetCompletedValue()>=v);}
+    /* v1755: whether work signalled by signal_work() on the own device has completed (own-queue gap passes check this). */
+    bool work_done(std::uint64_t v) const noexcept {return !v || (own_fence_ && own_fence_->GetCompletedValue()>=v);}
     std::uint64_t store_copies() const noexcept {return store_copies_.load(std::memory_order_relaxed);}
     std::uint64_t last_copy_value() const noexcept {return own_value_;}
 

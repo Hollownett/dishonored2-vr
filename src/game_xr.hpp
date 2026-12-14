@@ -4161,6 +4161,7 @@ public:
         XrEnvironmentBlendMode blend{XR_ENVIRONMENT_BLEND_MODE_OPAQUE};
         int pool{-1};
         std::uint64_t game_v{},copy{},src{};
+        std::uint64_t own_v{};   /* v1755: gap frame drawn on the own device (own-queue): the signal_work() value its readiness is checked with */
         std::int64_t ready{};
     };
     static constexpr int kPresenterRing=3;
@@ -4667,7 +4668,7 @@ public:
         try {std::lock_guard<std::mutex> g(pr_mutex_);pr_gen_[i].busy=busy;} catch(...) {}
     }
     bool presenter_gen_late_(const PresenterGenerated& o,XrTime d,std::int64_t slot_open) const noexcept {
-        if(o.stored) return !(o.game_v && own_.game_done(o.game_v));   /* not finished now: it would miss its slot */
+        if(o.stored) return o.own_v? !own_.work_done(o.own_v) : !(o.game_v && own_.game_done(o.game_v));   /* not finished now: it would miss its slot */
         return o.ready>slot_open+(o.slot-d);                          /* the wall time of its slot */
     }
     bool presenter_pick_packet_(XrTime d,PresenterPacket& out,int& idx) noexcept {
@@ -4933,7 +4934,7 @@ public:
         } catch(...) {}
         return s;
     }
-    bool presenter_gen_ready_(const PresenterGenerated& g) const noexcept {return g.stored?(g.game_v && own_.game_done(g.game_v)):g.ready<=cpu_time_ns();}
+    bool presenter_gen_ready_(const PresenterGenerated& g) const noexcept {return g.stored?(g.own_v?own_.work_done(g.own_v):(g.game_v && own_.game_done(g.game_v))):g.ready<=cpu_time_ns();}
     void presenter_seed_(const XrFrameEndInfo& end) noexcept {
         try {
             pr_game_work_from_ns_=0;pr_cpu_med_ns_=0;pr_cpu_p90_ns_=0;pr_cpu_win_n_=0;pr_cpu_div_=1;pr_cpu_up_since_ns_=0;pc_game_cpu_recent_.clear();pr_pace_line_ns_=0;   /* v1735: the CPU cap starts from the game's own measurement, not a past session's */
