@@ -4449,7 +4449,19 @@ public:
        publish) is the estimate the sleep is laid on top of; the p50 keeps the uniform frame-time jitter from turning the
        real frames' display steps into 2,3,2,3. The line is absolute, so a frame that overran repays its lateness later. */
     void presenter_headroom_pace_() noexcept {
-        if(!pr_free_run_() || lab_pr_legacy_g || free_run_unpaced) return;
+        if(!pr_free_run_() || lab_pr_legacy_g) return;
+        if(free_run_unpaced) {
+            /* v1744: one real frame per refresh at most. Unpaced let the game publish every 8.5-9.9 ms at 90 Hz (faster than the
+               panel): two packets then competed for one refresh, the three-slot ring overwrote due packets (1,141 in the
+               2026-12-14 session) and SteamVR throttled the app for 0.63 s. The headset cannot show more than one frame a
+               refresh, so never publish a second inside a period; everything above that stays free-run. */
+            try {
+                std::int64_t last_pub=0,period=pr_period_.load(std::memory_order_relaxed);
+                {std::lock_guard<std::mutex> l(pr_mutex_);last_pub=pr_last_pub_ns_;}
+                if(last_pub>0 && period>0) {const auto target=last_pub+period;if(target>cpu_time_ns()) sleep_until_(target);}
+            } catch(...) {}
+            return;
+        }
         try {
             std::int64_t gap=pr_period_.load(std::memory_order_relaxed),last_pub=0;
             {std::lock_guard<std::mutex> l(pr_mutex_);if(pr_pub_gap_ns_.size()>=2) gap=pr_pub_gap_ns_.pct(50);last_pub=pr_last_pub_ns_;}
