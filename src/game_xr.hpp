@@ -2997,6 +2997,8 @@ std::int64_t sw_prev_ret_{};
     bool gen_half_{};
     bool gen_own_queue_{};   /* v1753: build/free-run-own-queue - gap generation on the presenter's own device queue (OFF = the game-context path,
                                  which is what everything before v1753 did; delete the file to roll back at any time). */
+    bool free_run_vd_{};     /* v1760: build/free-run-vd - let G (free-running + own-queue gaps) run on Virtual Desktop's runtime too (needs
+                                 build/xr-own-device all, and VD's own SSW off). Default off: VD keeps its runtime-reprojection path. */
     /* v1756 own-queue gap pass */
     std::unique_ptr<SpacewarpV2> sw_v2_own_;
     std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>,2> sw_own_target_,sw_own_game_;
@@ -7472,7 +7474,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(!delivery_default_done_ && state==XR_SESSION_STATE_FOCUSED && spacewarp_enabled) {
             const bool vd=xr_runtime_name.find("VirtualDesktop")!=std::string::npos;
             if(frame_delivery_knob>=0) {delivery_default_done_=true;if(frame_delivery_knob!=delivery_variant) set_delivery_variant(frame_delivery_knob);}
-            else if(vd) delivery_default_done_=true;
+            else if(vd) {if(free_run_vd_ && sw_full_ && sw_thread_ok_ && SpacewarpV2::warm_done() && !alternate_enabled && !spacewarp_truth && !sl_mode_) {delivery_default_done_=true;set_delivery_variant(6);} else delivery_default_done_=true;}
             else if(!free_run_off && !spacewarp_always && sw_full_ && sw_thread_ok_ && SpacewarpV2::warm_done() && !alternate_enabled && !spacewarp_truth && !sl_mode_) {delivery_default_done_=true;set_delivery_variant(6);}
         }
         // Delivery F: the presenter starts after one normal End, which seeds the repeat image. The first F Present runs the
