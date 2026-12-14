@@ -6031,7 +6031,19 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                            motion and parallax are kept. On any refusal the full pass below runs, so this can only cost time. */
                         if(!real_warp_) real_warp_=std::make_unique<LateWarp>();
                         LateWarp::Eye e{};
-                        if(LateWarp::build_eye(rendered_views_[eye].pose,image_fov,rendered_cameras_[eye].m10,rendered_cameras_[eye].m11,sw_to_pose(head*Vimg),e) &&
+                        /* v1749: the kept image is in the layer's straight geometry (sw_layer_pose_/image_fov), the depth in the
+                           rendered (canted) geometry: the same pixel->rendered-pixel mapping the real-frame warp builds, and the
+                           source pose is the layer pose (rendered_views_ still carries the canted turn - passing it made the
+                           projection swing and double-image in the 2026-12-14 12:44 session). */
+                        std::array<double,9> dm{};bool dm_ok=false;
+                        try {
+                            const WarpFov df{rendered_views_[eye].fov.angleLeft,rendered_views_[eye].fov.angleRight,rendered_views_[eye].fov.angleUp,rendered_views_[eye].fov.angleDown};
+                            const auto& ro=rendered_views_[eye].pose.orientation;const auto& lo=sw_layer_pose_[eye].orientation;
+                            const auto h=stale_eye_homography(Quaternion{ro.x,ro.y,ro.z,ro.w},df,Quaternion{lo.x,lo.y,lo.z,lo.w},
+                                WarpFov{image_fov.angleLeft,image_fov.angleRight,image_fov.angleUp,image_fov.angleDown});
+                            if(h) {dm=*h;dm_ok=true;}
+                        } catch(...) {}
+                        if(LateWarp::build_eye(sw_layer_pose_[eye],image_fov,rendered_cameras_[eye].m10,rendered_cameras_[eye].m11,sw_to_pose(head*Vimg),e,dm_ok?dm.data():nullptr) &&
                            real_warp_->run(context_.Get(),target,sw_colour_[eye].Get(),in.depth,e)) {cheap_done=true;++cheap_gap_frames_;}
                         else ++cheap_gap_refused_;
                     }
