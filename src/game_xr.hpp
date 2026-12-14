@@ -3005,6 +3005,7 @@ std::int64_t sw_prev_ret_{};
     std::array<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>,2> sw_own_rtv_;
     bool sw_own_copy_skip_{};
     std::uint64_t sw_own_v_{},own_queue_frames_{},own_queue_refused_{};
+    std::array<std::uint64_t,6> gen_late_hist_{};std::uint64_t gen_late_n_{};   /* v1765: generated-frame readiness lateness histogram (see presenter loop) */
     bool pr_own_valid_{};
     std::uint64_t pr_own_fence_{};
     std::array<ID3D11Texture2D*,2> pr_own_colour_{},pr_own_depth_{},pr_own_motion_{},pr_own_rig_{};
@@ -4175,6 +4176,7 @@ public:
         std::uint64_t game_v{},copy{},src{};
         std::uint64_t own_v{};   /* v1755: gap frame drawn on the own device (own-queue): the signal_work() value its readiness is checked with */
         std::int64_t ready{};
+        bool ready_reported{};   /* v1765: the gen_late histogram counted this frame once */
     };
     static constexpr int kPresenterRing=3;
     /* G: a packet can leave two gap slots (a three-period display step) and its real slot's backup, so the generated ring
@@ -4288,6 +4290,7 @@ public:
          <<",\"r_fill\":"<<pr_r_fill_<<",\"snapped_rate\":"<<pr_snapped_rate_<<",\"cpu_med_ms\":"<<static_cast<double>(pr_cpu_med_ns_)/1e6
          <<",\"cpu_p90_ms\":"<<static_cast<double>(pr_cpu_p90_ns_)/1e6<<",\"cpu_div\":"<<pr_cpu_div_
          <<",\"gen_coverage_pct\":"<<(pr_shown_generated_+pr_shown_repeat_>0?100.*static_cast<double>(pr_shown_generated_)/static_cast<double>(pr_shown_generated_+pr_shown_repeat_):0.)
+         <<",\"gen_late_n\":"<<gen_late_n_<<",\"gen_late\":["<<gen_late_hist_[0]<<','<<gen_late_hist_[1]<<','<<gen_late_hist_[2]<<','<<gen_late_hist_[3]<<','<<gen_late_hist_[4]<<','<<gen_late_hist_[5]<<']'
          <<",\"throttled_ms\":"<<static_cast<double>(pr_throttled_ns_)/1e6
          <<",\"game_gpu_wait_ms\":["<<ms50(pr_game_gpu_wait_ns_)<<','<<ms90(pr_game_gpu_wait_ns_)<<']'
          <<",\"headroom_sleep_ms\":["<<ms50(pr_headroom_sleep_ns_)<<','<<ms90(pr_headroom_sleep_ns_)<<']'
@@ -4691,6 +4694,11 @@ public:
         if(i<0 || i>=kPresenterGenRing) return;
         try {std::lock_guard<std::mutex> g(pr_mutex_);pr_gen_[i].busy=busy;} catch(...) {}
     }
+    /* v1765: mark the generated frame's readiness reported (the late histogram counts each frame once). */
+    void presenter_generated_ready_note_(int i) noexcept {
+        if(i<0 || i>=kPresenterGenRing) return;
+        try {std::lock_guard<std::mutex> g(pr_mutex_);pr_gen_[i].ready_reported=true;} catch(...) {}
+    }
     bool presenter_gen_late_(const PresenterGenerated& o,XrTime d,std::int64_t slot_open) const noexcept {
         if(o.stored) return o.own_v? !own_.work_done(o.own_v) : !(o.game_v && own_.game_done(o.game_v));   /* not finished now: it would miss its slot */
         return o.ready>slot_open+(o.slot-d);                          /* the wall time of its slot */
@@ -5075,7 +5083,12 @@ public:
                 if(!gen_ok && presenter_pick_generated_(d,T,gen,gen_i)) {
                     gen_seen=true;
                     const bool ready=presenter_gen_ready_(gen);
-                    if(ready) {gen_ok=true;gen_was_ready=true;gen_ready_ns=cpu_time_ns();}
+                    if(ready) {gen_ok=true;gen_was_ready=true;gen_ready_ns=cpu_time_ns();
+                        /* v1765: how late did the generated frame become ready relative to its slot? buckets: <=-2ms, -2..0, 0..2, 2..5, 5..10, >10 */
+                        if(!gen.ready_reported) {gen.ready_reported=true;presenter_generated_ready_note_(gen_i);
+                            const auto late_ms=(gen_ready_ns-gen.slot)/1000000;
+                            const int b=late_ms<=-2?0:late_ms<=0?1:late_ms<=2?2:late_ms<=5?3:late_ms<=10?4:5;
+                            ++gen_late_hist_[b];++gen_late_n_;}}
                     else {presenter_generated_busy_(gen_i,false);gen_waiting=true;}
                 }
                 if(pkt_ok) {
