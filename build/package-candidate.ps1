@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory)][string]$Version,[string]$ReleaseNote,[string]$SourceCommit,[string]$SimEvidence,[string[]]$Limitations)
+param([Parameter(Mandatory)][string]$Version,[string]$ReleaseNote,[string]$SourceCommit,[string]$SimEvidence,[string[]]$Limitations)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $rel  = 'C:\Users\hollo\Documents\ChatGPT\VR-mods-amd-ags'   # release line: source of gitignored binaries (FSR4/OpenXR/dinput8 dlls)
@@ -43,6 +43,21 @@ Copy-Item $d8 "$s\build\dinput8.dll"
 Copy-Item $dll "$s\build\$name"; Copy-Item $manifest "$s\artifacts\"
 if (Test-Path "$dll.source.json") { Copy-Item "$dll.source.json" "$s\build\" }
 
+# Optional DOTO candidate: the launcher's Outsider tab embeds the newest artifacts\doto manifest whose DLL exists.
+$dotoManifest = Get-ChildItem "$repo\artifacts\doto" -Filter 'repair-v*-test-candidate.json' -ErrorAction SilentlyContinue |
+  Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($dotoManifest) {
+  $doto = Get-Content $dotoManifest.FullName -Raw | ConvertFrom-Json
+  $dotoDll = Join-Path $repo ('build\doto\' + $doto.dll_name)
+  if (Test-Path $dotoDll) {
+    New-Item -ItemType Directory -Force "$s\artifacts\doto","$s\build\doto" | Out-Null
+    Copy-Item $dotoManifest.FullName "$s\artifacts\doto\"
+    Copy-Item $dotoDll "$s\build\doto\"
+    if (Test-Path "$dotoDll.source.json") { Copy-Item "$dotoDll.source.json" "$s\build\doto\" }
+    Write-Host "DOTO payload staged: $($doto.dll_name)"
+  }
+}
+
 Push-Location "$s\launcher"
 try { dotnet publish -c Release "-p:LauncherVersion=v$Version-test"; if ($LASTEXITCODE) { throw "dotnet publish failed" } } finally { Pop-Location }
 $exe = "$s\launcher\dist\DishonoredVRLauncher.exe"
@@ -67,7 +82,6 @@ Copy-Item $exe "$repo\launcher\dist\DishonoredVRLauncher.exe" -Force
 $out = "$repo\launcher\dist\DishonoredVRLauncher.exe"
 Write-Host "EXE: $out  ($([math]::Round((Get-Item $out).Length/1MB,1)) MB)"
 Write-Host "EXE sha256: $((Get-FileHash $out -Algorithm SHA256).Hash.ToLower())"
-
 
 
 
