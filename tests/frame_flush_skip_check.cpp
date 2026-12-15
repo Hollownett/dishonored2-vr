@@ -59,5 +59,31 @@ int main() {
 
     enabled.store(true, std::memory_order_relaxed);
     live.store(false, std::memory_order_relaxed);
+
+    // Install over the real 16-byte site in a fake image. Run the site through an engine-shaped stack frame so
+    // detour() sees the same entry alignment as the game's call at exe+0x3591FC.
+    auto* image = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 0x3400000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    assert(image);
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    *reinterpret_cast<void**>(image + context_global_rva) = &fake;
+    const std::array<std::uint8_t, 5> prologue{0x57, 0x48, 0x83, 0xec, 0x20};  // push rdi ; sub rsp, 0x20
+    std::memcpy(image + call_rva - prologue.size(), prologue.data(), prologue.size());
+    std::memcpy(image + call_rva, original_bytes.data(), original_bytes.size());
+    const std::array<std::uint8_t, 6> epilogue{0x48, 0x83, 0xc4, 0x20, 0x5f, 0xc3};  // add rsp, 0x20 ; pop rdi ; ret
+    std::memcpy(image + call_rva + original_bytes.size(), epilogue.data(), epilogue.size());
+    assert(install(base));
+    assert(installed.load());
+
+    using SiteFn = void (*)();
+    const auto installed_site = reinterpret_cast<SiteFn>(image + call_rva - prologue.size());
+    enabled.store(true, std::memory_order_relaxed);
+    live.store(true, std::memory_order_relaxed);
+    const int before_site = flushes;
+    installed_site();
+    assert(flushes == before_site);
+    live.store(false, std::memory_order_relaxed);
+    installed_site();
+    assert(flushes == before_site + 1);
+    VirtualFree(image, 0, MEM_RELEASE);
     return 0;
 }

@@ -34,7 +34,8 @@ that site is executing, and no other thread is suspended.
 ## Verification
 
 - `tests/frame_flush_skip_check.cpp` checks the 16-byte replacement, the vtable slot and the
-  enabled/live decision. It passes.
+  enabled/live decision. It also installs the patch over the real 16-byte site in a fake image and
+  executes that site with the engine's stack shape, with the skip on and off. It passes.
 - The DLL linked as `build/d2vr_render_probe_arm_v1768.dll` on MSVC 2022. The repository's full `/WX`
   check build still has pre-existing warnings in this worktree.
 - Not run in the game or the headset yet. No claim is made about the frame-time gain, which depends on
