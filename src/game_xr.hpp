@@ -4533,25 +4533,29 @@ public:
        busy rule as a safety net only. The work part of the last interval (from the end of the previous sleep to this
        publish) is the estimate the sleep is laid on top of; the p50 keeps the uniform frame-time jitter from turning the
        real frames' display steps into 2,3,2,3. The line is absolute, so a frame that overran repays its lateness later. */
+    // v1769: the free-run-unpaced cap is a minimum wall interval between real publishes, so it must be enforced before the
+    // next packet is built, never after a packet is published. The old post-publish sleep used pr_last_pub_ns_ (just set to
+    // now by presenter_publish_) and slept one full period; the engine's own work then ran after that sleep, turning the
+    // intended "at most one real frame per refresh" into period + engine work per real frame. The v1744 reason still holds:
+    // unpaced publishing faster than the refresh overwrote due packets in the three-slot ring (1,141 in the 2026-12-14
+    // session) and made SteamVR throttle for 0.63 s. The cap now sleeps only the time remaining before last_pub+cadence,
+    // immediately before the next packet's target is chosen. The period is pacer_.base, not predictedDisplayPeriod, as v1745/v1746
+    // established for every runtime.
+    void presenter_unpaced_gate_() noexcept {
+        if(!free_run_unpaced || !pr_free_run_() || lab_pr_legacy_g) return;
+        try {
+            std::int64_t last_pub=0,cadence=pacer_.base;
+            {std::lock_guard<std::mutex> l(pr_mutex_);last_pub=pr_last_pub_ns_;}
+            if(cadence<=0) cadence=pr_period_.load(std::memory_order_relaxed);
+            if(cadence<=0) {std::lock_guard<std::mutex> l(pr_mutex_);if(pr_wait_gap_ns_.size()>=4) cadence=pr_wait_gap_ns_.pct(50);}
+            if(last_pub>0 && cadence>0) {const auto target=last_pub+cadence;if(target>cpu_time_ns()) sleep_until_(target);}
+        } catch(...) {}
+    }
     void presenter_headroom_pace_() noexcept {
         if(!pr_free_run_() || lab_pr_legacy_g) return;
         if(free_run_unpaced) {
-            /* v1744: one real frame per refresh at most. Unpaced let the game publish every 8.5-9.9 ms at 90 Hz (faster than the
-               panel): two packets then competed for one refresh, the three-slot ring overwrote due packets (1,141 in the
-               2026-12-14 session) and SteamVR throttled the app for 0.63 s. The headset cannot show more than one frame a
-               refresh, so never publish a second inside a period; everything above that stays free-run.
-               v1745/v1746, for every runtime: the period is NOT predictedDisplayPeriod (SteamVR reports a throttle value there,
-               and Meta/WMR/Monado/WiVRn report their own flavours) and NOT the p50 of the Wait-to-Wait intervals either - the
-               2026-12-14 11:17 session inherited SteamVR's 946 ms of throttling through those gaps and the cap then held the game
-               at the throttled cadence. It is the measured refresh, pacer_.base (the shortest runtime period seen), which is the
-               same quantity on every runtime; the reported period is the fallback and the wait-gap p50 only the last resort. */
-            try {
-                std::int64_t last_pub=0,cadence=pacer_.base;
-                {std::lock_guard<std::mutex> l(pr_mutex_);last_pub=pr_last_pub_ns_;}
-                if(cadence<=0) cadence=pr_period_.load(std::memory_order_relaxed);
-                if(cadence<=0) {std::lock_guard<std::mutex> l(pr_mutex_);if(pr_wait_gap_ns_.size()>=4) cadence=pr_wait_gap_ns_.pct(50);}
-                if(last_pub>0 && cadence>0) {const auto target=last_pub+cadence;if(target>cpu_time_ns()) sleep_until_(target);}
-            } catch(...) {}
+            // v1769: the cap is applied in presenter_unpaced_gate_() before the next packet is built. Sleeping here, after
+            // presenter_publish_() has set pr_last_pub_ns_=now, guaranteed a full period in addition to the engine's work.
             return;
         }
         try {
@@ -7601,7 +7605,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                     if(remaining>1'500'000 && timer && SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)) WaitForSingleObject(timer,50); else SwitchToThread();
                 }
             }
-            if(pr_frame) frame_=presenter_frame_state_();
+            if(pr_frame) {presenter_unpaced_gate_();frame_=presenter_frame_state_();}
             else checked(frame_call_(0,[&] {return xrWaitFrame(session_,&wait,&frame_);}),"Wait game XR frame");
             sw_real_wait_ns_=cpu_time_ns();
             if(!pr_frame && sw_inline_mode_) sw_steam_open_.add(sw_real_wait_ns_,frame_.predictedDisplayTime);   // v1581: a measured wait only (a handed slot's time is computed)  // v1440: the next slot opens a display period after this

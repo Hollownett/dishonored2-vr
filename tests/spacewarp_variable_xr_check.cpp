@@ -465,6 +465,7 @@ Result run(const Case& k) {
         xr.canted_views=lab_real_warp_check;   /* the check renders (records) a canted symmetric frustum, as the game does */
         xr.delivery_variant=std::getenv("LAB_PRESENTER")?(std::atoi(std::getenv("LAB_PRESENTER"))==2?6:5):std::getenv("LAB_GAME_THREAD_END")?4:3;   /* v1721 defaults to E (End on the game thread); the one-thread rows keep the pinned D End unless the game-thread End is asked for; LAB_PRESENTER=1 delivery F, =2 delivery G */
         if(xr.delivery_variant>=5) xr.gpu_queue_limit=false;   /* F/G: the pass runs on the mod's own device in production, so the game's GPU fence never includes it; the lab has no own device and its pass would otherwise stall the free-running game by the pass cost every frame */
+        if(std::getenv("LAB_FREE_UNPACED")) xr.free_run_unpaced=true;
         if(const char* g=std::getenv("LAB_GUARD")) xr.slot_guard_pct=std::atoi(g);xr.spacewarp_force_inline=k.steamvr;xr.spacewarp_force_one_thread=xr.spacewarp_one_thread=k.steamvr && std::getenv("LAB_ONE_THREAD");d2vr::safe_mid::mask=d2vr::safe_mid::mask_all;d2vr::safe_mid::hooks_ok=true;d2vr::safe_mid::waits_ok=true;
         xr.spacewarp_per_slot=std::getenv("LAB_PER_SLOT")!=nullptr;xr.vd_pin_k3=std::getenv("LAB_VD_K3")!=nullptr;xr.steamvr_pinned_k_force=std::getenv("LAB_PIN_K")?std::atoi(std::getenv("LAB_PIN_K")):0;xr.steamvr_half_pinned=!std::getenv("LAB_AUTO_RATE");xr.steamvr_pacing=std::getenv("LAB_FLOW")!=nullptr;xr.steamvr_resize_recover=!std::getenv("LAB_LEGACY_RESIZE");xr.steamvr_queue_half_horizon=!std::getenv("LAB_QH_OLD_HORIZON");xr.steamvr_queue_half=std::getenv("LAB_QUEUE_HALF") && std::atoi(std::getenv("LAB_QUEUE_HALF"))==1;xr.steamvr_queued_real=!(std::getenv("LAB_QUEUED") && std::atoi(std::getenv("LAB_QUEUED"))==0);   // 2026-12-05 (step 2): LAB_QUEUED=0 the real frame waits for its slot, 1 (default) it is queued
         xr.slot_pacing=std::getenv("LAB_SLOTS")!=nullptr;d2vr::GameXr::slot_hold_move_from=std::getenv("LAB_HOLD_FROM")?std::atoi(std::getenv("LAB_HOLD_FROM")):1;d2vr::GameXr::slot_late_bind=std::getenv("LAB_LATE_BIND")!=nullptr;d2vr::GameXr::slot_gen_flush=std::getenv("LAB_NO_FLUSH")==nullptr;d2vr::GameXr::slot_gen_cover=std::getenv("LAB_NO_GEN_COVER")==nullptr;d2vr::GameXr::slot_gen_full=std::getenv("LAB_GEN_FULL")!=nullptr;if(const char* cp=std::getenv("LAB_COVER_PCT")) d2vr::GameXr::slot_gen_cover_pct=std::atoi(cp);if(const char* cp=std::getenv("LAB_CUTOFF")) xr.slot_cutoff_pct=std::atoi(cp);   /* v1698: the reservation grid cutoff (0 = the slot opening) */d2vr::simxr::control.strict=std::getenv("LAB_STRICT")!=nullptr;d2vr::simxr::control.throttle_report=std::getenv("LAB_THROTTLE")!=nullptr;xr.slot_late_move=std::getenv("LAB_NO_LATE_MOVE")==nullptr;d2vr::GameXr::slot_early_real=std::getenv("LAB_NO_EARLY_REAL")==nullptr;d2vr::GameXr::slot_hold_move=std::getenv("LAB_NO_HOLD_MOVE")==nullptr;if(std::getenv("LAB_REACH")) d2vr::GameXr::slot_late_reach=std::atof(std::getenv("LAB_REACH"));d2vr::simxr::summary.call_order_errors=0;   /* a real runtime's call rules (stage 2): out-of-order swapchain calls counted */if(const char* n=std::getenv("LAB_FAIL_CHAINS_AFTER")) {d2vr::simxr::control.fail_chains_after=static_cast<unsigned>(std::atoi(n));d2vr::simxr::control.chains_created=0;}if(const char* dir=std::getenv("LAB_SLOT_TRACE")) {xr.spacewarp_trace=true;std::string d(dir);xr.afw_capture_dir=std::wstring(d.begin(),d.end());}   /* slot-trace.csv for tools/slot_trace.py */xr.slot_replace=std::getenv("LAB_SLOT_NO_REPLACE")==nullptr;slot_gpu_done=0;d2vr::GameXr::lab_slot_done_ns=gpu_tail_ms>0?+[](std::int64_t posted) -> std::int64_t {static unsigned n=0;static const int every=std::getenv("LAB_LATE_EVERY")?std::atoi(std::getenv("LAB_LATE_EVERY")):0;   /* every Nth real frame 1.5 periods later than forecast (headset v1684: 28 % late) */
@@ -996,6 +997,27 @@ int lab(int argc,char** argv) {
             cell(90,8,14,"CPU 8 + GPU 14");cell(90,8,20,"CPU 8 + GPU 20");
         }
         gpu_tail_ms=0;std::puts(failures?"FAILED":"PASS");return failures?1:0;
+    }
+    if(mode=="unpaced") {   /* v1769: unpaced G must cap the publish interval at one refresh, not add a whole refresh after
+        publishing (the v1744 sleep-after-publish made a light frame 8-9 ms take ~20 ms). Light work must stay near the refresh. */
+        _putenv_s("LAB_ONE_THREAD","1");_putenv_s("LAB_STRICT","1");_putenv_s("LAB_GPU_TAIL","4");_putenv_s("LAB_GEN_MS","6.3");
+        _putenv_s("LAB_PRESENTER","2");_putenv_s("LAB_FREE_UNPACED","1");
+        const double hz=only_hz>0?only_hz:90,lo=only_work>0?only_work:8,hi=argc>4?std::atof(argv[4]):9;
+        Case c;c.name="unpaced G";c.steamvr=true;c.hz=hz;c.free=true;c.ms_lo=lo;c.ms_hi=hi;c.gen=0;c.jitter=0;c.walk=2;c.deadline=1.;c.seconds=8;c.warm_s=2.0;
+        const auto r=run(c);print(c,r);
+        const auto num=[&](const char* key) {const auto at=r.presenter.find(std::string("\"")+key+"\":");if(at==std::string::npos) return -1.;return std::atof(r.presenter.c_str()+at+std::strlen(key)+3);};
+        const std::string n="unpaced G";
+        std::printf("unpaced %.0f Hz work %.0f-%.0f ms: real %.1f fps, ring overwrites %.0f, pair_check %.0f, repeat %.1f%%%c",hz,lo,hi,r.real_fps,num("ring_overwrites"),num("pair_check"),r.presenter.find("\"shown_repeat\":")!=std::string::npos?100.*num("shown_repeat")/std::max(1.,num("shown_real")+num("shown_generated")+num("shown_repeat")):0.,10);
+        require(r.errors==0,n+": no frame call out of order");
+        require(r.failures==0 && r.stuck==0 && r.backwards==0,n+": no spacewarp failure, stuck or backward display");
+        require(r.owner_violations<=1,n+": every frame call from one thread");
+        require(num("pair_check")==0,n+": pair_check 0");
+        require(num("order_errors")==0,n+": presenter order errors 0");
+        require(num("content_backwards")==0 && r.content_backwards==0,n+": content never goes backwards");
+        require(num("ring_overwrites")==0,n+": ring_overwrites 0");
+        require(r.real_fps>=0.90*hz,n+": a light unpaced frame keeps at least 90 % of the refresh rate ("+std::to_string(r.real_fps)+")");
+        _putenv_s("LAB_PRESENTER","");_putenv_s("LAB_GPU_TAIL","");_putenv_s("LAB_GEN_MS","");_putenv_s("LAB_ONE_THREAD","");_putenv_s("LAB_STRICT","");_putenv_s("LAB_FREE_UNPACED","");
+        std::puts(failures?"FAILED":"PASS");return failures?1:0;
     }
     if(mode=="free") {   /* v1732 delivery G: the game free-runs at a uniform random frame time in [ms_min, ms_max]; the headset level's
         GPU costs (game 4 ms, pass 6.3 ms) on one serial queue. E, F and G are printed; only G is gated. `free <hz> <ms_min> <ms_max>` */
