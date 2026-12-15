@@ -7,6 +7,8 @@ rem The DLL keeps the proxy's d2vr_render_probe_arm_v*.dll name; it lives in the
 setlocal
 cd /d "%~dp0..\.."
 set R=%CD%
+rem v1770: the compile line below uses %R% unquoted; use the 8.3 form so a worktree path with spaces stays one argument.
+for %%I in ("%R%") do set "R=%%~sI"
 set V=%1
 if "%V%"=="" (echo usage: build-doto.cmd ^<version^> & exit /b 2)
 python tools\doto\port.py || exit /b 1
@@ -28,7 +30,6 @@ set E=%errorlevel%
 popd
 echo dll_exit=%E%
 exit /b %E%
-
 
 
 
