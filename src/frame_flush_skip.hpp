@@ -15,12 +15,14 @@
 #include <cstring>
 #include <sstream>
 #include <string>
+#include "game_profile.hpp"
 
 namespace d2vr::frame_flush_skip {
 using FlushFn = void (*)(void*);
 
 inline constexpr std::uintptr_t call_rva = 0x3591fc;
 inline constexpr std::uintptr_t context_global_rva = 0x32d4ef8;
+inline constexpr bool supported = d2vr::game_traits::frame_flush_skip_supported;
 inline constexpr std::size_t flush_vtable_byte = 0x378;
 inline constexpr std::array<std::uint8_t, 16> original_bytes{
     0x48, 0x8b, 0x0d, 0xf5, 0xbc, 0xf7, 0x02, 0x48, 0x8b, 0x11, 0xff, 0x92, 0x78, 0x03, 0x00, 0x00};
@@ -63,6 +65,10 @@ inline void detour() noexcept {
 
 inline bool install(std::uintptr_t base) noexcept {
     if (installed.load(std::memory_order_acquire)) return true;
+    if (!supported) {
+        state.store(4, std::memory_order_release);   // D2-only engine call site; see game_profile.hpp
+        return false;
+    }
     if (!base) return false;
     if (attempted.exchange(true, std::memory_order_acq_rel)) return false;
     auto* site = reinterpret_cast<std::uint8_t*>(base + call_rva);
@@ -91,6 +97,7 @@ inline const char* state_name(unsigned value) noexcept {
     case 1: return "installed";
     case 2: return "call_site_bytes_differ";
     case 3: return "protect_failed";
+    case 4: return "not_applicable";
     default: return "not_installed";
     }
 }
@@ -98,6 +105,7 @@ inline const char* state_name(unsigned value) noexcept {
 inline std::string json() {
     std::ostringstream out;
     out << "{\"installed\":" << (installed.load(std::memory_order_acquire) ? "true" : "false")
+        << ",\"supported\":" << (supported ? "true" : "false")
         << ",\"enabled\":" << (enabled.load(std::memory_order_relaxed) ? "true" : "false")
         << ",\"live\":" << (live.load(std::memory_order_relaxed) ? "true" : "false")
         << ",\"calls\":" << calls.load(std::memory_order_relaxed)

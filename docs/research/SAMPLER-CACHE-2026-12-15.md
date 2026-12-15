@@ -29,10 +29,28 @@ PASS: mip-filtered samplers biased (aniso, trilinear +own bias), point/mip-less/
 The test was compiled with the worktree's /MD MinHook objects and `/W4 /WX`; the mod DLL v1770
 compiled with `tools\build-dll-fast.cmd`.
 
-## Not yet measured
+## v1770 headset session (2026-12-15)
 
-No headset session ran with v1770. The next session's `mip_bias.calls`, `lookups`, `cache_hits`
-and `cache_misses` should show whether the thread-local path is being hit. The latest v1769
-session had `draw_census` false and a zero-bias status sample at the end, so the hook still has a
-cheap atomic filter check and a passthrough when the bias is zero. No CPU comparison is claimed
-until a session with the counters is collected.
+The user played D2 v1770 and reported it "feels good and smooth". The session status
+(`%LOCALAPPDATA%\DishonoredVR\artifacts\xr-live-status.json`) shows the thread-local path is
+being used:
+
+```text
+mip_bias.calls        27,472,625
+mip_bias.lookups      97,778,691
+mip_bias.cache_hits   94,031,700   (96.17 % of lookups)
+mip_bias.cache_misses  3,746,991
+```
+
+The final five-minute SteamVR summary (`vrlink_pa_2026-12-15-11-52-36.json`, 24,345 frames)
+reported 5.71 % bad outcomes / 2.54 % AppSlow, versus 8.66 % / 5.67 % in the v1769 session
+(41,492 frames). The earlier 11:47:56 window was much worse (30.26 % bad / 20.92 % AppSlow,
+7,549 frames); it appears to be the launch/loading window and is not evidence for or against the
+cache. This was not a controlled A/B: the session had 2,268x2,432 output vs 2,041x2,189 in
+v1769, and the status also reports `draw_census` false and a zero-bias sample at the end.
+
+The session's engine gap p50 was 9.70 ms and submit p50 0.974 ms, but pre-XR wait rose to
+6.42 ms p50; presenter real fps was 53.6 (v1769 56.8), with 121 ring overwrites (v1769 464)
+and 3,949 ms throttled (v1769 144 ms). So the latest SteamVR window and the user's feel
+improved, but this session does not isolate a CPU saving from the cache, and the pre-XR wait
+and throttling remain open performance items.
