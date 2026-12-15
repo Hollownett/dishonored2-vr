@@ -1,16 +1,17 @@
-# DOTO parity with the D2 v1770/v1771 source
+# DOTO parity with the D2 v1772 source
 
 `tools/doto/build-doto.cmd` regenerates `build/doto-src` from `src/` through `tools/doto/port.py`, so
-the DOTO DLL is built from the same shared XR/framegen source as D2. The v1771 source therefore gives
-DOTO v145967:
+the DOTO DLL is built from the same shared XR/framegen source as D2. The v1772 source therefore gives
+DOTO v145968:
 
 - the v1769 unpaced-gate placement fix (shared `game_xr.hpp`);
-- the v1770 thread-local sampler LOD-bias cache and its counters (shared `sampler_lod_bias.hpp`);
+- the v1770/v1772 thread-local sampler LOD-bias cache and its counters (shared `sampler_lod_bias.hpp`);
 - the existing free-run G presenter, own-queue gap pass, overlay/UI return, per-eye targets, pass
   meters, ready-first pick and resize gen-frame drop, which the DOTO v145965 candidate already listed.
 
-D2 v1771 differs from the user-tested v1770 only by the DOTO applicability trait below; the D2
-compile-time path remains unchanged.
+D2 v1771 differed from the user-tested v1770 only by the DOTO applicability trait below; the D2
+compile-time path remained unchanged. D2 v1772 reworks the sampler cache for the hit-rate collapse
+seen in the v1771 session (see `SAMPLER-CACHE-2026-12-15.md`).
 
 ## Frame-flush skip is D2-only
 
@@ -31,7 +32,7 @@ would either fail the byte check or, if the bytes were blindly updated, patch th
 `"supported":false`.
 
 This is an engine-specific hook, not a shared framegen/performance feature. All shared improvements
-are present in DOTO v145967. DOTO v145967 is compile-validated only; it has not been run in a
+are present in DOTO v145968. DOTO v145968 is compile-validated only; it has not been run in a
 headset.
 
 ## Build tooling

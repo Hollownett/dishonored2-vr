@@ -54,3 +54,25 @@ The session's engine gap p50 was 9.70 ms and submit p50 0.974 ms, but pre-XR wai
 and 3,949 ms throttled (v1769 144 ms). So the latest SteamVR window and the user's feel
 improved, but this session does not isolate a CPU saving from the cache, and the pre-XR wait
 and throttling remain open performance items.
+
+## v1771 session: hit rate collapse and v1772 redesign
+
+The 2026-12-15 12:37–12:44 D2 v1771 session ran the same cache code with a much worse hit rate:
+
+```text
+mip_bias.lookups       78,536,217
+mip_bias.cache_hits    57,106,734   (72.72 %)
+mip_bias.cache_misses  21,429,483
+```
+
+The old cache was a 64-entry direct map indexed only by pointer low bits. That let runs whose sampler
+allocations land on the same low-bit pattern lose most repeats; there was no way to tell collisions
+from bias toggles in the log. v1772 changes to 256 sets of two `(sampler, bias)` entries, hashes the
+pointer, keeps a clone cached per bias while the map is alive, and only invalidates the thread-local
+cache when `disable()` tears the map down. A new `bias_changes` counter records bias changes without
+invalidating the cache. The sampler test now checks that returning to an earlier bias reuses its still
+referenced clone.
+
+The v1771 session also showed that its last-minute stutter is not primarily this cache: see
+`PERF-SESSION-D2-V1771-2026-12-15.md` — the mod's own advice reported GPU-bound frames and SteamVR
+throttled the presenter. Both findings are kept separate.

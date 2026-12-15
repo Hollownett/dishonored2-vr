@@ -39,6 +39,13 @@ int main() {
     auto* a2=SamplerLodBias::resolve(aniso.Get());
     REQUIRE(SamplerLodBias::cache_misses.load()>misses0);
     REQUIRE(a2!=a && std::abs(bias_of(a2)+.38f)<1e-6f && std::abs(bias_of(a)+.88f)<1e-6f);
+    // v1772: the cache is keyed by sampler and bias, so returning to an earlier bias reuses its still-referenced clone.
+    const auto changes0=SamplerLodBias::bias_changes.load();
+    SamplerLodBias::set_bias(-.88f);
+    REQUIRE(SamplerLodBias::bias_changes.load()==changes0+1);
+    const auto hits1=SamplerLodBias::cache_hits.load();
+    REQUIRE(SamplerLodBias::resolve(aniso.Get())==a);
+    REQUIRE(SamplerLodBias::cache_hits.load()>hits1);
     SamplerLodBias::set_bias(0);
     REQUIRE(SamplerLodBias::resolve(aniso.Get())==aniso.Get());
     REQUIRE(SamplerLodBias::cached()==5 && SamplerLodBias::failures.load()==0);
