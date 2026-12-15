@@ -213,6 +213,7 @@ static HandChainTrace::V trace_v(const d2vr::Vec3& v) {return {v.x,v.y,v.z};}
 #include "frame_order_trace.hpp"
 #include "ctx_probe.hpp"
 #include "job_wake.hpp"
+#include "frame_flush_skip.hpp"
 #include "core_isolation.hpp"
 #include "overlap_probe.hpp"
 #include "weapon_image_place.hpp"
@@ -2254,6 +2255,7 @@ static void start_running_knobs(const fs::path& root,const fs::path& output) {
     full_body.legacy_item_lag(fs::exists(root/L"build"/L"legacy-item-lag"));   // v835: attached items read the hand as the previous tick drew it   // v832: arms carried by the body model's yaw, not the camera heading's   // v830: arms from the publication's own (one locate older) sample
     const bool legacy_run_gate=fs::exists(root/L"build"/L"legacy-run-gate");d2vr::hand_servo_legacy_gate.store(legacy_run_gate);   // v613 item 6
     std::ofstream note;if(!output.empty()) note.open(output/L"running-knobs.txt",std::ios::trunc); // v1407: diagnostics off = an empty folder; composing onto it wrote into the game folder
+    note<<"knob build/no-frame-flush-skip "<<(fs::exists(root/L"build"/L"no-frame-flush-skip")?"present: the engine's frame-sync Flush is kept\n":"absent: the engine's frame-sync Flush is skipped while the XR session is live\n");
     note<<"knob build/legacy-arm-root-carry "<<(legacy_carry?"present: arms carry from the last arm-upload root\n":"absent: arms carry from the anchor's root\n");
     note<<"knob build/legacy-clamp-lead "<<(legacy_clamp_lead?"present: the clamp sweep leads one frame of hand motion and a hold keeps last frame's hand (pre-v1423)\n":"absent: the clamp sweep covers the answer round trip of the hand's motion; a hold draws the answered line's point nearest the target\n");
     note<<"knob build/legacy-hand-stuck "<<(legacy_hand_stuck?"present: strict clamp hold unbounded, a wedged hand body never released\n":"absent: the clamp hold ends after 0.25 s, a wedged hand body is released after 1 s\n");
@@ -3265,6 +3267,7 @@ static std::atomic<bool> elision_knob_applied{false};
 static std::atomic<bool> wide_elision_knob_applied{false};
 static std::uint64_t elision_ab_last_skipped{},elision_ab_last_barriers{};
 static bool wide_census_requested=false;
+static std::atomic<bool> frame_flush_skip_requested{false},frame_flush_skip_knob_applied{true},frame_flush_skip_install_done{false};
 // v1040: the PS/RT/draw/wide state census is measurement only. build/draw-census (or either elision knob, or either wide knob) at
 // session start turns it on; off, none of its hooks is installed and the counters in the hot hooks cost one relaxed load.
 static std::atomic<bool> census_on{false};
@@ -3318,6 +3321,16 @@ static void poll_elision_knob() noexcept {
     if(static_shadow_cache.requested())
         static_shadow_cache.set_live(fs::exists(root/L"build"/L"static-shadow-cache",error),static_shadow_cache_period(root),
                                      fs::exists(root/L"build"/L"static-shadow-cache-probe",error));
+    // v1768: build/no-frame-flush-skip (live, about once a second). A dev-command toggle keeps its value until the file changes.
+    const bool flush_skip=!fs::exists(root/L"build"/L"no-frame-flush-skip",error);
+    if(flush_skip!=frame_flush_skip_knob_applied.exchange(flush_skip,std::memory_order_relaxed))
+        d2vr::frame_flush_skip::enabled.store(flush_skip,std::memory_order_relaxed);
+}
+static void ensure_frame_flush_skip_installed() noexcept {
+    if(!frame_flush_skip_requested.load(std::memory_order_relaxed) || !image_base ||
+       d2vr::frame_flush_skip::installed.load(std::memory_order_relaxed) ||
+       frame_flush_skip_install_done.exchange(true,std::memory_order_acq_rel)) return;
+    d2vr::frame_flush_skip::install(image_base);
 }
 // The mod's own ContextState scopes swap the whole context state and restore it: calls inside a scope are not the game's
 // state and must be neither recorded nor elided (the restore puts back exactly what the shadow already says).
@@ -9182,6 +9195,14 @@ static std::string run_test_command(const std::string& line) {
         if(what!="on" && what!="off") return "usage: vstamp on|off";
         d2vr::VisibilityStamp::enabled=what=="on";
         return std::string("vstamp ")+what;
+    }
+    if(verb=="flushskip") { // v1768: live same-spot A/B of the engine's frame-sync Flush skip (build/no-frame-flush-skip is the file form)
+        std::string what;in>>what;
+        if(what!="on" && what!="off") return "usage: flushskip on|off";
+        d2vr::frame_flush_skip::enabled.store(what=="on",std::memory_order_relaxed);
+        return std::string("flushskip ")+what+" installed "+std::to_string(d2vr::frame_flush_skip::installed.load(std::memory_order_relaxed))
+            +" live "+std::to_string(d2vr::frame_flush_skip::live.load(std::memory_order_relaxed))
+            +" skipped "+std::to_string(d2vr::frame_flush_skip::skipped.load(std::memory_order_relaxed));
     }
     if(verb=="elision") { // v997 live same-spot A/B without touching the build knob; a later knob CHANGE still wins
         std::string what;in>>what;
@@ -15895,6 +15916,7 @@ std::string feedback_status_json() {    std::ostringstream out;
         << ",\"clip_fallbacks\":[" << full_body.diagnostic().clip_fallbacks[0] << ',' << full_body.diagnostic().clip_fallbacks[1] << "]}"
         << ",\"native_body_upload\":{\"accepted\":" << body_upload_seen.load()
         << ",\"rejected\":" << body_upload_rejected.load() << ",\"palette_replaced\":false,\"wheel_hidden_uploads\":" << wheel_avatar_hidden.load() << '}';
+    out<<",\"frame_flush_skip\":"<<d2vr::frame_flush_skip::json();
     return out.str();
 }
 // Probe the HUD's two script-message elements on the already-verified native UI thread. Only a currently visible
@@ -17117,6 +17139,7 @@ static bool xr_legacy_recovery=false;
 static UINT64 xr_abandoned_frames{},xr_settled_images{},xr_end_frame_rejections{}; // GameXr counters, copied on the Present thread for the status
 void recover_xr_session(const char* reason) noexcept {
     note_recoverable(reason);
+    d2vr::frame_flush_skip::live.store(false,std::memory_order_relaxed);
     try {
         std::lock_guard<std::mutex> lock(log_mutex);
         XrGraphicsScope graphics_scope;
@@ -17190,6 +17213,7 @@ ID3D11Device* device_for_log(IDXGISwapChain* chain) noexcept { // borrowed: the 
     return cached.Get();
 }
 HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
+    if(frame_flush_skip_requested.load(std::memory_order_relaxed)) ensure_frame_flush_skip_installed();
     d2vr::AsyncPresent::instance().wait(); // v1408: a frame whose game side did not run (loads) still never overlaps two Presents
     d2vr::CrossEyeHistory::present(); // v1187: the census labels GPU-ordered events with the render they execute in
     d2vr::CrashOperation operation("native Present/OpenXR");
@@ -17222,7 +17246,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                     std::lock_guard<std::mutex> xr_lock(log_mutex);XrGraphicsScope graphics_scope;
                     if(!game_xr || game_xr->ready_to_close()) {
                         restore_audio_session();
-                        std::atomic_store(&native_note_frame,std::shared_ptr<NativeNoteFrame>{});native_note_history.clear();native_note_completion.clear();render_perf_retire();game_xr.reset();restore_stereo();
+                        std::atomic_store(&native_note_frame,std::shared_ptr<NativeNoteFrame>{});native_note_history.clear();native_note_completion.clear();render_perf_retire();game_xr.reset();d2vr::frame_flush_skip::live.store(false,std::memory_order_relaxed);restore_stereo();
                         {std::lock_guard<std::mutex> gpu_lock(gpu_mutex);paired_left.Reset();paired_backbuffer.Reset();eye_sources.invalidate();native_eye_pair.reset();}
                         graphics_owner.release();xr_recovery_retiring=false;xr_close_complete=true;
                     }
@@ -17269,7 +17293,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
             if(native_gpu_prepared) {native_gpu_summary=native_gpu_timer.stats();native_gpu_timer.clear();native_gpu_prepared=false;d2vr::mod_gpu_timer().clear();clear_gpu_passes();}
             else if(shadow_share_requested) clear_gpu_passes();
             restore_audio_session();
-            std::atomic_store(&native_note_frame,std::shared_ptr<NativeNoteFrame>{});native_note_history.clear();native_note_completion.clear();render_perf_retire();game_xr.reset();restore_stereo();
+            std::atomic_store(&native_note_frame,std::shared_ptr<NativeNoteFrame>{});native_note_history.clear();native_note_completion.clear();render_perf_retire();game_xr.reset();d2vr::frame_flush_skip::live.store(false,std::memory_order_relaxed);restore_stereo();
             {std::lock_guard<std::mutex> gpu_lock(gpu_mutex);paired_left.Reset();paired_backbuffer.Reset();
                 eye_sources.invalidate();native_eye_pair.reset();paired_left_ready=false;paired_buffer_binds=0;}
             if(xr_close_requested.load()) {graphics_owner.release();xr_close_complete.store(true,std::memory_order_release);}
@@ -17722,6 +17746,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     controller_requested && head_requested,requested_resolution_multiplier,
                                     turning_config,saved_settings_requested?output_directory.always().parent_path()/L"build"/L"vr-settings.cfg":fs::path{},native_menu_mode==2,
                                     simulated_vr_requested?&d2vr::simxr::dispatch:nullptr,mirror_mode_requested,sharpness_requested,taa_preference,hud_preference,hint_preference,player_measurements_requested,aa_chosen_preference,crosshair_preference,scripted_recenter_preference,static_cast<d2vr::CutsceneMode>(cutscene_mode_setting.load()),upscale_percent_preference);
+                                d2vr::frame_flush_skip::live.store(true,std::memory_order_relaxed);
                                 reset_alternate_session();
                                 if(alternate_on()) alternate_select_descriptor(true);
                                 renderer_running=alternate_on()?1:0;game_xr->renderer_setting(renderer_preference,alternate_on()); // alternate-capable: every renderer is live
@@ -21846,6 +21871,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
         if(stereo_flag<0 || stereo_flag>6) throw std::runtime_error("Unknown diagnostic mode");
         xr_requested=stereo_flag==5 || stereo_flag==6;head_requested=stereo_flag==6;
         image_base=reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        frame_flush_skip_requested.store(true,std::memory_order_relaxed);
+        {const bool flush_skip=!fs::exists(root/L"build"/L"no-frame-flush-skip");
+         frame_flush_skip_knob_applied.store(flush_skip,std::memory_order_relaxed);
+         d2vr::frame_flush_skip::enabled.store(flush_skip,std::memory_order_relaxed);}
         xr_close_requested=false;xr_close_complete=false;xr_recovery_retiring=false;
         game_chain.store(nullptr,std::memory_order_release);native_output_size.clear();
         headset_size_written=false;headset_size_applied=false;headset_size_restored=true;
