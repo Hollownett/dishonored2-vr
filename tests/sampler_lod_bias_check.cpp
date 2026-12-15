@@ -30,10 +30,14 @@ int main() {
     REQUIRE(t!=trilinear.Get() && std::abs(bias_of(t)-(.25f-.88f))<1e-6f); // adds to the game's own bias
     REQUIRE(SamplerLodBias::resolve(point.Get())==point.Get() && SamplerLodBias::resolve(nomip.Get())==nomip.Get() &&
             SamplerLodBias::resolve(shadow.Get())==shadow.Get());
+    const auto hits0=SamplerLodBias::cache_hits.load();
     REQUIRE(SamplerLodBias::resolve(aniso.Get())==a); // cached
+    REQUIRE(SamplerLodBias::cache_hits.load()>hits0); // v1770: the thread-local cache serves the repeat without the map
     // Bias change: new clone, old one still valid.
     SamplerLodBias::set_bias(-.38f);
+    const auto misses0=SamplerLodBias::cache_misses.load();
     auto* a2=SamplerLodBias::resolve(aniso.Get());
+    REQUIRE(SamplerLodBias::cache_misses.load()>misses0);
     REQUIRE(a2!=a && std::abs(bias_of(a2)+.38f)<1e-6f && std::abs(bias_of(a)+.88f)<1e-6f);
     SamplerLodBias::set_bias(0);
     REQUIRE(SamplerLodBias::resolve(aniso.Get())==aniso.Get());

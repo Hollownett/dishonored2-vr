@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -28,6 +29,13 @@ class SamplerLodBias {
     // to elide the call. It runs even with a zero bias, so the hook is a plain passthrough then.
     using Filter=bool (*)(ID3D11DeviceContext*,UINT,UINT,ID3D11SamplerState* const*,bool) noexcept;
     struct Entry {Ptr<ID3D11SamplerState> original,clone;float bias{};bool eligible{};};
+    // v1770: the active path is mostly the same handful of samplers rebound many times per Present. A small
+    // thread-local direct-mapped cache avoids the shared_mutex + unordered_map lookup for those repeats. The epoch
+    // changes with the bias, which retires the clones; cached entries from an older epoch are never used.
+    struct CacheEntry {ID3D11SamplerState* sampler{};ID3D11SamplerState* resolved{};std::uint32_t epoch{};float bias{};};
+    static constexpr std::size_t cache_size=64;
+    inline static thread_local std::array<CacheEntry,cache_size> cache_{};
+    inline static std::atomic<std::uint32_t> epoch_{1};
     inline static std::shared_mutex mutex_;
     inline static std::unordered_map<ID3D11SamplerState*,Entry> map_;
     inline static std::vector<Ptr<ID3D11SamplerState>> retired_; // clones replaced by a bias change: another thread may be binding one
@@ -40,7 +48,7 @@ class SamplerLodBias {
         return (d.Filter==D3D11_FILTER_ANISOTROPIC || mip_linear) && d.MaxLOD>d.MinLOD;
     }
     // Returns the sampler to bind for `s` under bias `b` (s itself when unchanged).
-    static ID3D11SamplerState* lookup(ID3D11SamplerState* s,float b) {
+    static ID3D11SamplerState* lookup_uncached(ID3D11SamplerState* s,float b) {
         {
             std::shared_lock<std::shared_mutex> read(mutex_);
             const auto it=map_.find(s);
@@ -57,7 +65,21 @@ class SamplerLodBias {
         auto& slot=map_[s];if(slot.clone) retired_.push_back(slot.clone);slot=std::move(e);
         return slot.eligible?slot.clone.Get():s;
     }
+    static ID3D11SamplerState* lookup(ID3D11SamplerState* s,float b) {
+        lookups.fetch_add(1,std::memory_order_relaxed);
+        const auto epoch=epoch_.load(std::memory_order_acquire);
+        auto& entry=cache_[(reinterpret_cast<std::uintptr_t>(s)>>4)&(cache_size-1)];
+        if(entry.sampler==s && entry.epoch==epoch && entry.bias==b) {
+            cache_hits.fetch_add(1,std::memory_order_relaxed);
+            return entry.resolved;
+        }
+        const auto result=lookup_uncached(s,b);
+        cache_misses.fetch_add(1,std::memory_order_relaxed);
+        entry.sampler=s;entry.resolved=result;entry.epoch=epoch;entry.bias=b;
+        return result;
+    }
     template<int I> static void STDMETHODCALLTYPE hook(ID3D11DeviceContext* c,UINT start,UINT count,ID3D11SamplerState* const* samplers) {
+        calls.fetch_add(1,std::memory_order_relaxed);
         const float b=bias_.load(std::memory_order_relaxed);
         ID3D11SamplerState* const* forwarded=samplers;
         // v1040: bias 0 (feature off or not upscaling) forwards untouched; the local array exists only on the biased path.
@@ -85,7 +107,7 @@ class SamplerLodBias {
     inline static std::atomic<float> bias_{0};
     inline static std::atomic<bool> installed_{false};
 public:
-    inline static std::atomic<std::uint64_t> swaps{},failures{};
+    inline static std::atomic<std::uint64_t> swaps{},failures{},calls{},lookups{},cache_hits{},cache_misses{};
     inline static std::atomic<Filter> filter{}; // v993 PS state census/elision on the final forwarded samplers
     // Bias for a render fraction (render/output, per axis): log2(fraction) + extra, also at native size (AMD's rule for
     // temporal AA: native AA gets extra alone; v873, the user found distant detail soft with every native mode).
@@ -93,7 +115,10 @@ public:
         if(!(fraction>0)) return 0;
         return std::log2(fraction<1.f?fraction:1.f)+extra;
     }
-    static void set_bias(float b) noexcept {bias_.store(std::isfinite(b)?b:0.f,std::memory_order_relaxed);}
+    static void set_bias(float b) noexcept {
+        b=std::isfinite(b)?b:0.f;
+        if(bias_.exchange(b,std::memory_order_relaxed)!=b) epoch_.fetch_add(1,std::memory_order_release);
+    }
     static float bias() noexcept {return bias_.load(std::memory_order_relaxed);}
     // The sampler the hook binds in place of `s` under the current bias (s itself when unchanged).
     static ID3D11SamplerState* resolve(ID3D11SamplerState* s) {const float b=bias();return b!=0 && s?lookup(s,b):s;}
