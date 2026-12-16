@@ -4201,6 +4201,7 @@ public:
     /* v1732 G: the game's own packet publish intervals (its free-running rate), the content time last shown, and the G ladder's counters. */
     slot_schedule::Ring<64> pr_pub_gap_ns_;std::int64_t pr_last_pub_ns_{};XrTime pr_last_content_{},pr_last_target_{};
     std::uint64_t pr_stale_real_{},pr_gen_budget_skip_{},pr_content_backwards_{},pr_gen_two_pass_{};
+    std::uint64_t pr_gen_fence_skip_{},pr_fence_wait_ema_ns_{};bool pr_fence_gen_guard_{};
     /* v1742: why a real frame posted no generated pass: sw_keep_ off, generation off in the session, or the frame thread not
        ready. pr_gen_bootstrap_ counts the passes posted while the pass-cost meter is still empty. */
     std::uint64_t pr_gen_skip_keep_{},pr_gen_skip_gen_{},pr_gen_skip_ready_{},pr_gen_bootstrap_{};
@@ -4221,6 +4222,10 @@ public:
        harmless burst. With a snapped fill cadence the budget is raised to that cadence's own busy + 1 % (never past the
        85 % ceiling): a pass for every gap must be admitted, or the gap the governor paced for becomes a repeat. */
     static constexpr double kPresenterGenBudgetPct=82.;
+    /* v1774: A GPU-bound game must not pay for speculative generated frames. The measured frame-fence
+       wait is the GPU-back-pressure signal (the same signal the performance-mode advisor uses). When
+       its slow average crosses 1 ms, stop admitting generated passes until it falls below 0.4 ms. */
+    static constexpr std::uint64_t kPresenterFenceGuardOnNs=1'000'000,kPresenterFenceGuardOffNs=400'000;
     /* v1734 G: the fill rate. With every non-real refresh generated, r*g + (R-r)*p GPU-ms a second is the work; the rate
        at which that is exactly the busy target is r_fill. The game never runs faster than r_fill, so every gap has a pass.
        The cadence snaps to R, R/2 or R/3: an uneven real/generated mix reads worse than an even one. */
@@ -4280,6 +4285,7 @@ public:
          <<",\"game_interval_ms\":["<<ms50(pr_pub_gap_ns_)<<','<<ms90(pr_pub_gap_ns_)<<']'
          <<",\"real_fps\":"<<(secs>0?static_cast<double>(pr_shown_real_)/secs:0.)
          <<",\"stale_real\":"<<pr_stale_real_<<",\"gen_budget_skip\":"<<pr_gen_budget_skip_<<",\"gen_skip\":["<<pr_gen_skip_keep_<<','<<pr_gen_skip_gen_<<','<<pr_gen_skip_ready_<<"],\"gen_bootstrap\":"<<pr_gen_bootstrap_<<",\"unpaced\":"<<(free_run_unpaced?1:0)<<",\"cheap_gap\":["<<cheap_gap_frames_<<','<<cheap_gap_refused_<<']'<<",\"gap_half\":"<<gap_half_frames_<<",\"own_queue\":"<<(gen_own_queue_?1:0)<<",\"own_done\":"<<own_queue_frames_<<",\"own_refused\":"<<own_queue_refused_<<",\"gap_half_dbg\":["<<gap_half_try_<<','<<gap_half_ready_fail_<<','<<gap_half_pass_fail_<<','<<gap_half_info_[0]<<','<<gap_half_info_[1]<<','<<gap_half_info_[2]<<','<<gap_half_info_[3]<<','<<gap_half_info_[4]<<']'
+         <<",\"gen_fence_skip\":"<<pr_gen_fence_skip_<<",\"gen_fence_ema_ms\":"<<static_cast<double>(pr_fence_wait_ema_ns_)/1e6
          <<",\"backup_posted\":"<<pr_backup_posted_<<",\"backup_shown\":"<<pr_backup_shown_
          <<",\"backup_unused\":"<<pr_backup_unused_<<",\"backup_budget_skip\":"<<pr_backup_budget_skip_
          <<",\"backup_skipped_margin\":"<<pr_backup_skipped_margin_
@@ -4741,6 +4747,7 @@ public:
         if(!slot_gen_on || !spacewarp_enabled) ++pr_gen_skip_gen_;
         if(!spacewarp_thread_ready_()) ++pr_gen_skip_ready_;
         if(!sw_keep_ || !slot_gen_on || !spacewarp_enabled || sl_gen_broken_ || !spacewarp_thread_ready_()) return;
+        if(pr_fence_gen_guard_) {++pr_gen_fence_skip_;presenter_note_play_(end.displayTime);return;}
         int q=-1;bool stores=false;
         try {
             presenter_ensure_stores_();
@@ -5001,7 +5008,7 @@ public:
         std::lock_guard<std::mutex> g(pr_mutex_);
         for(auto& p:pr_pkt_) {p.on=false;p.busy=false;p.shown=false;}
         for(auto& p:pr_gen_) {p.on=false;p.busy=false;p.shown=false;}
-        pr_prev_pkt_fence_=0;pr_prev_pkt_ready_=0;
+        pr_prev_pkt_fence_=0;pr_prev_pkt_ready_=0;pr_fence_wait_ema_ns_=0;pr_fence_gen_guard_=false;
         pr_game_work_from_ns_=0;pr_cpu_med_ns_=0;pr_cpu_p90_ns_=0;pr_cpu_win_n_=0;pr_cpu_div_=1;pr_cpu_up_since_ns_=0;pc_game_cpu_recent_.clear();pr_pace_line_ns_=0;
         pr_seed_ok_.store(false);pr_seed_items_.clear();
     }
@@ -7445,6 +7452,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(ready_gate && !ready_fence_ && context_) {Microsoft::WRL::ComPtr<ID3D11Device> device;context_->GetDevice(&device);D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT,0};device->CreateQuery(&desc,&ready_fence_);}
         const bool gated=ready_gate && (ready_fence_ || lab_gpu_done);
         if(gated && ready_fence_) context_->End(ready_fence_.Get());
+        std::uint64_t fence_gate_ns=0;
         if(frame_fence_pending_ || gated) {
             const auto gate_start=cpu_time_ns();const auto repeats0=spacewarp_one_thread_repeats;
             const auto done=[&] {return gated?(lab_gpu_done?lab_gpu_done():context_->GetData(ready_fence_.Get(),nullptr,0,0)!=S_FALSE):context_->GetData(frame_fence_.Get(),nullptr,0,0)!=S_FALSE;};
@@ -7461,8 +7469,11 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
                 if(!done()) ++ready_timeouts;
                 repeats_in_gate+=spacewarp_one_thread_repeats-repeats0;
             }
-            {const auto us=static_cast<std::uint64_t>((cpu_time_ns()-gate_start)/1000);++spacewarp_fence_waits;spacewarp_fence_us_sum+=us;spacewarp_fence_us_max=std::max(spacewarp_fence_us_max,us);}
+            {const auto us=static_cast<std::uint64_t>((cpu_time_ns()-gate_start)/1000);++spacewarp_fence_waits;spacewarp_fence_us_sum+=us;spacewarp_fence_us_max=std::max(spacewarp_fence_us_max,us);fence_gate_ns=us*1000;}
         }
+        pr_fence_wait_ema_ns_=(pr_fence_wait_ema_ns_*7+fence_gate_ns)/8;
+        if(pr_fence_wait_ema_ns_>kPresenterFenceGuardOnNs) pr_fence_gen_guard_=true;
+        else if(pr_fence_wait_ema_ns_<kPresenterFenceGuardOffNs) pr_fence_gen_guard_=false;
         timing={};timing.start_ns=cpu_time_ns();++present_count_;
         /* G runs unpinned but its governor reads the same game GPU and pass measurements, so the same marks are kept. */
         if((sw_pinned_ || pr_free_run_()) && context_) {   /* plan "k=1": stamp this Present's GPU work (see GpuDoneClock) */
