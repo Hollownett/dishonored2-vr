@@ -73,3 +73,11 @@ the feature is on.
   defaults off. Public v1739 never contained this patch; it was added on 15 Dec (v1768) and should
   not have become a silent default before a headset visual check. `tests/frame_flush_skip_default_check.py`
   guards the default. A VDXR retest with the new default is still pending.
+- **Logging overhead (same evening):** the 19:21–20:04 test home still had `diagnostics` and
+  `spacewarp-trace` enabled (since 15 Dec), so those timing and trace numbers were recorded with
+  logging on. After the user turned logging off, the v1779 run at 20:21–20:29 (SteamVR/OpenXR) left
+  no frame-timing CSV or perf fields (`xr-live-status.json` has only the 19 basic keys), and the user
+  reported FPS was even better again. The launcher defaults for `diagnostics`, `frame-timing`,
+  `spacewarp-trace`, `native-temporal-census` and `diagnostic-capture` are all **off**; keep them off
+  for play and enable them only for bug reports. Logging-off performance cannot be quantified from
+  the mod's own files by design.
