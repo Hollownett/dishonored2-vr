@@ -9,6 +9,7 @@
 #include <functional>
 #include "holster_hint.hpp"
 #include "slot_icon.hpp"
+#include "game_profile.hpp"
 #include "alternate_eye.hpp"
 #include "frame_pacer.hpp"
 #include "spacewarp_safe_mid.hpp"
@@ -7512,11 +7513,15 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(sl_mode_ && !slot_wanted) slot_leave_();
         if(sl_off_.load() && !sl_off_logged_) {sl_off_logged_=true;refresh_log_((std::string("reserved slots: off for this session (")+sl_off_why_+")").c_str());}
         const bool slot_real=slot_wanted && sl_mode_,slot_entering=slot_wanted && !sl_mode_;
-        // v1775: E + Auto is the default on every runtime again. E holds strict runtimes at a fixed cadence (45 real fps at 90 Hz);
-        // G free-running (v1741) is still selectable in the VR menu or with build/frame-delivery 6, but it must not replace E's
-        // proven 45-real/45-generated rhythm as the strict-runtime default. The VR menu row overrides either default for the session.
+        // v1776: the default is per game. D2 stays on E + Auto (starts at k=2, 45 real fps); DOTO defaults to G free-running,
+        // which measured 75.3 real fps in its headset session. Virtual Desktop keeps its own E/own path. G remains selectable in
+        // the VR menu or with build/frame-delivery 6 for D2; the VR menu row overrides the startup default for the session.
         if(!delivery_default_done_ && state==XR_SESSION_STATE_FOCUSED && spacewarp_enabled) {
             if(frame_delivery_knob>=0) {delivery_default_done_=true;if(frame_delivery_knob!=delivery_variant) set_delivery_variant(frame_delivery_knob);}
+            else if(game_traits::default_free_run_delivery && xr_runtime_name.find("VirtualDesktop")==std::string::npos) {
+                delivery_default_done_=true;
+                if(delivery_variant!=6) set_delivery_variant(6);
+            }
             else delivery_default_done_=true;
         }
         // Delivery F: the presenter starts after one normal End, which seeds the repeat image. The first F Present runs the
@@ -7663,7 +7668,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
            earlier selection; otherwise pin_frozen kept the pinned cadence at that k for the rest of the session, and the Auto miss
            rule never ran (headset v1723: "auto":true,"k":2,"changes":0 while most real frames missed their k=2 slot). */
         if(settings_enabled_ && settings_.cadence()==0) steamvr_pinned_k_menu=0;
-        sw_pinned_=steamvr_half_pinned && spacewarp_paced && (sw_full_ || (spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_vd_pin_);pacer_.pin_auto=sw_pinned_ && !pr_free_run_();const int forced_k=steamvr_pinned_k_menu>0?steamvr_pinned_k_menu:steamvr_pinned_k_force;pacer_.pin_frozen=forced_k>0;if(!pacer_.pin_auto) pacer_.pinned_k=0;else if(pacer_.pin_frozen) pacer_.pinned_k=forced_k;   // a forced k still measures (lab: the cost at a fixed k); v1775: the unpaced G presenter must not corrupt Auto's pin state for E/D
+        sw_pinned_=steamvr_half_pinned && spacewarp_paced && (sw_full_ || (spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_vd_pin_);pacer_.pin_auto=sw_pinned_ && !pr_free_run_();const int forced_k=steamvr_pinned_k_menu>0?steamvr_pinned_k_menu:steamvr_pinned_k_force;pacer_.pin_frozen=forced_k>0;pacer_.pin_auto_max_k=(!spacewarp_per_slot && (delivery_variant==3 || delivery_variant==4) && !pr_frame && !sw_vd_pin_ && forced_k<=0)?2:0;if(!pacer_.pin_auto) pacer_.pinned_k=0;else if(pacer_.pin_frozen) pacer_.pinned_k=forced_k;   // a forced k still measures (lab: the cost at a fixed k); v1776: E with one generated pass must not Auto-park at k=3 (the second gap would repeat); v1775: the unpaced G presenter must not corrupt Auto's pin state for E/D
         sw_flow_=steamvr_pacing && sw_full_ && spacewarp_paced && !sw_pinned_;   // flow: the one thread queues every real frame (queue_wanted); variable's claim/retarget machinery stays off, so there is no variable enter/exit to flap
         pacer_.variable=spacewarp_variable && spacewarp_paced && sw_thread_ok_ && sw_variable_on_ && !sw_flow_ && !sw_pinned_ && !pr_frame;   // v1589 (user 2026-12-02): with one thread too (SteamVR); v1741: never beside the F/G presenter, which owns the pacing
         if(spacewarp_variable && spacewarp_paced && pacer_.k>1) ++spacewarp_variable_frames[pacer_.variable?0u:1u];

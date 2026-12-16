@@ -77,6 +77,8 @@ struct FramePacer {
     std::int64_t pin_tail_p95_ns{};   /* set before update(): the game's GPU tail after its Present, 95th percentile (0: unknown) */
     std::int64_t pin_fill_ns{};
     bool pin_auto{},pin_k1{};
+    int pin_auto_max_k{};             // v1776: cap Auto's pin (0 = no cap). E at k>=3 needs two generated passes per real;
+                                      // the single-pass E path only has one, so Auto must not park there (D2 target is k=2, 45 fps).
     bool pin_frozen{};                // lab (LAB_PIN_K): pin_auto measures (status, cost) but never changes pinned_k
     bool pin_sample{true};            // set before update(): this frame is focused gameplay (false: the selector freezes; the miss/display tracking goes on)
     std::int64_t pin_work_override{}; /* set before update(): v2 cost (build/pin-cost-v2): the game's own CPU work, Present arrival - previous return - runtime calls; 0: the usual work */
@@ -135,7 +137,8 @@ struct FramePacer {
     // work <= 0: no sample (frozen); miss: this real frame did not take its k-th slot
     void pin_update(std::int64_t now,std::int64_t work,bool miss) noexcept {
         if(!base) return;
-        const int kmax=pin_k_max(base),kmin=pin_auto_v1?(pin_k1?1:2):(pin_forbid_k1?2:1);   /* v1720: k=1 is in the new rule by default */
+        int kmax=pin_k_max(base);if(pin_auto_max_k>0) kmax=std::min(kmax,pin_auto_max_k);   /* v1776: keep single-pass E Auto at k=2 */
+        const int kmin=pin_auto_v1?(pin_k1?1:2):(pin_forbid_k1?2:1);   /* v1720: k=1 is in the new rule by default */
         if(pinned_k<kmin || pinned_k>kmax) {pinned_k=std::clamp(pinned_cadence(base),kmin,kmax);pin_changed_at_=pin_win_from_=pin_fit_from_=now;pin_strikes_=pin_miss_strikes_=0;pin_mw_={};pin_mw_i_=0;}
         if(!pin_miss_from_) pin_miss_from_=now;
         if(work<=0) return;

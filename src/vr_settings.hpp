@@ -237,7 +237,7 @@ public:
     int delivery() const noexcept {return delivery_;}
     void set_delivery(int v) noexcept {delivery_=((v%8)+8)%8;}   /* v1748: A..G plus G-cheap (7) selectable live in the VR menu; v1739 had clamped the row to E */
     void cycle_delivery(int direction) noexcept {set_delivery(delivery_+(direction<0?-1:1));}
-    static const wchar_t* delivery_name(int v) noexcept {return v==1?L"B: v1697 send":v==2?L"C: no generated frames":v==4?L"E: game thread submits (default)":v==5?L"F: presenter, paced game":v==6?L"G: free-running (game never waits)":v==7?L"G cheap: free-running, cheap gap warp":v==3?L"D: pinned pacer":L"A: send at open";}
+    static const wchar_t* delivery_name(int v) noexcept {return v==1?L"B: v1697 send":v==2?L"C: no generated frames":v==4?L"E: game thread submits":v==5?L"F: presenter, paced game":v==6?L"G: free-running (game never waits)":v==7?L"G cheap: free-running, cheap gap warp":v==3?L"D: pinned pacer":L"A: send at open";}
     int cadence() const noexcept {return cadence_;}
     void set_cadence(int v) noexcept {cadence_=v==2||v==3?v:0;}
     void cycle_cadence(int direction) noexcept {const int order[3]={0,2,3};int i=cadence_==2?1:cadence_==3?2:0;set_cadence(order[(i+(direction<0?2:1))%3]);}
