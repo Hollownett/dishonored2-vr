@@ -21,6 +21,13 @@ for f in features:
     assert f'L"build"/L"{f["file"]}"' in source or f'"{f["file"]}"' in all_src, f'{f["id"]}: knob {f["file"]} is not read in src/'
 csproj = (root / "launcher/DishonoredVRLauncher.csproj").read_text(encoding="utf-8")
 assert re.search(r'EmbeddedResource Include="[^"]*default_features\.json"[^>]*LogicalName="features\.json"', csproj), "launcher does not embed default_features.json"
+# v1778: every installed home must enable the shared sun-shadow cascade time slicing by default.
+modhome = (root / "launcher/ModHome.cs").read_text(encoding="utf-8")
+assert 'ShadowDefaults.Ensure(Path.Combine(dir, "build"), log);' in modhome, "ModHome.Install must apply the shadow-slicing defaults"
+shadow = (root / "launcher/ShadowDefaults.cs").read_text(encoding="utf-8")
+assert 'r_shadowParallelPartialSliceUpdate' in shadow and 'r_shadowParallelPartialDynaUpdate' in shadow and 'engine-cvars.bak-before-shadow-defaults' in shadow
+lt = (root / "tests/launcher_features/LauncherFeaturesTests.csproj").read_text(encoding="utf-8")
+assert "launcher\\ShadowDefaults.cs" in lt and "ShadowDefaultsTests.cs" in lt, "shadow default tests must be compiled"
 # Task 12: WinForms common dialogs need an STA thread; top-level statements run MTA and OpenFileDialog.ShowDialog threw ThreadStateException.
 program = (root / "launcher/Program.cs").read_text(encoding="utf-8")
 assert re.search(r"\[STAThread\]\s*static\s+int\s+Main\s*\(", program), "launcher entry point must be [STAThread] static int Main"

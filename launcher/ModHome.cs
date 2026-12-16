@@ -93,6 +93,9 @@ public static class ModHome
         }
         catch (Exception ex)  // a bad list or an unreadable state must not fail an otherwise valid install
         { log?.Invoke("Features not applied: " + ex.Message); }
+        // v1778: every home gets the engine's sun-shadow cascade time slicing on by default; a legacy
+        // D2 engine-cvars that switched slicing off (2026-11-11 A/B) is backed up and replaced once.
+        ShadowDefaults.Ensure(Path.Combine(dir, "build"), log);
         return new Candidate(manifest, dll, dllPath);
     }
 

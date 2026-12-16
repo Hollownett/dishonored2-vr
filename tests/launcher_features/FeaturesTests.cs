@@ -478,5 +478,6 @@ Check("crosshair_row_moved_to_settings", !list.Any(x => x.Id == "hand-crosshair"
 }
 PrefsTests.Run(Check);
 FrameGenTests.Run(Check);  // one frame generation at a time (launcher/FrameGen.cs)
+ShadowDefaultsTests.Run(Check);  // v1778: shared sun-shadow time slicing defaults for every user
 Console.WriteLine(failures == 0 ? "ALL PASS" : failures + " FAILED");
 return failures == 0 ? 0 : 1;
