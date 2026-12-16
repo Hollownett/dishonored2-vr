@@ -2,11 +2,12 @@
 // v1768: the engine's frame-sync D3D11 Flush (ID3D11DeviceContext::Flush, vtable +0x378) is the conditional call at
 // exe+0x3591FC inside the Present path 0x3591B0. The 16 bytes there are
 //   mov rcx, [rip+0x2F7BCF5] (the context pointer at exe+0x32D4EF8) ; mov rdx, [rcx] ; call [rdx+0x378]
-// This prototype replaces that call with a call to detour(): with the XR session live it skips the Flush, otherwise (and
-// with build/no-frame-flush-skip) it calls the same Flush through the same vtable slot. The skip is GPU-agnostic (it is
-// an engine-code patch); how much the Flush waits on a given driver is what the A/B measures. The call site is patched
-// on the Present thread after the engine's Flush for that frame has run, so no instruction in flight is rewritten.
-// Live A/B: `flushskip on|off` (vr-command), or build/no-frame-flush-skip, re-read about once a second.
+// This prototype replaces that call with a call to detour(). v1779: OFF BY DEFAULT. The 2026-12-16 D2 VD test with it on
+// showed moving-object ghosting (the presenter was given the previous GPU image for one refresh); the user then ran with
+// build/no-frame-flush-skip and reported the ghosting reduced a lot and performance at least as good. Opt in explicitly
+// with build/frame-flush-skip (absent: untouched engine code); build/no-frame-flush-skip remains a hard off. The call
+// site is patched on the Present thread after the engine's Flush for that frame has run, so no instruction in flight is
+// rewritten. Live A/B: `flushskip on|off` (vr-command), re-read about once a second while opted in.
 // Status: feedback_status_json() -> "frame_flush_skip" (installed, enabled, live, calls, skipped, state).
 #include <windows.h>
 #include <array>
@@ -27,7 +28,7 @@ inline constexpr std::size_t flush_vtable_byte = 0x378;
 inline constexpr std::array<std::uint8_t, 16> original_bytes{
     0x48, 0x8b, 0x0d, 0xf5, 0xbc, 0xf7, 0x02, 0x48, 0x8b, 0x11, 0xff, 0x92, 0x78, 0x03, 0x00, 0x00};
 
-inline std::atomic<bool> enabled{true}, live{false}, installed{false}, attempted{false};
+inline std::atomic<bool> enabled{false}, live{false}, installed{false}, attempted{false};
 inline std::atomic<unsigned> state{0};  // 0 not attempted, 1 installed, 2 call-site bytes differ, 3 protect failed
 inline std::atomic<std::uintptr_t> context_slot{0};
 inline std::atomic<std::uint64_t> calls{0}, skipped{0};

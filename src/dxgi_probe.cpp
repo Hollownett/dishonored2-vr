@@ -2255,7 +2255,7 @@ static void start_running_knobs(const fs::path& root,const fs::path& output) {
     full_body.legacy_item_lag(fs::exists(root/L"build"/L"legacy-item-lag"));   // v835: attached items read the hand as the previous tick drew it   // v832: arms carried by the body model's yaw, not the camera heading's   // v830: arms from the publication's own (one locate older) sample
     const bool legacy_run_gate=fs::exists(root/L"build"/L"legacy-run-gate");d2vr::hand_servo_legacy_gate.store(legacy_run_gate);   // v613 item 6
     std::ofstream note;if(!output.empty()) note.open(output/L"running-knobs.txt",std::ios::trunc); // v1407: diagnostics off = an empty folder; composing onto it wrote into the game folder
-    note<<"knob build/no-frame-flush-skip "<<(fs::exists(root/L"build"/L"no-frame-flush-skip")?"present: the engine's frame-sync Flush is kept\n":"absent: the engine's frame-sync Flush is skipped while the XR session is live\n");
+    note<<"knob build/frame-flush-skip "<<(fs::exists(root/L"build"/L"frame-flush-skip")?"present: the engine's frame-sync Flush is skipped while the XR session is live (opt-in)\n":"absent: v1779 default - the engine's frame-sync Flush is kept\n");
     note<<"knob build/legacy-arm-root-carry "<<(legacy_carry?"present: arms carry from the last arm-upload root\n":"absent: arms carry from the anchor's root\n");
     note<<"knob build/legacy-clamp-lead "<<(legacy_clamp_lead?"present: the clamp sweep leads one frame of hand motion and a hold keeps last frame's hand (pre-v1423)\n":"absent: the clamp sweep covers the answer round trip of the hand's motion; a hold draws the answered line's point nearest the target\n");
     note<<"knob build/legacy-hand-stuck "<<(legacy_hand_stuck?"present: strict clamp hold unbounded, a wedged hand body never released\n":"absent: the clamp hold ends after 0.25 s, a wedged hand body is released after 1 s\n");
@@ -3321,8 +3321,8 @@ static void poll_elision_knob() noexcept {
     if(static_shadow_cache.requested())
         static_shadow_cache.set_live(fs::exists(root/L"build"/L"static-shadow-cache",error),static_shadow_cache_period(root),
                                      fs::exists(root/L"build"/L"static-shadow-cache-probe",error));
-    // v1768: build/no-frame-flush-skip (live, about once a second). A dev-command toggle keeps its value until the file changes.
-    const bool flush_skip=!fs::exists(root/L"build"/L"no-frame-flush-skip",error);
+    // v1779: opt-in only (build/frame-flush-skip), live about once a second. no-frame-flush-skip is a hard off.
+    const bool flush_skip=fs::exists(root/L"build"/L"frame-flush-skip",error)&&!fs::exists(root/L"build"/L"no-frame-flush-skip",error);
     if(flush_skip!=frame_flush_skip_knob_applied.exchange(flush_skip,std::memory_order_relaxed))
         d2vr::frame_flush_skip::enabled.store(flush_skip,std::memory_order_relaxed);
 }
@@ -21883,8 +21883,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
         if(stereo_flag<0 || stereo_flag>6) throw std::runtime_error("Unknown diagnostic mode");
         xr_requested=stereo_flag==5 || stereo_flag==6;head_requested=stereo_flag==6;
         image_base=reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-        frame_flush_skip_requested.store(true,std::memory_order_relaxed);
-        {const bool flush_skip=!fs::exists(root/L"build"/L"no-frame-flush-skip");
+        {const bool flush_skip=fs::exists(root/L"build"/L"frame-flush-skip")&&!fs::exists(root/L"build"/L"no-frame-flush-skip");
+         frame_flush_skip_requested.store(flush_skip,std::memory_order_relaxed);
          frame_flush_skip_knob_applied.store(flush_skip,std::memory_order_relaxed);
          d2vr::frame_flush_skip::enabled.store(flush_skip,std::memory_order_relaxed);}
         xr_close_requested=false;xr_close_complete=false;xr_recovery_retiring=false;
