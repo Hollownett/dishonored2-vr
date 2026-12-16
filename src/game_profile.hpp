@@ -12,9 +12,10 @@ namespace d2vr::game_traits {
 #if defined(D2VR_GAME_DOTO)
 inline constexpr const char* name = "Dishonored: Death of the Outsider";
 inline constexpr const char* exe = "Dishonored_DO.exe";
-// v1776: DOTO's G free-run presenter measured 75.3 real fps with only 1.0 % generated frames; it is the better
-// default for this game. D2 stays on E + Auto (which starts at k=2, 45 real fps).
-inline constexpr bool default_free_run_delivery = true;
+// v1777: DOTO's G-vs-E headset test (2026-12-16 16:18-16:25) showed E much smoother than G: E 46.1 real fps,
+// 0.4 % repeats, 88.3 new images/s; G 68.0 real fps but 22.7 % repeats (43 generated, fence guard skipped 5,219).
+// E is the default for DOTO too; G stays selectable in the VR menu / build/frame-delivery.
+inline constexpr bool default_free_run_delivery = false;
 // v1771: D2's frame-sync ID3D11DeviceContext::Flush skip has no DOTO twin. The port's aligned match at
 // 0x36014d is inside DOTO's Present-path twin 0x360100 and calls [context+0x120], not Flush
 // ([context+0x378]); DOTO's only Flush calls are in unrelated cleanup paths. Marking it unsupported keeps
@@ -129,7 +130,7 @@ inline constexpr std::uintptr_t voltaic_configure = 0xb0, voltaic_configure_from
 #else
 inline constexpr const char* name = "Dishonored 2";
 inline constexpr const char* exe = "Dishonored2.exe";
-// v1776: D2's measured default is E + Auto; only DOTO defaults to the G free-run presenter.
+// v1777: both games default to E + Auto (the per-game trait remains for future overrides).
 inline constexpr bool default_free_run_delivery = false;
 inline constexpr bool frame_flush_skip_supported = true;   // D2 0x3591fc in the Present-path function 0x3591b0
 inline constexpr std::uint64_t render_pipeline_depth = 1;   // Setup N is consumed by Begin N+1

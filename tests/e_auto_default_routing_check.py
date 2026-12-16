@@ -1,5 +1,6 @@
-"""v1776: D2 defaults to E + Auto, DOTO to G free-running; E's single-pass
-Auto is capped at k=2; the unpaced G presenter must not poison the pin state.
+"""v1777: both D2 and DOTO default to E + Auto (the DOTO G-vs-E test showed E
+far fewer repeats); E's single-pass Auto is capped at k=2; the unpaced G
+presenter must not poison the pin state.
 """
 from pathlib import Path
 
@@ -15,11 +16,11 @@ def check(game: str, profile: str, pacer: str, settings: str, menu: str, vr_sett
     assert "const bool changed=delivery_variant!=v;" in block
     assert "if(changed) {pacer_.pin_restart();pacer_.pin_prev_display_=0;}" in block
 
-    # v1776: the startup default is per game: D2 stays E + Auto; DOTO defaults
-    # to G free-running (except on Virtual Desktop, which keeps its own path).
+    # v1777: both games default E + Auto after DOTO's E-vs-G test (G: 22.7 %
+    # repeats; E: 0.4 %). The trait remains as a per-game override point.
     doto = profile[profile.index("#if defined(D2VR_GAME_DOTO)"):profile.index("#else", profile.index("#if defined(D2VR_GAME_DOTO)"))]
     d2 = profile[profile.index("#else"):]
-    assert "inline constexpr bool default_free_run_delivery = true;" in doto
+    assert "inline constexpr bool default_free_run_delivery = false;" in doto
     assert "inline constexpr bool default_free_run_delivery = false;" in d2
     start = game.index("if(!delivery_default_done_ && state==XR_SESSION_STATE_FOCUSED && spacewarp_enabled) {")
     block = game[start:start + 1000]
@@ -33,14 +34,14 @@ def check(game: str, profile: str, pacer: str, settings: str, menu: str, vr_sett
     assert "int pin_auto_max_k{};" in pacer
     assert "if(pin_auto_max_k>0) kmax=std::min(kmax,pin_auto_max_k);" in pacer
 
-    # The help must state the per-game default rather than calling E the default everywhere.
-    assert "The default is E for Dishonored 2 and G for Death of the Outsider." in settings
-    assert "E (default)" not in settings
+    # The help again says E is the default for both games.
+    assert "E (default): a real frame every k refreshes" in settings
+    assert "The default is E for Dishonored 2 and G for Death of the Outsider." not in settings
     assert "G (default there)" not in settings
-    assert "The default is E for Dishonored 2 and G for Death of the Outsider." in menu
-    assert "E (default)" not in menu
+    assert "E (default): a real frame every k refreshes" in menu
+    assert "The default is E for Dishonored 2 and G for Death of the Outsider." not in menu
     assert "G (default there)" not in menu
-    assert "E: game thread submits (default)" not in vr_settings
+    assert "E: game thread submits (default)" in vr_settings
 
 
 if __name__ == "__main__":

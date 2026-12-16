@@ -7513,9 +7513,10 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(sl_mode_ && !slot_wanted) slot_leave_();
         if(sl_off_.load() && !sl_off_logged_) {sl_off_logged_=true;refresh_log_((std::string("reserved slots: off for this session (")+sl_off_why_+")").c_str());}
         const bool slot_real=slot_wanted && sl_mode_,slot_entering=slot_wanted && !sl_mode_;
-        // v1776: the default is per game. D2 stays on E + Auto (starts at k=2, 45 real fps); DOTO defaults to G free-running,
-        // which measured 75.3 real fps in its headset session. Virtual Desktop keeps its own E/own path. G remains selectable in
-        // the VR menu or with build/frame-delivery 6 for D2; the VR menu row overrides the startup default for the session.
+        // v1777: both games default to E + Auto. The DOTO G-vs-E test (16:18-16:25) measured G at 68.0 real fps with 22.7 % repeats
+        // and E at 46.1 real fps with 0.4 % repeats and 88.3 new images/s, so DOTO's v1776 G default is reverted. Virtual Desktop
+        // keeps its own E path. G remains selectable in the VR menu or with build/frame-delivery 6; the VR menu row overrides
+        // the startup default for the session.
         if(!delivery_default_done_ && state==XR_SESSION_STATE_FOCUSED && spacewarp_enabled) {
             if(frame_delivery_knob>=0) {delivery_default_done_=true;if(frame_delivery_knob!=delivery_variant) set_delivery_variant(frame_delivery_knob);}
             else if(game_traits::default_free_run_delivery && xr_runtime_name.find("VirtualDesktop")==std::string::npos) {
