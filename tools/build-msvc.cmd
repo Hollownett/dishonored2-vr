@@ -862,6 +862,8 @@ python tests\hold_y_routing_check.py
 if not "%errorlevel%"=="0" exit /b 1
 python tests\authored_view_routing_check.py
 if not "%errorlevel%"=="0" exit /b 1
+python tests\e_auto_default_routing_check.py
+if not "%errorlevel%"=="0" exit /b 1
 python tests\scripted_recenter_routing_check.py
 if not "%errorlevel%"=="0" exit /b 1
 python tests\cinematic_probe_check.py

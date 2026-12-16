@@ -2986,7 +2986,7 @@ std::int64_t sw_prev_ret_{};
     // 0 as configured (v1692 default: layer pose = render pose, no replace / late / hole moves), 1 v1689's pose moves, 2 no generated frames (a missing
     // refresh repeats the last real frame), 3 reserved slots off (the pinned pacer). Status "delivery_ab".
     int delivery_variant{4};   /* v1721: E by default (headset v1720: E + Auto as smooth as VD); only the SteamVR one-thread path (sw_full_) reads it */std::uint64_t delivery_switches{};   // v1703: D (the pinned pacer) by default: headset v1702 slot mode showed real frames 1-6+ refreshes apart (judder, lag then snap); v1700's liked session was the pinned pacer
-    int frame_delivery_knob{-1};   /* v1741: build/frame-delivery 0..6; -1 = the per-runtime default (E, or G free-running on a strict runtime once the presenter can start) */
+    int frame_delivery_knob{-1};   /* v1741: build/frame-delivery 0..6; -1 = the per-runtime default (E + Auto on every runtime since v1775) */
     bool free_run_off{};           /* v1741: build/no-free-run keeps the pinned cadence (delivery E) */
     bool free_run_unpaced{};       /* v1743: build/free-run-unpaced: G never sleeps the game onto a fill cadence (the real frame runs at its own
                                       rate and only the refreshes it misses are generated). A/B against the paced cadence, which is the default. */
@@ -3117,7 +3117,10 @@ bool dv_base_saved_{};bool dv_base_replace_{},dv_base_pacing_{};
     void set_delivery_variant(int v) noexcept {
         v=((v%8)+8)%8;
         if(!dv_base_saved_) {dv_base_saved_=true;dv_base_replace_=slot_replace;dv_base_pacing_=slot_pacing;}
+        const bool changed=delivery_variant!=v;
         delivery_variant=v;apply_delivery_();++delivery_switches;settings_.set_delivery(v);delivery_default_done_=true;   /* v1741: an explicit choice wins over the startup default */
+        /* v1775: the G presenter is unpaced and must not leave its Auto cadence in the pin state E/D read next. */
+        if(changed) {pacer_.pin_restart();pacer_.pin_prev_display_=0;}
         try {refresh_log_(("delivery A/B: variant "+std::to_string(v)).c_str());} catch(...) {}
     }
     bool slot_pacing{},slot_replace{true},slot_priority{};   /* slot_priority: knob build/slot-high-priority (v1675 default on: heavy sim real frames 83 -> 65 fps with it and the pace change) */int slot_guard_pct{97},slot_cutoff_pct{50};   // slot_replace (stage 6; knob build/slot-no-replace: off): real frames re-placed to their slot by pose   // 2026-12-08 reserved slots (knobs build/slot-pacing, slot-guard, slot-cutoff)
@@ -7509,16 +7512,12 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
         if(sl_mode_ && !slot_wanted) slot_leave_();
         if(sl_off_.load() && !sl_off_logged_) {sl_off_logged_=true;refresh_log_((std::string("reserved slots: off for this session (")+sl_off_why_+")").c_str());}
         const bool slot_real=slot_wanted && sl_mode_,slot_entering=slot_wanted && !sl_mode_;
-        // v1741: free-running delivery on strict runtimes. E holds every runtime but Virtual Desktop at a fixed cadence (45 real fps at
-        // 90 Hz); here the game keeps its own rate and presenter_generate_ makes a frame only for a refresh the forecast next real frame
-        // misses, which is the Virtual Desktop behaviour done by the mod. Decided once, as soon as the one-thread presenter can run
-        // (sw_full_: the own device and the single frame-call thread are up). build/frame-delivery 0..6 forces a variant,
-        // build/no-free-run keeps E; the VR menu row still overrides for the session.
+        // v1775: E + Auto is the default on every runtime again. E holds strict runtimes at a fixed cadence (45 real fps at 90 Hz);
+        // G free-running (v1741) is still selectable in the VR menu or with build/frame-delivery 6, but it must not replace E's
+        // proven 45-real/45-generated rhythm as the strict-runtime default. The VR menu row overrides either default for the session.
         if(!delivery_default_done_ && state==XR_SESSION_STATE_FOCUSED && spacewarp_enabled) {
-            const bool vd=xr_runtime_name.find("VirtualDesktop")!=std::string::npos;
             if(frame_delivery_knob>=0) {delivery_default_done_=true;if(frame_delivery_knob!=delivery_variant) set_delivery_variant(frame_delivery_knob);}
-            else if(vd) delivery_default_done_=true;
-            else if(!free_run_off && !spacewarp_always && sw_full_ && sw_thread_ok_ && SpacewarpV2::warm_done() && !alternate_enabled && !spacewarp_truth && !sl_mode_) {delivery_default_done_=true;set_delivery_variant(6);}
+            else delivery_default_done_=true;
         }
         // Delivery F: the presenter starts after one normal End, which seeds the repeat image. The first F Present runs the
         // old path; every later one publishes a packet and never waits for the frame thread.
@@ -7664,7 +7663,7 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
            earlier selection; otherwise pin_frozen kept the pinned cadence at that k for the rest of the session, and the Auto miss
            rule never ran (headset v1723: "auto":true,"k":2,"changes":0 while most real frames missed their k=2 slot). */
         if(settings_enabled_ && settings_.cadence()==0) steamvr_pinned_k_menu=0;
-        sw_pinned_=steamvr_half_pinned && spacewarp_paced && (sw_full_ || (spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_vd_pin_);pacer_.pin_auto=sw_pinned_;const int forced_k=steamvr_pinned_k_menu>0?steamvr_pinned_k_menu:steamvr_pinned_k_force;pacer_.pin_frozen=forced_k>0;if(!pacer_.pin_auto) pacer_.pinned_k=0;else if(pacer_.pin_frozen) pacer_.pinned_k=forced_k;   // a forced k still measures (lab: the cost at a fixed k)
+        sw_pinned_=steamvr_half_pinned && spacewarp_paced && (sw_full_ || (spacewarp_thread && spacewarp_inline && sw_thread_checked_ && !sw_thread_ok_) || sw_vd_pin_);pacer_.pin_auto=sw_pinned_ && !pr_free_run_();const int forced_k=steamvr_pinned_k_menu>0?steamvr_pinned_k_menu:steamvr_pinned_k_force;pacer_.pin_frozen=forced_k>0;if(!pacer_.pin_auto) pacer_.pinned_k=0;else if(pacer_.pin_frozen) pacer_.pinned_k=forced_k;   // a forced k still measures (lab: the cost at a fixed k); v1775: the unpaced G presenter must not corrupt Auto's pin state for E/D
         sw_flow_=steamvr_pacing && sw_full_ && spacewarp_paced && !sw_pinned_;   // flow: the one thread queues every real frame (queue_wanted); variable's claim/retarget machinery stays off, so there is no variable enter/exit to flap
         pacer_.variable=spacewarp_variable && spacewarp_paced && sw_thread_ok_ && sw_variable_on_ && !sw_flow_ && !sw_pinned_ && !pr_frame;   // v1589 (user 2026-12-02): with one thread too (SteamVR); v1741: never beside the F/G presenter, which owns the pacing
         if(spacewarp_variable && spacewarp_paced && pacer_.k>1) ++spacewarp_variable_frames[pacer_.variable?0u:1u];
