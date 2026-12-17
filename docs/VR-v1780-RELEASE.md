@@ -13,13 +13,6 @@ Changes since the public **v1739** release:
 - **Reduced frame overhead** from faster FSR/DLSS sampler handling and spreading the full status update across six frames instead of one.
 - **DOTO v145975 gets the same changes** as D2 v1780 (frame generation, sampler cache, status, shader cache).
 
-## Keep these settings
-
-- **Frame delivery E, SteamVR cadence Auto** — the defaults on both games.
-- At 90 Hz, E targets **45 real fps** (22 ms per real frame). If a level cannot hold it, lower FSR/DLSS quality, render scale or game graphics settings.
-- **Leave diagnostic logging off for normal play.** Logging adds overhead and can cause long pauses of its own; turn it on only when collecting a bug report.
-- Close any old launcher window before starting the v1780 launcher.
-
 ## Known issues
 
 - Some short hitches can still occur during level loading or the first use of a new asset. They are separate from the shader-cache fix.
