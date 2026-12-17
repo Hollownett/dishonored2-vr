@@ -5,6 +5,7 @@
 // effects reached the eyes: both eyes bulged and blurred a little (user, 2026-11-02). Here the post effects are taken out of the
 // view while the spyglass state is on, and each eye gets a round lens around its forward axis that magnifies its own image by the
 // game's own zoom (its narrowed FOV against its usual one). ABI notes: side-session-notes spyglass-zoom-abi.md.
+#include "shader_cache.hpp"
 #include "context_state.hpp"
 #include <openxr/openxr.h>
 #include <algorithm>
@@ -170,8 +171,8 @@ float4 PS(V v):SV_TARGET{const float q=length(v.t)/lens.x;
     return float4(catmull_rom(uv_of(v.t/lens.y))*(1-.8*smoothstep(.86,1,q)),1);}
 )HLSL";
         Ptr<ID3DBlob> vs,ps,errors;
-        checked(D3DCompile(source,sizeof(source)-1,"D2VR spyglass lens",nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors),"vertex shader compile");
-        checked(D3DCompile(source,sizeof(source)-1,"D2VR spyglass lens",nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors),"pixel shader compile");
+        checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,"D2VR spyglass lens",nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors),"vertex shader compile");
+        checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,"D2VR spyglass lens",nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors),"pixel shader compile");
         checked(device_->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&vs_),"vertex shader");
         checked(device_->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&ps_),"pixel shader");
         D3D11_BUFFER_DESC b{};b.ByteWidth=48;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;b.Usage=D3D11_USAGE_DEFAULT;checked(device_->CreateBuffer(&b,nullptr,&constants_),"constants");

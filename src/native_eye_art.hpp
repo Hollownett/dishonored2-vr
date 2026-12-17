@@ -1,4 +1,5 @@
 #pragma once
+#include "shader_cache.hpp"
 #include "tracked_pose.hpp"
 #include "context_state.hpp"
 #include <openxr/openxr.h>
@@ -132,14 +133,14 @@ float4 PSUnback(V v):SV_TARGET{float4 c=PS(v);const float edge=smoothstep(.85,1.
     const float bgA=.502+.498*edge,a=saturate((c.a-bgA)/max(1-bgA,1e-3));
     return Unframe(v.uv,float4(min(max(c.rgb-float3(.046,.050,.056)*lerp(1.,.6,edge)*(1-a),0),a),a));}
 )HLSL";
-        Ptr<ID3DBlob> vs,ps,errors;checked(D3DCompile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors));
-        checked(D3DCompile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors));
+        Ptr<ID3DBlob> vs,ps,errors;checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors));
+        checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors));
         checked(device_->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&vs_));checked(device_->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&ps_));
-        Ptr<ID3DBlob> key;checked(D3DCompile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PSKey","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&key,&errors));
+        Ptr<ID3DBlob> key;checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PSKey","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&key,&errors));
         checked(device_->CreatePixelShader(key->GetBufferPointer(),key->GetBufferSize(),nullptr,&ps_key_));
-        Ptr<ID3DBlob> unback;checked(D3DCompile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PSUnback","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&unback,&errors));
+        Ptr<ID3DBlob> unback;checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PSUnback","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&unback,&errors));
         checked(device_->CreatePixelShader(unback->GetBufferPointer(),unback->GetBufferSize(),nullptr,&ps_unback_));
-        Ptr<ID3DBlob> white;checked(D3DCompile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PSWhite","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&white,&errors));
+        Ptr<ID3DBlob> white;checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PSWhite","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&white,&errors));
         checked(device_->CreatePixelShader(white->GetBufferPointer(),white->GetBufferSize(),nullptr,&ps_white_));
         D3D11_BUFFER_DESC b{};b.ByteWidth=32;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;b.Usage=D3D11_USAGE_DEFAULT;checked(device_->CreateBuffer(&b,nullptr,&constants_));
         D3D11_SAMPLER_DESC s{};s.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;s.MaxLOD=D3D11_FLOAT32_MAX;checked(device_->CreateSamplerState(&s,&sampler_));

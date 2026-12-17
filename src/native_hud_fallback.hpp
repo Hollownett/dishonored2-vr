@@ -1,4 +1,5 @@
 #pragma once
+#include "shader_cache.hpp"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -80,9 +81,9 @@ float4 PS(V v):SV_TARGET {return art.Sample(sampleArt,v.uv);}
 float4 PSScaled(V v):SV_TARGET {return art.Sample(sampleArt,uv_rect.xy+v.uv*uv_rect.zw)*fade;}
 )";
         Ptr<ID3DBlob> vs,ps,ps_scaled,error;
-        if(FAILED(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",0,0,&vs,&error)) ||
-           FAILED(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"PS","ps_5_0",0,0,&ps,&error)) ||
-           FAILED(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"PSScaled","ps_5_0",0,0,&ps_scaled,&error)) ||
+        if(FAILED(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",0,0,&vs,&error)) ||
+           FAILED(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"PS","ps_5_0",0,0,&ps,&error)) ||
+           FAILED(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"PSScaled","ps_5_0",0,0,&ps_scaled,&error)) ||
            FAILED(device->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&d->vs)) ||
            FAILED(device->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&d->ps)) ||
            FAILED(device->CreatePixelShader(ps_scaled->GetBufferPointer(),ps_scaled->GetBufferSize(),nullptr,&d->ps_scaled)))return {};

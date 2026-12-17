@@ -32,6 +32,7 @@
 //  Knob build/legacy-rig-replay: the v1285 path everywhere (replay_legacy, the RTV/D32 slices and the copy), for A/B.
 // v1288: the mask is an R32_UINT key texture as well (InterlockedMax(asuint(z) << 2 | 0 rig / 1 own / 2 held), no float2 store: the
 //  stores of two replayed draws are not ordered), decoded and zeroed by the copy shader (u2). See uav_ready.
+#include "shader_cache.hpp"
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -514,7 +515,7 @@ public:   // v1306 diagnostics: this one-view draw writes the scene depth the ma
             static const char ps[]="Texture2D<uint> m:register(t0);float2 main(float4 p:SV_Position):SV_Target{if(m.Load(int3(p.xy,0))!=252) discard;return float2(0,0);}";
             Microsoft::WRL::ComPtr<ID3DBlob> a,b;D3D11_BLEND_DESC bd{};bd.RenderTarget[0].RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_RED|D3D11_COLOR_WRITE_ENABLE_GREEN;
             D3D11_DEPTH_STENCIL_DESC dd{};D3D11_RASTERIZER_DESC rd{};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;
-            guard_.failed=FAILED(D3DCompile(vs,sizeof vs-1,nullptr,nullptr,nullptr,"main","vs_5_0",0,0,&a,nullptr)) || FAILED(D3DCompile(ps,sizeof ps-1,nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&b,nullptr)) ||
+            guard_.failed=FAILED(::d2vr::shader_cache::d3d_compile(vs,sizeof vs-1,nullptr,nullptr,nullptr,"main","vs_5_0",0,0,&a,nullptr)) || FAILED(::d2vr::shader_cache::d3d_compile(ps,sizeof ps-1,nullptr,nullptr,nullptr,"main","ps_5_0",0,0,&b,nullptr)) ||
                 FAILED(dev->CreateVertexShader(a->GetBufferPointer(),a->GetBufferSize(),nullptr,&guard_.vs)) || FAILED(dev->CreatePixelShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&guard_.ps)) ||
                 FAILED(dev->CreateBlendState(&bd,&guard_.blend)) || FAILED(dev->CreateDepthStencilState(&dd,&guard_.depth)) || FAILED(dev->CreateRasterizerState(&rd,&guard_.raster));
         }
@@ -1023,7 +1024,7 @@ private:
         if(!fl) {uav_state_=2;return false;}
         UavKit k{};char src[320];bool ok=true;
         const auto ps=[&](Microsoft::WRL::ComPtr<ID3D11PixelShader>& out) {Microsoft::WRL::ComPtr<ID3DBlob> code;
-            ok=ok && SUCCEEDED(D3DCompile(src,std::strlen(src),nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)) &&
+            ok=ok && SUCCEEDED(::d2vr::shader_cache::d3d_compile(src,std::strlen(src),nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)) &&
                SUCCEEDED(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&out));};
         // v1288 (sim v1287: the Heart frayed in the rebuilt eye): the mask is a key too, InterlockedMax(asuint(z) << 2 | class), decoded by
         // the copy (u2). Plain stores made "the last replay that passed EQUAL wins" depend on the order the stores land: the output merger
@@ -1045,7 +1046,7 @@ private:
             "if(k.w) {const uint v=s[uint3(i.xy,k.z)];o[uint3(i.xy,0)]=v?float2(asfloat(v>>1),(v&1)?255.0:253.0):float2(0,0);}"
             "s[uint3(i.xy,0)]=0;s[uint3(i.xy,1)]=0;}";
         Microsoft::WRL::ComPtr<ID3DBlob> code;
-        ok=ok && SUCCEEDED(D3DCompile(cs,sizeof cs-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)) &&
+        ok=ok && SUCCEEDED(::d2vr::shader_cache::d3d_compile(cs,sizeof cs-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)) &&
            SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&k.convert));
         D3D11_BUFFER_DESC b{};b.ByteWidth=16;b.Usage=D3D11_USAGE_DEFAULT;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         D3D11_DEPTH_STENCIL_DESC od{};od.DepthEnable=FALSE;od.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ZERO;od.DepthFunc=D3D11_COMPARISON_ALWAYS;od.StencilEnable=FALSE;
@@ -1067,20 +1068,20 @@ private:
             Microsoft::WRL::ComPtr<ID3DBlob> code,code_own,code_held;
             D3D11_DEPTH_STENCIL_DESC ds{};ds.DepthEnable=TRUE;ds.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ZERO;ds.DepthFunc=D3D11_COMPARISON_EQUAL;ds.StencilEnable=FALSE;
             D3D11_BLEND_DESC bs{};bs.RenderTarget[0].RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL; // no blending, every channel
-            make_failed_=FAILED(D3DCompile(src,sizeof src-1,nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)) ||
+            make_failed_=FAILED(::d2vr::shader_cache::d3d_compile(src,sizeof src-1,nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)) ||
                 FAILED(device->CreatePixelShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&ps_)) ||
-                FAILED(D3DCompile(src_own,sizeof src_own-1,nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code_own,nullptr)) ||
+                FAILED(::d2vr::shader_cache::d3d_compile(src_own,sizeof src_own-1,nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code_own,nullptr)) ||
                 FAILED(device->CreatePixelShader(code_own->GetBufferPointer(),code_own->GetBufferSize(),nullptr,&ps_own_)) ||
-                FAILED(D3DCompile(src_held,sizeof src_held-1,nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code_held,nullptr)) ||
+                FAILED(::d2vr::shader_cache::d3d_compile(src_held,sizeof src_held-1,nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code_held,nullptr)) ||
                 FAILED(device->CreatePixelShader(code_held->GetBufferPointer(),code_held->GetBufferSize(),nullptr,&ps_held_)) ||
                 FAILED(device->CreateDepthStencilState(&ds,&equal_)) || FAILED(device->CreateBlendState(&bs,&blend_));
             if(!make_failed_) { // v1190: the rig target's shaders and nearest-wins depth state
                 static const char src_tr[]="float2 main(float4 p:SV_Position):SV_Target{return float2(p.z,255);}";
                 static const char src_th[]="float2 main(float4 p:SV_Position):SV_Target{return float2(p.z,253);}";
                 Microsoft::WRL::ComPtr<ID3DBlob> a,b;D3D11_DEPTH_STENCIL_DESC nd{};nd.DepthEnable=TRUE;nd.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ALL;nd.DepthFunc=D3D11_COMPARISON_GREATER;
-                make_failed_=FAILED(D3DCompile(src_tr,sizeof src_tr-1,nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&a,nullptr)) ||
+                make_failed_=FAILED(::d2vr::shader_cache::d3d_compile(src_tr,sizeof src_tr-1,nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&a,nullptr)) ||
                     FAILED(device->CreatePixelShader(a->GetBufferPointer(),a->GetBufferSize(),nullptr,&ps_target_rig_)) ||
-                    FAILED(D3DCompile(src_th,sizeof src_th-1,nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&b,nullptr)) ||
+                    FAILED(::d2vr::shader_cache::d3d_compile(src_th,sizeof src_th-1,nullptr,nullptr,nullptr,"main","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&b,nullptr)) ||
                     FAILED(device->CreatePixelShader(b->GetBufferPointer(),b->GetBufferSize(),nullptr,&ps_target_held_)) ||
                     FAILED(device->CreateDepthStencilState(&nd,&nearest_));
             }

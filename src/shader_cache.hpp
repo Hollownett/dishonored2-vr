@@ -54,7 +54,13 @@ inline HRESULT compile(const std::string& source,const char* name,const char* en
         }
     } catch(...) {file.clear();}
     ++misses();
+    LARGE_INTEGER f0{},t0{},t1{};QueryPerformanceFrequency(&f0);QueryPerformanceCounter(&t0);
     const HRESULT result=D3DCompile(source.data(),source.size(),name,nullptr,nullptr,entry,profile,flags,0,out,errors);
+    QueryPerformanceCounter(&t1);
+    if(!dir().empty()) try {  // v1740: cold-compile time log (name entry ms) next to the cache, for the 20 ms main-thread-hitch audit
+        std::ofstream log(std::filesystem::path(dir())/L"compile-times.log",std::ios::app);
+        log<<(name?name:"")<<' '<<entry<<' '<<profile<<' '<<1000.0*double(t1.QuadPart-t0.QuadPart)/double(f0.QuadPart)<<" ms\n";
+    } catch(...) {}
     if(SUCCEEDED(result) && *out && !file.empty()) try {
         std::error_code ec;std::filesystem::create_directories(file.parent_path(),ec);
         auto temporary=file;temporary+=L".tmp"+std::to_wstring(GetCurrentThreadId());
@@ -67,5 +73,11 @@ inline HRESULT compile(const std::string& source,const char* name,const char* en
         if(!written || ec) std::filesystem::remove(temporary,ec);
     } catch(...) {}
     return result;
+}
+// Drop-in D3DCompile (v1740): disk-cached; defines/includes/flags2 fall through to the real D3DCompile (the key ignores them).
+inline HRESULT d3d_compile(const void* source,SIZE_T size,const char* name,const D3D_SHADER_MACRO* defines,ID3DInclude* include,const char* entry,
+                           const char* profile,UINT flags,UINT flags2,ID3DBlob** out,ID3DBlob** errors) noexcept {
+    if(defines || include || flags2 || !source) return D3DCompile(source,size,name,defines,include,entry,profile,flags,flags2,out,errors);
+    try {return compile(std::string(static_cast<const char*>(source),size),name?name:"",entry,profile,flags,out,errors);} catch(...) {return E_FAIL;}
 }
 } // namespace d2vr::shader_cache

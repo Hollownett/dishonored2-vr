@@ -1,4 +1,5 @@
 #pragma once
+#include "shader_cache.hpp"
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -797,7 +798,7 @@ public:
             static const char src[]="Texture2D<float> d:register(t0);RWTexture2D<float> o:register(u0);RWTexture2D<float> r:register(u1);"
                 "[numthreads(8,8,1)] void main(uint3 i:SV_DispatchThreadID){float z=d.Load(int3(i.xy,0));o[i.xy]=z;r[i.xy]=z>0.02?0.9:0;}"; // ponytail: 0.02 (was 0.06) also covers the full-body avatar beyond arm reach; nearest world <0.01. Unmeasured, tune in-headset.
             ID3DBlob* code{};
-            if(FAILED(D3DCompile(src,sizeof src-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr))) {++create_failures;enabled=false;return;}
+            if(FAILED(::d2vr::shader_cache::d3d_compile(src,sizeof src-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr))) {++create_failures;enabled=false;return;}
             ID3D11ComputeShader* cs{};
             const bool ok=SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&cs));
             code->Release();
@@ -872,7 +873,7 @@ public:
                     if(!rig_copy_.p) { // v1163: the rig mask copy/compare (rig_mask.hpp)
                         ID3DBlob* code{};ID3D11ComputeShader* cs{};
                         const D3D_SHADER_MACRO key_debug[2]{{"D2VR_KEY_DEBUG","1"},{nullptr,nullptr}};   // v1327 diagnostics (RigMask::key_debug)
-                        if(SUCCEEDED(D3DCompile(rig_mask_copy_source,sizeof rig_mask_copy_source-1,nullptr,RigMask::key_debug.load(std::memory_order_relaxed)?key_debug:nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr))) {
+                        if(SUCCEEDED(::d2vr::shader_cache::d3d_compile(rig_mask_copy_source,sizeof rig_mask_copy_source-1,nullptr,RigMask::key_debug.load(std::memory_order_relaxed)?key_debug:nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr))) {
                             if(SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&cs))) rig_copy_.adopt(cs);
                             code->Release();
                         }

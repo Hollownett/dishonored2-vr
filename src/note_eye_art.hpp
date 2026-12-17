@@ -1,4 +1,5 @@
 #pragma once
+#include "shader_cache.hpp"
 #include "native_eye_art.hpp"
 #include "note_reading.hpp"
 #include <vector>
@@ -73,14 +74,14 @@ float4 PSRing(V v):SV_TARGET{return Ring(v);}
 float4 PSRingSrgb(V v):SV_TARGET{const float4 c=Ring(v);return float4(Lin(c.rgb),c.a);}
 )HLSL";
         Ptr<ID3DBlob> vs,ps,errors;
-        checked(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors));
-        checked(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors));
+        checked(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors));
+        checked(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors));
         checked(device_->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&vs_));
         checked(device_->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&ps_));
         try { // the ring is optional: shaders that fail to build leave the note page as it was, and a ring draw then throws (the wheel falls back to its quad)
             for(const bool srgb:{false,true}) {
                 Ptr<ID3DBlob> ring,ring_errors;
-                checked(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,srgb?"PSRingSrgb":"PSRing","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ring,&ring_errors));
+                checked(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,srgb?"PSRingSrgb":"PSRing","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ring,&ring_errors));
                 checked(device_->CreatePixelShader(ring->GetBufferPointer(),ring->GetBufferSize(),nullptr,srgb?&ps_ring_srgb_:&ps_ring_));
             }
         } catch(const std::runtime_error&) {ps_ring_.Reset();ps_ring_srgb_.Reset();}

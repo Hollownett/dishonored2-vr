@@ -5,6 +5,7 @@
 // outside). The left eye is untouched. The narrowed render maps one to one onto the scope: the output at tangent t shows the scene
 // direction t/m, which the narrowed image holds at the very texel the unzoomed image holds direction t, so the mask needs no resample.
 // Pure parts (narrowing, scope size, rim, axis, entry/exit state) are checked by tests/spyglass_scope_check.cpp.
+#include "shader_cache.hpp"
 #include "context_state.hpp"
 #include "spyglass_lens_art.hpp"
 #include <openxr/openxr.h>
@@ -99,9 +100,9 @@ float4 PSArt(V v):SV_TARGET{
     clip(float4(u.x,1-u.x,u.y,1-u.y));return c;}
 )HLSL";
         Ptr<ID3DBlob> vs,ps,errors;
-        checked(D3DCompile(source,sizeof(source)-1,"D2VR spyglass scope",nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors),"vertex shader compile");
-        checked(D3DCompile(source,sizeof(source)-1,"D2VR spyglass scope",nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors),"pixel shader compile");
-        Ptr<ID3DBlob> art_ps;checked(D3DCompile(source,sizeof(source)-1,"D2VR spyglass scope",nullptr,nullptr,"PSArt","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&art_ps,&errors),"art pixel shader compile");
+        checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,"D2VR spyglass scope",nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors),"vertex shader compile");
+        checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,"D2VR spyglass scope",nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors),"pixel shader compile");
+        Ptr<ID3DBlob> art_ps;checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,"D2VR spyglass scope",nullptr,nullptr,"PSArt","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&art_ps,&errors),"art pixel shader compile");
         checked(device_->CreatePixelShader(art_ps->GetBufferPointer(),art_ps->GetBufferSize(),nullptr,&art_ps_),"art pixel shader");
         D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.MaxLOD=D3D11_FLOAT32_MAX;sd.ComparisonFunc=D3D11_COMPARISON_NEVER;
         checked(device_->CreateSamplerState(&sd,&sampler_),"sampler");

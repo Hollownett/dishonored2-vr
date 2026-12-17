@@ -15,6 +15,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "shader_cache.hpp"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -98,7 +99,7 @@ public:
         if(vs_) return true;
         static const char source[]="float4 main(float2 p:POSITION):SV_Position{return float4(p,1,1);}";
         Microsoft::WRL::ComPtr<ID3DBlob> code,errors;
-        if(FAILED(D3DCompile(source,sizeof source-1,"visibility_stamp",nullptr,nullptr,"main","vs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors))) return false;
+        if(FAILED(::d2vr::shader_cache::d3d_compile(source,sizeof source-1,"visibility_stamp",nullptr,nullptr,"main","vs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors))) return false;
         Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;Microsoft::WRL::ComPtr<ID3D11InputLayout> layout;
         const D3D11_INPUT_ELEMENT_DESC element{"POSITION",0,DXGI_FORMAT_R32G32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0};
         if(FAILED(device->CreateVertexShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&vs)) ||

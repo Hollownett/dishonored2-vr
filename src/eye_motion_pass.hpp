@@ -12,6 +12,7 @@
 // matches the previous snapshot is uv - mv - step, step = (prev.jitter.x - cur.jitter.x, cur.jitter.y - prev.jitter.y)
 // (TaaMvDejitter::step on the receipt's jitters).
 // The matrices are combined on the CPU in double and made relative to the current camera, so the shader never sees world coordinates.
+#include "shader_cache.hpp"
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -136,7 +137,7 @@ public:
         if(cs_) return true;
         if(!device) return false;
         Microsoft::WRL::ComPtr<ID3DBlob> code;
-        if(FAILED(D3DCompile(shader_source,sizeof shader_source-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)) ||
+        if(FAILED(::d2vr::shader_cache::d3d_compile(shader_source,sizeof shader_source-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)) ||
            FAILED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&cs_))) {cs_.Reset();return false;}
         D3D11_BUFFER_DESC d{};d.ByteWidth=sizeof(EyeMotionConstants);d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         if(FAILED(device->CreateBuffer(&d,nullptr,&cb_))) {cs_.Reset();return false;}

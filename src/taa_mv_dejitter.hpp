@@ -1,4 +1,5 @@
 #pragma once
+#include "shader_cache.hpp"
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -48,7 +49,7 @@ public:
         ready_w_=ready_h_=0;
         if(!cs_) {
             Ptr<ID3DBlob> code;
-            if(FAILED(D3DCompile(shader_source,sizeof shader_source-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)) ||
+            if(FAILED(::d2vr::shader_cache::d3d_compile(shader_source,sizeof shader_source-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)) ||
                FAILED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&cs_))) {++failures;enabled=false;return;}
             D3D11_BUFFER_DESC bd{};bd.ByteWidth=16;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
             if(FAILED(device->CreateBuffer(&bd,nullptr,&cb_))) {++failures;enabled=false;cs_.Reset();return;}

@@ -1,4 +1,5 @@
 #pragma once
+#include "shader_cache.hpp"
 #include "native_eye_art.hpp"
 #include "note_hand_mesh.hpp"
 #include <memory>
@@ -41,8 +42,8 @@ V VS(float4 p:POSITION,float2 uv:TEXCOORD0){V v;v.p=p;v.uv=uv;return v;}
 float4 PS(V v):SV_TARGET{return float4(art.Sample(linearClamp,v.uv).rgb,1);}
 )HLSL";
         Ptr<ID3DBlob> vs,ps,errors;
-        checked(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors));
-        checked(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors));
+        checked(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors));
+        checked(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors));
         checked(device_->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&vs_));
         checked(device_->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&ps_));
         const D3D11_INPUT_ELEMENT_DESC elements[]={{"POSITION",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},

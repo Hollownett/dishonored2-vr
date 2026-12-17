@@ -1,4 +1,5 @@
 #pragma once
+#include "shader_cache.hpp"
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -87,7 +88,7 @@ groupshared uint x0,y0,x1,y1;
  }
 })";
         Ptr<ID3DBlob> code;
-        if(FAILED(D3DCompile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)))return false;
+        if(FAILED(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,nullptr)))return false;
         Ptr<ID3D11ComputeShader> shader;
         if(FAILED(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader)))return false;
         context_=immediate;device_=device;shader_=shader;owner_thread_=verified_owner_thread;return true;

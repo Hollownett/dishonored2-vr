@@ -1,4 +1,5 @@
 #pragma once
+#include "shader_cache.hpp"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -37,7 +38,7 @@ class EyeAntialiasing {
     }
     static Ptr<ID3DBlob> compile(const std::string& source,const char* entry,const char* profile) {
         Ptr<ID3DBlob> binary,errors;
-        const auto result=D3DCompile(source.data(),source.size(),"D2VR SMAA",nullptr,nullptr,entry,profile,
+        const auto result=::d2vr::shader_cache::d3d_compile(source.data(),source.size(),"D2VR SMAA",nullptr,nullptr,entry,profile,
             D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&binary,&errors);
         if(FAILED(result)) throw std::runtime_error(std::string("SMAA shader ")+entry+": "+
             (errors?std::string(static_cast<const char*>(errors->GetBufferPointer()),errors->GetBufferSize()):"compile failed"));
