@@ -20850,11 +20850,8 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                     grip_use_was=interaction.interact;
                                     const bool cranking=interaction.interact && use_now-grip_use_since>=200 && [&]{auto reader=&read_self;return d2vr::native_cranking(reader,image_base,native_takedowns.machine(reader));}();
                                     if(cranking) ++crank_hold_frames;
-                                    {   // hand-driven valves: the grip hand turns the wheel (CrankHand); idle frames pause the timeline in the Up-update detour
-                                        auto reader=&read_self;const unsigned crank_h=right_grip_interact?1u:0u;d2vr::WorldTrackedPose ch{};
-                                        if(cranking) {std::lock_guard<std::mutex> l(hand_state_mutex);ch=hand_raw_world[crank_h];}
-                                        d2vr::NativeCrankHold::frame(reader,image_base,native_takedowns.machine(reader),cranking,ch.position,ch.basis,cranking?render_player_root().value_or(ch.position):ch.position);
-                                    }
+                                    // Valves stay the game's native held-Use interaction: grip down holds Use while CRANK is active and the
+                                    // game's own Up update turns the wheel for the full travel. Do not gate that update on hand motion.
                                     // v963 (user: "I hold the grip at a keyhole and the game drops the peek"): a door is the one Use
                                     // target whose held Use is a peek. Latch it on the first gripped frame at a door and keep Use down
                                     // until that grip is released, even if the native interaction target changes mid-peek. Every other
@@ -23276,10 +23273,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
         // v1528 (Fable 5.2 design): the Placeable's acquisition answers a pending throw with its landing (build/no-mine-sensor-override: the v1526 path)
         d2vr::MineSensorOverride::enabled.store(!fs::exists(root/L"build"/L"no-mine-sensor-override"));
         if(d2vr::MineSensorOverride::enabled.load()) d2vr::MineSensorOverride::install(image_base,d2vr::game_traits::placeable_acquire_rva);
-        // Hand-driven valves (build/no-crank-hand: the plain held-Use wheel; build/crank-rate: game seconds of wheel per radian of hand turn, default 0.35)
-        d2vr::NativeCrankHold::enabled.store(!fs::exists(root/L"build"/L"no-crank-hand"));
-        {std::ifstream knob(root/L"build"/L"crank-rate");double k{};if(knob>>k && k>=.05 && k<=5.) d2vr::NativeCrankHold::hand.seconds_per_rad=k;}
-        if(d2vr::NativeCrankHold::enabled.load()) d2vr::NativeCrankHold::install(image_base);
+        // Valves are the native held-Use interaction (hold grip -> Use held -> the game turns the wheel to full travel).
+        // The experimental hand-motion pause detour (v1669) is not installed: it could stop a valve part-way.
+        d2vr::NativeCrankHold::enabled.store(false);
         // Live grab of a living guard (live-grab-design.md): build/no-live-pose = hook not installed (today's read-only hold); build/live-pose-head-test = M1 dev probe
         // (joint 12 of the nearest guard tilts toward the hand, the engine's own records go to live-pose-records.csv); build/live-pose-asker-10 = the 0x10 fallback mask.
         d2vr::NativeLivePose::enabled.store(!fs::exists(root/L"build"/L"no-live-pose") && !fs::exists(root/L"build"/L"no-npc-limb-follow"));   // v1655: no-npc-limb-follow = the same kill switch

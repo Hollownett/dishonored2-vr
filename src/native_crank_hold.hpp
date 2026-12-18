@@ -21,7 +21,9 @@
 namespace d2vr {
 class NativeCrankHold {
 public:
-    inline static std::atomic<bool> enabled{true};   // build/no-crank-hand
+    // EXPERIMENTAL, OFF: the hand-driven gate paused the game's crankable update and stopped valves before full travel.
+    // A valve is the native held-Use interaction: while CRANK is active the grip keeps Use held and the game turns it.
+    inline static std::atomic<bool> enabled{false};
     inline static CrankHand hand;
     inline static std::atomic<std::uint64_t> pauses{},detour_fail{},resumes{};
     static bool installed() noexcept {return target_!=nullptr;}
