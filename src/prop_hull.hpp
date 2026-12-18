@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -303,7 +304,22 @@ template<class Read> std::optional<CompoundRead> compound_children(Read& read,st
 template<class Read> const PropShape* prop_hull(Read& read,std::uintptr_t base,std::uintptr_t record) noexcept {
     try {
         struct Entry {std::uintptr_t vtable{};std::uint32_t head{};std::array<std::uint64_t,3> sig{};const PropShape* hull{};};
+        // A body gets a new Havok shape pointer for every instance of a model, and the game can replace a body's shape during an
+        // interaction. Building the planes and grip slabs is the expensive part (the mesh-backed hulls are hundreds of vertices): the
+        // shape-pointer cache only spared repeated reads of the SAME object. Reuse the built shape for the same hull and radius too,
+        // so the second bottle, plate or door handle does not run the hull build again. Mesh-backed entries use radius 0 because
+        // prop_shape_db supplies their render mesh and the Havok radius is not part of that build.
+        struct GeometryKey {
+            std::uint64_t hull{};std::uint32_t radius{};
+            bool operator==(const GeometryKey& other) const noexcept {return hull==other.hull && radius==other.radius;}
+        };
+        struct GeometryHash {
+            std::size_t operator()(const GeometryKey& key) const noexcept {
+                return static_cast<std::size_t>(key.hull^(static_cast<std::uint64_t>(key.radius)*0x9e3779b97f4a7c15ull));
+            }
+        };
         static std::mutex mutex;static std::unordered_map<std::uintptr_t,Entry> cache;static std::deque<PropShape> store;
+        static std::unordered_map<GeometryKey,const PropShape*,GeometryHash> built;
         const auto shape=rig::value<std::uintptr_t>(read,record+0x60);if(!shape || !rig::pointer(*shape)) {++prop_hull_stats.bad;return nullptr;}
         const auto vtable=rig::value<std::uintptr_t>(read,*shape);const auto head=rig::value<std::uint32_t>(read,*shape+0x20),rel=rig::value<std::uint32_t>(read,*shape+0x40);
         const auto dispatch=rig::value<unsigned char>(read,*shape+0x24);const auto r=rig::value<float>(read,*shape+0x28);
@@ -330,9 +346,12 @@ template<class Read> const PropShape* prop_hull(Read& read,std::uintptr_t base,s
         if(compound) {parts=compound_children(read,*shape);if(!parts) {++prop_hull_stats.bad;return nullptr;}v=parts->vertices;radius=parts->radius;key=compound_key(parts->keys);}
         else {auto got=convex_vertices(read,*shape,radius);if(!got) {++prop_hull_stats.bad;return nullptr;}v=std::move(*got);key=hull_key(v);}
         const auto found=prop_shape_db().find(key);
+        std::uint32_t radius_bits{};if(found==prop_shape_db().end()) std::memcpy(&radius_bits,&radius,sizeof radius_bits);
+        const GeometryKey geometry{key,radius_bits};
+        if(const auto reused=built.find(geometry);reused!=built.end()) {e.hull=reused->second;return e.hull;}
         auto hull=found!=prop_shape_db().end()?build_prop_shape(found->second,0,true):build_prop_shape(v,radius,false);if(!hull) {++prop_hull_stats.bad;return nullptr;}
         if(found==prop_shape_db().end()) hull->source_vertices=static_cast<std::uint32_t>(compound?parts->vertices.size():hull_unpadded(v).size());
-        store.push_back(std::move(*hull));e.hull=&store.back();++prop_hull_stats.built;prop_hull_stats.meshes+=e.hull->mesh;prop_hull_stats.compounds+=compound;
+        store.push_back(std::move(*hull));e.hull=&store.back();built.emplace(geometry,e.hull);++prop_hull_stats.built;prop_hull_stats.meshes+=e.hull->mesh;prop_hull_stats.compounds+=compound;
         if(!prop_hull_dump.empty()) {   // v1082: 9 significant digits, so the lab's key of a dumped hull is the live one (v1080's 5 decimals were not)
             std::ofstream out(prop_hull_dump,std::ios::app);char line[220];
             std::snprintf(line,sizeof line,"{\"vtable\":\"0x%llx\",\"type\":%u,\"mesh\":%u,\"grip\":\"%s\",\"key\":\"0x%016llx\",\"radius\":%.9g,\"vertices\":[",static_cast<unsigned long long>(*vtable-base),

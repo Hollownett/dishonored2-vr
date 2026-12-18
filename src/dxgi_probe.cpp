@@ -18343,7 +18343,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                 const bool play=gameplay && game_xr->state==XR_SESSION_STATE_FOCUSED && game_xr->controller_input.active && !game_xr->settings_open();
                                 wchar_t exe[MAX_PATH]{};static const auto game_dir=(GetModuleFileNameW(nullptr,exe,MAX_PATH),std::filesystem::path(exe).parent_path());
                                 static bool psvr2_log_set=false;if(!psvr2_log_set) {psvr2_log_set=true;d2vr::psvr2::runtime().log_to(output_directory.always()/L"psvr2.log");
-                                    afw_log_path=output_directory.always()/L"afw.log";d2vr::afw::runtime().log_to(&afw_log_line);}
+                                    afw_log_path=d2vr::diag::on()?output_directory.always()/L"afw.log":std::filesystem::path{};d2vr::afw::runtime().log_to(&afw_log_line);}
                                 d2vr::psvr2::runtime().update(game_xr->xr_runtime_name,game_xr->xr_system_name,play,items,
                                     {game_xr->controller_input.left_trigger,game_xr->controller_input.right_trigger},game_dir);
                             }

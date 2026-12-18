@@ -1936,7 +1936,7 @@ public:
          coupling_on_=hand_body_knob_enabled(std::filesystem::exists(root/L"build"/L"hand-body",ec),std::filesystem::exists(root/L"build"/L"no-hand-body",ec));
          if(collar_grab_) {std::ofstream note(loss_file_,std::ios::app);note<<"knob build/collar-grab present: chest/neck hold targets enabled (full fist only)\n";}
          // Corpse hold knobs and the tuning file, read once here so the shipped configuration is the one that was tested (valid file or the defaults).
-         prop_hull_dump=root/L"artifacts"/L"prop-hulls.jsonl"; // v1080: every new prop hull (its Havok vertices), for the lab
+         prop_hull_dump=logging?root/L"artifacts"/L"prop-hulls.jsonl":std::filesystem::path{}; // v1080: every new prop hull (its Havok vertices), for the lab; diagnostics only
          {const auto n=load_prop_shape_db(root/L"prop-shapes.bin");std::ofstream note(loss_file_,std::ios::app);   // v1080: the props' render meshes (launcher/PropShapes.cs)
           note<<"prop shapes: "<<n<<" render-mesh entries"<<(n?"":" (no prop-shapes.bin: grips use the Havok hull or the render box)")<<"\n";}
          const auto knobs=corpse_knobs_from(root);const auto& kill=knobs.kill;const auto& loaded=knobs.loaded;

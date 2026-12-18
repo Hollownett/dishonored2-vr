@@ -4,6 +4,11 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <vector>
 using d2vr::Vec3;
 namespace r=d2vr::rig;
 static bool near(double a,double b,double t=1e-6) {return std::abs(a-b)<=t;}
@@ -68,6 +73,43 @@ int main() {
     {const auto bk=d2vr::build_prop_shape(box,0,true);assert(bk && bk->grip.kind==d2vr::GripKind::flat);}   // the 20 x 10 x 4 cm box above
     {std::vector<Vec3> skull;for(double a=0;a<6.283;a+=.3) for(double e=-1.4;e<=1.4;e+=.3) skull.push_back({.09*std::cos(a)*std::cos(e),.075*std::sin(a)*std::cos(e),.1*std::sin(e)});
      const auto sk=d2vr::build_prop_shape(skull,0,true);assert(sk && sk->grip.kind==d2vr::GripKind::ball);}
+    // v1781 prop-hull cache and diagnostics gate. A new Havok shape pointer for a model instance is not new geometry: the built
+    // hull is reused by its geometry key instead of rerunning the O(n^3) plane and slab build, and an identical instance adds no
+    // duplicate line to prop-hulls.jsonl. The lab dump is written only when prop_hull_dump is enabled (diagnostics on).
+    {
+        struct Memory {
+            std::vector<unsigned char> bytes;
+            bool read(std::uintptr_t address,void* data,std::size_t size) const {
+                if(address<0x10000000u || address-0x10000000u+size>bytes.size()) return false;
+                std::memcpy(data,bytes.data()+(address-0x10000000u),size);return true;
+            }
+            void put(std::uintptr_t address,const void* data,std::size_t size) {
+                std::memcpy(bytes.data()+(address-0x10000000u),data,size);
+            }
+        } memory;
+        memory.bytes.assign(0x20000,0);
+        auto shape=[&](std::uintptr_t at,const std::vector<Vec3>& vertices,float radius) {
+            const std::uintptr_t vtable=0x10003000u+at;std::uint32_t head=1u<<16,rel=(16u<<16)|static_cast<std::uint32_t>(vertices.size());
+            memory.put(at,&vtable,sizeof vtable);memory.put(at+0x20,&head,sizeof head);const unsigned char dispatch=2;memory.put(at+0x24,&dispatch,sizeof dispatch);
+            memory.put(at+0x28,&radius,sizeof radius);memory.put(at+0x40,&rel,sizeof rel);
+            for(std::size_t i=0;i<vertices.size();++i) {const std::array<float,4> p{{static_cast<float>(vertices[i].x),static_cast<float>(vertices[i].y),static_cast<float>(vertices[i].z),0}};memory.put(at+0x50+i*16,p.data(),sizeof p);}
+        };
+        auto record=[&](std::uintptr_t at,std::uintptr_t shape_ptr) {memory.put(at+0x60,&shape_ptr,sizeof shape_ptr);};
+        const std::uintptr_t base=0x10000000u,s1=0x10001000u,s2=0x10001400u,s3=0x10001800u,r1=0x10002000u,r2=0x10002100u,r3=0x10002200u;
+        const std::vector<Vec3> hull{{-.05,0,0},{.05,0,0},{0,-.03,0},{0,.03,0},{0,0,-.02},{0,0,.02},{.05,.03,0},{- .05,-.03,0}};
+        shape(s1,hull,.01f);shape(s2,hull,.01f);shape(s3,hull,.02f);record(r1,s1);record(r2,s2);record(r3,s3);
+        auto reader=[&](std::uintptr_t address,void* data,std::size_t size) {return memory.read(address,data,size);};
+        const auto dump=std::filesystem::temp_directory_path()/L"d2vr-prop-hull-check.jsonl";std::error_code ec;std::filesystem::remove(dump,ec);
+        d2vr::prop_hull_dump=dump;
+        const auto before=d2vr::prop_hull_stats.built.load();
+        const auto* a=d2vr::prop_hull(reader,base,r1);assert(a && a->mesh==false && d2vr::prop_hull_stats.built.load()==before+1);
+        const auto* b_shape=d2vr::prop_hull(reader,base,r2);assert(b_shape==a && d2vr::prop_hull_stats.built.load()==before+1);  // new shape pointer, same geometry
+        const auto* again=d2vr::prop_hull(reader,base,r1);assert(again==a && d2vr::prop_hull_stats.built.load()==before+1); // same shape pointer
+        const auto* wider=d2vr::prop_hull(reader,base,r3);assert(wider && wider!=a && d2vr::prop_hull_stats.built.load()==before+2); // radius is part of the key
+        {std::ifstream lines(dump);const auto bytes=std::string(std::istreambuf_iterator<char>(lines),std::istreambuf_iterator<char>());
+         assert(std::count(bytes.begin(),bytes.end(),'\n')==2);}
+        d2vr::prop_hull_dump.clear();std::filesystem::remove(dump,ec);
+    }
     std::puts("prop_hull_check: ok");
     return 0;
 }
