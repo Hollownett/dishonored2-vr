@@ -769,7 +769,7 @@ static std::optional<std::array<float,2>> crosshair_eye_shift(unsigned eye_draw_
     const auto stage=[&](const CrosshairEyeNdc& v) {return d2vr::crosshair_fitted_stage_position(std::clamp(v.x,-1.f,1.f),std::clamp(v.y,-1.f,1.f),stage_x,size[0],size[1]);};
     return d2vr::crosshair_eye_shift_px(stage(other),stage(placed),root_s);
 }
-static std::array<d2vr::AimSmoother,2> voltaic_copy_smoother{};static bool voltaic_copy_raw_aim=false;   // v145821: the forearm Voltaic copies' own aim filters (build/voltaic-copy-raw-aim = none)
+static std::array<d2vr::AimSmoother,2> voltaic_copy_smoother;static bool voltaic_copy_raw_aim=false;   // v145821: the forearm Voltaic copies' own aim filters (build/voltaic-copy-raw-aim = none)
 static d2vr::AimSmoother aim_smoother;static bool aim_smoothing_enabled=true; // plan H2: build/no-aim-smoothing; build/aim-smoothing "min_cutoff beta d_cutoff". Render thread only (prepare_head_view), once per displayed frame, shared by the gameplay aim and the crosshair
 // v722: cutscene frames held without a cutscene view, and their cuts
 static std::array<double,2> anchor_flight_xy{};static bool anchor_flight_on{};   // 2026-11-27 the Foresight flight's x/y, this frame (render thread)
@@ -5173,7 +5173,7 @@ static std::atomic<unsigned> hip_side{0};static bool left_hip_only=false;
 static unsigned active_hip_side() noexcept;   // below left_gun_model
 static bool copy_hip_park=true;static std::atomic<UINT64> copy_parks{};   // 2026-11-27 build/no-copy-hip-park
 static bool hip_keep_on_choice=true;static std::atomic<UINT64> hip_kept_parks{};   // v1516 build/no-hip-keep: the holstered engine gun stays on its hip as a copy
-static bool hint_root_follow=true;static std::atomic<UINT64> hint_root_shifts{};static std::atomic<float> hint_root_shift_max_mm{};   // v1516 build/legacy-hint-root: the hint pelvis on its upload root
+static bool hint_root_follow=true;static std::atomic<UINT64> hint_root_shifts{},hint_root_shift_rejected{};static std::atomic<float> hint_root_shift_max_mm{};   // v1516 build/legacy-hint-root: the hint pelvis on its upload root
 // 2026-11-28 walking check: the pelvis a frame's hint icons stood on against the pelvis that frame was DRAWN with (image_pelvis: the belt items'
 // and hip gun's draw placement), [0] standing, [1] walking (root moved > 5 mm since the last frame); misses: the frame's image was not found
 static std::array<std::atomic<UINT64>,2> hint_drawn_n{};static std::array<std::atomic<double>,2> hint_drawn_sum_mm{},hint_drawn_max_mm{};static std::atomic<UINT64> hint_drawn_misses{};
@@ -7671,8 +7671,14 @@ static d2vr::HolsterConfig holster_config{};static d2vr::HolsterRig holster_rig;
 // root = the body model's frame read in the Setup that took origin / anchor; the hints stand on the upload in THAT frame (one tick: the pelvis
 // against the anchor is then free of the walk). build legacy_hint_live = the frame read at the render's begin (v1532).
 struct HintStash {std::array<std::optional<d2vr::HolsterHint>,2> world{};d2vr::TrackedPose origin{};d2vr::WorldTrackedPose anchor{};d2vr::Vec3 head{};
-    std::optional<std::pair<d2vr::Vec3,d2vr::Vec3>> setup_pel;bool walking{},valid{};std::array<float,15> root{};bool root_ok{};};
+    std::optional<std::pair<d2vr::Vec3,d2vr::Vec3>> setup_pel;std::optional<std::array<d2vr::Vec3,3>> setup_chest;
+    UINT64 setup_tick{};bool walking{},valid{};std::array<float,15> root{};bool root_ok{};};
 static std::mutex hint_stash_m;static HintStash hint_stash;static bool hint_place_at_draw=true;static std::atomic<UINT64> hint_chest_rebuilt{};   // v1547: pocket hints rebuilt on the drawn chest
+// v1784: a Setup/publish whose drawn body moved away from the Setup's stored placement (walking root lag / bad solve), whose
+// mapping is older than a couple of frames, or whose real solve->upload root step is large is not drawn: the next good frame
+// places the icon correctly instead of a one-frame icon in front of the view.
+static std::atomic<UINT64> hint_setup_stale{},hint_unstable_dropped{},hint_root_real_n{};
+static std::atomic<float> hint_root_real_max_mm{};
 static bool hint_on_pelvis(const d2vr::HolsterHint& h) noexcept {using P=d2vr::HolsterPlace;return h.place==P::hip_left || h.place==P::hip_right || h.place==P::pouch_left || h.place==P::pouch_right;}
 static d2vr::Vec3 hint_place_centre(const d2vr::HolsterHint& h,const std::pair<d2vr::Vec3,d2vr::Vec3>& pel) noexcept {   // pel: pelvis + its level left axis
     using P=d2vr::HolsterPlace;
@@ -7684,28 +7690,49 @@ static d2vr::Vec3 hint_place_centre(const d2vr::HolsterHint& h,const std::pair<d
 static void publish_hints() noexcept {   // render thread, eye-0 begin, after begin_image(frames)
     if(!hint_place_at_draw || !game_xr) return;
     HintStash s;{std::lock_guard<std::mutex> l(hint_stash_m);if(!hint_stash.valid) return;s=hint_stash;hint_stash.valid=false;}
+    // The controls thread's place and the Setup's mapping are only valid for the frame they were taken in. A hitch/retry
+    // must not draw the old mapped icon in front of a moved view: clear it and let the next good frame place it.
+    if(s.setup_tick && GetTickCount64()-s.setup_tick>120) {hint_setup_stale.fetch_add(1,std::memory_order_relaxed);try {game_xr->holster_hints(std::array<std::optional<d2vr::HolsterHint>,2>{});} catch(...) {} return;}
     const auto drawn_live=drawn_body_pelvis(frames.load());   // v1521: the pelvis as the body is drawn (the upload in the live frame, or the image's)
     std::array<float,15> live{};const bool carry=!legacy_body_pelvis && body_upload_frame(live);
     // 2026-11-28: while the body is drawn from the upload, in the frame of the Setup whose mapping these hints carry (HintStash::root)
     std::optional<std::pair<d2vr::Vec3,d2vr::Vec3>> drawn_tick;
     if(carry && s.root_ok && !legacy_hint_live) try {drawn_tick=full_body.upload_pelvis_in(s.root);} catch(...) {}
+    double root_gap_mm{};
     if(drawn_tick) {
         hint_one_tick.fetch_add(1,std::memory_order_relaxed);
         const double mm=std::hypot(double(live[0])-s.root[0],std::hypot(double(live[1])-s.root[1],double(live[2])-s.root[2]))*1000;const unsigned k=s.walking?1u:0u;
-        if(std::isfinite(mm) && mm<1000) {hint_root_gap_n[k].fetch_add(1);hint_root_gap_sum_mm[k].store(hint_root_gap_sum_mm[k].load()+mm);if(mm>hint_root_gap_max_mm[k].load()) hint_root_gap_max_mm[k].store(mm);}
+        if(std::isfinite(mm) && mm<1000) {root_gap_mm=mm;hint_root_gap_n[k].fetch_add(1);hint_root_gap_sum_mm[k].store(hint_root_gap_sum_mm[k].load()+mm);if(mm>hint_root_gap_max_mm[k].load()) hint_root_gap_max_mm[k].store(mm);}
+    }
+    {   // the real solve->upload root step at this render (v1784 diagnostic; the old root-follow pair was always 0)
+        const auto bd=full_body.diagnostic();
+        if(bd.solve_to_upload_root_valid && std::isfinite(bd.solve_to_upload_root_gap_m)) {
+            const float mm=static_cast<float>(bd.solve_to_upload_root_gap_m*1000);
+            hint_root_real_n.fetch_add(1,std::memory_order_relaxed);
+            if(mm>hint_root_real_max_mm.load(std::memory_order_relaxed)) hint_root_real_max_mm.store(mm,std::memory_order_relaxed);
+        }
     }
     const auto& drawn=drawn_tick?drawn_tick:drawn_live;
     const auto& hint_frame=drawn_tick?s.root:live;   // the frame a hint off the pelvis is carried to
+    double setup_gap_mm{};
     if(drawn_live && s.setup_pel && (s.world[0] || s.world[1])) {   // the measure: how far the Setup's own placement stood from the pelvis drawn in the frame read now (as v1521 measured it)
         const double mm=d2vr::length(drawn_live->first-s.setup_pel->first)*1000;const unsigned k=s.walking?1u:0u;
-        if(std::isfinite(mm) && mm<1000) {hint_drawn_n[k].fetch_add(1);hint_drawn_sum_mm[k].store(hint_drawn_sum_mm[k].load()+mm);if(mm>hint_drawn_max_mm[k].load()) hint_drawn_max_mm[k].store(mm);}
+        if(std::isfinite(mm) && mm<1000) {setup_gap_mm=mm;hint_drawn_n[k].fetch_add(1);hint_drawn_sum_mm[k].store(hint_drawn_sum_mm[k].load()+mm);if(mm>hint_drawn_max_mm[k].load()) hint_drawn_max_mm[k].store(mm);}
+    }
+    // The hints were placed on the body the Setup saw; the body drawn now (and the mapping's root) must agree. A one-frame
+    // root/pelvis disagreement is exactly what can put a hip icon at the face; drop this frame and let the next one place it.
+    if((setup_gap_mm>150. || root_gap_mm>150.) && (s.world[0] || s.world[1])) {
+        hint_unstable_dropped.fetch_add(1,std::memory_order_relaxed);
+        try {game_xr->holster_hints(std::array<std::optional<d2vr::HolsterHint>,2>{});} catch(...) {}
+        return;
     }
     (drawn?hint_redrawn:hint_redraw_missed).fetch_add(1,std::memory_order_relaxed);
     const auto pel=drawn?drawn:s.setup_pel;
     // v1547 (user, D2 headset v1546: "the Heart icon on the chest still lags, the belt icons are fine"; Fable 5.2): the pocket is rebuilt on the
     // chest as the body is drawn (the upload in the same frame the pelvis hints use), as the hips are on the pelvis; the carried point is the fallback
     std::optional<std::array<d2vr::Vec3,3>> chest;
-    if(carry && !legacy_hint_live) try {chest=full_body.upload_chest_in(drawn_tick?s.root:live);} catch(...) {}
+    if(carry && !legacy_hint_live) try {chest=full_body.upload_chest_in(live); if(!chest && s.root_ok) chest=full_body.upload_chest_in(s.root);} catch(...) {}
+    if(!chest && s.setup_chest && setup_gap_mm<=150.) chest=s.setup_chest;
     try {
         auto hints=s.world;
         for(auto& h:hints) if(h) {
@@ -7838,7 +7865,10 @@ static void holster_frame_update(bool gameplay) {
      if(holster_body_tick) {const auto keep_head=holster_frames;holster_frames=holster_body_frames;holster_frames.head=keep_head.head;holster_frames.head_forward=keep_head.head_forward;
          holster_frames_tick=holster_body_tick;}}
     const bool frames_ok=gameplay && holster_frames_tick && now>=holster_frames_tick && now-holster_frames_tick<=250;
-    holster_frames.pelvis_valid=holster_frames.chest_valid=frames_ok;
+    // v1784: holster_body_frames carries the body as drawn (arm_collision_frame); keep its per-frame validity instead of assuming
+    // both frames came from the same solve. The pelvis and chest can arrive independently; a missing chest falls back to the head.
+    holster_frames.pelvis_valid=frames_ok && holster_frames.pelvis_valid;
+    holster_frames.chest_valid=frames_ok && holster_frames.chest_valid;
     if(frames_ok || holster_frames.head_valid) ++holster_valid_frames;
     holster_update_tick=now;
     const unsigned rh=slot1_arm_now()&1u,mh=sword_arm_now()&1u;
@@ -11746,11 +11776,33 @@ static void arm_collision_frame(d2vr::fullbody::Tracking& t,unsigned hands_mask,
     const auto diag=full_body.diagnostic();const auto root=render_player_root();
     {   const auto f=d2vr::rotated(t.eye.q,d2vr::Vec3{1,0,0});d2vr::Vec3 lf{f.x,f.y,0};const double l=d2vr::length(lf);
         if(l>1e-6 && d2vr::finite(t.eye.p)) {std::lock_guard<std::mutex> lock(hand_state_mutex);holster_head_pos=t.eye.p;holster_head_fwd=lf*(1/l);holster_head_tick=now_ms;}}
-    if(diag.body_valid && diag.output_age_seconds<.25 && d2vr::finite(diag.pelvis.p) && d2vr::finite(diag.chest.p)) {   // the body holsters' frames
-        d2vr::Vec3 f=diag.pelvis_forward;f.z=0;const double fl=d2vr::length(f);
-        if(fl>1e-6) {f=f*(1/fl);std::lock_guard<std::mutex> lock(hand_state_mutex);
-            holster_body_frames.pelvis=diag.pelvis.p;holster_body_frames.pelvis_forward=f;holster_body_frames.pelvis_left={-f.y,f.x,0};
-            holster_body_frames.chest=diag.chest.p;holster_body_frames.chest_forward=diag.chest_forward;holster_body_frames.chest_left=diag.chest_left;holster_body_tick=now_ms;}
+    {   // v1784: the holster controls frame is the body as DRAWN (the upload in the live frame, or the image), the same source
+        // publish_hints/Setup use. The solve-frame pelvis differed by a body-root step (360 mm on a walking frame in the v1783
+        // session), so the controls thread's place/hand-approach could fire for a hip the player was not seeing.
+        std::array<float,15> body_live{};const bool body_live_ok=body_upload_frame(body_live);
+        std::optional<std::pair<d2vr::Vec3,d2vr::Vec3>> drawn_pel;
+        if(body_live_ok) drawn_pel=full_body.upload_pelvis_in(body_live);
+        if(!drawn_pel) drawn_pel=drawn_body_pelvis(frames.load());
+        std::optional<std::array<d2vr::Vec3,3>> drawn_chest;
+        if(body_live_ok) drawn_chest=full_body.upload_chest_in(body_live);
+        const bool root_sane=diag.solve_to_upload_root_valid && d2vr::length(diag.solve_to_upload_root)<.25;
+        if(!drawn_pel && diag.body_valid && diag.output_age_seconds<.25 && root_sane && d2vr::finite(diag.pelvis.p) && d2vr::finite(diag.pelvis_left)) {
+            d2vr::Vec3 left=diag.pelvis_left;left.z=0;const double ll=d2vr::length(left);
+            if(ll>.5) drawn_pel=std::pair<d2vr::Vec3,d2vr::Vec3>{diag.pelvis.p+diag.solve_to_upload_root,left*(1/ll)};
+        }
+        if(!drawn_chest && diag.body_valid && diag.output_age_seconds<.25 && root_sane && d2vr::finite(diag.chest.p) && d2vr::finite(diag.chest_forward) && d2vr::finite(diag.chest_left))
+            drawn_chest=std::array<d2vr::Vec3,3>{diag.chest.p+diag.solve_to_upload_root,diag.chest_forward,diag.chest_left};
+        if(drawn_pel || drawn_chest) {
+            std::lock_guard<std::mutex> lock(hand_state_mutex);
+            holster_body_frames=d2vr::BodyFrames{};
+            if(drawn_pel) {
+                holster_body_frames.pelvis=drawn_pel->first;holster_body_frames.pelvis_left=drawn_pel->second;
+                holster_body_frames.pelvis_forward=d2vr::cross(drawn_pel->second,d2vr::Vec3{0,0,1});
+                holster_body_frames.pelvis_valid=true;
+            }
+            if(drawn_chest) {holster_body_frames.chest=(*drawn_chest)[0];holster_body_frames.chest_forward=(*drawn_chest)[1];holster_body_frames.chest_left=(*drawn_chest)[2];holster_body_frames.chest_valid=true;}
+            holster_body_tick=now_ms;
+        }
     }
     std::array<std::uintptr_t,3> held{};   // what either hand holds is never an arm obstacle (as the blade's BladeHit::held)
     if(physical_grab_requested) for(unsigned k=0;k<2;++k) if(const auto hh=native_grab.held(k)) held[k]=hh->entity;
@@ -12784,21 +12836,47 @@ void prepare_head_view(void* view) noexcept {
                     // DRAWN pelvis (this frame's image), not the controls thread's latched tick frame
                     // v1514 (user, headset v1513: "the icons still lag behind when I walk"): this runs at Setup entry for the NEXT frame, before its image
                     // exists, so image_pelvis(frames) fell back to the previous frame's pelvis every time, mapped with this Setup's anchor: one frame of
-                    // the walk behind. The pelvis of the solve this Setup uploads (the hip gun's own source) belongs to the same frame as the mapping.
+                    // the walk behind. v1784: place the hint on the pelvis the body is DRAWN with (the upload in the live frame, or the image), the same
+                    // source publish_hints and the controls thread now use; the solve frame and its upload root can differ by a body-root step.
                     std::optional<std::pair<d2vr::Vec3,d2vr::Vec3>> hint_pel;
-                    if(hip_fresh_now) hint_pel=std::pair<d2vr::Vec3,d2vr::Vec3>{hip_pelvis,hip_left};
-                    else {hint_pel=full_body.image_pelvis(frames.load());if(!hint_pel) hint_pel=full_body.image_pelvis(frames.load()-1);}
-                    // v1516 (user, headset v1515: "the icons still lag behind when walking"): that pelvis sits on the root its body was UPLOADED with; this
-                    // Setup's anchor (the camera, and the XR mapping below) rides the player's model frame as read now. Walking, the two roots differ by a
-                    // frame's step or more, which the mapping turned into a lag. The pelvis is moved by the root's motion since its upload.
-                    if(hip_fresh_now && hint_pel && hint_root_follow) if(const auto root_binding=arm_binding_cache.load()) {
-                        std::array<float,15> anchor_root{};
-                        if(const auto body_model=d2vr::rig::value<std::uintptr_t>(read_self,root_binding->arms[0].player+0xf0);
-                           body_model && d2vr::rig::pointer(*body_model) && read_self(*body_model+0x1860,anchor_root.data(),sizeof(anchor_root))) try {
-                            const auto step=d2vr::fullbody::frame_of(anchor_root).rigid.p-hip_drawn_root;
-                            if(d2vr::finite(step) && d2vr::length(step)<1.) {hint_pel->first=hint_pel->first+step;hint_root_shifts.fetch_add(1,std::memory_order_relaxed);
-                                const float mm=static_cast<float>(d2vr::length(step)*1000);if(mm>hint_root_shift_max_mm.load(std::memory_order_relaxed)) hint_root_shift_max_mm.store(mm,std::memory_order_relaxed);}
-                        } catch(...) {}
+                    std::optional<std::array<d2vr::Vec3,3>> hint_chest;
+                    std::array<float,15> hint_live{};const bool hint_live_ok=body_upload_frame(hint_live);
+                    const auto body_diag=full_body.diagnostic();
+                    const bool real_root_ok=body_diag.solve_to_upload_root_valid && d2vr::finite(body_diag.solve_to_upload_root);
+                    const auto real_root_step=real_root_ok?body_diag.solve_to_upload_root:d2vr::Vec3{};
+                    const double real_root_mm=real_root_ok?d2vr::length(real_root_step)*1000:0.;
+                    if(hint_root_follow) {
+                        // v1784: the hint stands on the pelvis the body is DRAWN with (the upload in the live frame, or the image),
+                        // the same source publish_hints uses. The old pair (anchor_root - hip_drawn_root) was two readings of the
+                        // same uploaded root and always 0: it never saw the real solve->upload step (360 mm on one walking frame in
+                        // the v1783 session). Using the drawn pelvis makes Setup and draw agree; the real step is now only a guard.
+                        if(hint_live_ok) hint_pel=full_body.upload_pelvis_in(hint_live);
+                        if(!hint_pel) hint_pel=drawn_body_pelvis(frames.load());
+                        if(!hint_pel) {hint_pel=full_body.image_pelvis(frames.load());if(!hint_pel) hint_pel=full_body.image_pelvis(frames.load()-1);}
+                        if(hint_live_ok) hint_chest=full_body.upload_chest_in(hint_live);
+                        if(!hint_pel && hip_fresh_now) {   // last resort: the solve frame, moved by the real root step only if it is sane
+                            if(real_root_ok && real_root_mm<250.) hint_pel=std::pair<d2vr::Vec3,d2vr::Vec3>{hip_pelvis+real_root_step,hip_left};
+                            else if(!real_root_ok) hint_pel=std::pair<d2vr::Vec3,d2vr::Vec3>{hip_pelvis,hip_left};
+                        }
+                        if(!hint_chest && hip_fresh_now && real_root_ok && real_root_mm<250.) {
+                            const auto& d=body_diag;
+                            if(d2vr::finite(d.chest.p) && d2vr::finite(d.chest_forward) && d2vr::finite(d.chest_left))
+                                hint_chest=std::array<d2vr::Vec3,3>{d.chest.p+real_root_step,d.chest_forward,d.chest_left};
+                        }
+                        if(real_root_ok) {
+                            if(real_root_mm<250.) {hint_root_shifts.fetch_add(1,std::memory_order_relaxed);
+                                if(real_root_mm>hint_root_shift_max_mm.load(std::memory_order_relaxed)) hint_root_shift_max_mm.store(static_cast<float>(real_root_mm),std::memory_order_relaxed);}
+                            else hint_root_shift_rejected.fetch_add(1,std::memory_order_relaxed);
+                        }
+                    } else {
+                        // build/legacy-hint-root: the old solve-frame placement (kept only for A/B against the old path)
+                        if(hip_fresh_now) hint_pel=std::pair<d2vr::Vec3,d2vr::Vec3>{hip_pelvis,hip_left};
+                        else {hint_pel=full_body.image_pelvis(frames.load());if(!hint_pel) hint_pel=full_body.image_pelvis(frames.load()-1);}
+                        if(hip_fresh_now && hint_pel && real_root_ok) {
+                            if(real_root_mm<250.) {hint_pel->first=hint_pel->first+real_root_step;hint_root_shifts.fetch_add(1,std::memory_order_relaxed);
+                                if(real_root_mm>hint_root_shift_max_mm.load(std::memory_order_relaxed)) hint_root_shift_max_mm.store(static_cast<float>(real_root_mm),std::memory_order_relaxed);}
+                            else hint_root_shift_rejected.fetch_add(1,std::memory_order_relaxed);
+                        }
                     }
                     // 2026-11-28: with the render's image solve, the hints are published at that render's begin on its drawn pelvis (publish_hints);
                     // this Setup only keeps them, with its mapping and its own pelvis (the fallback, and the measure of what the draw fixes)
@@ -12807,7 +12885,8 @@ void prepare_head_view(void* view) noexcept {
                     if(hints_at_draw) {std::lock_guard<std::mutex> l(hint_stash_m);
                         if(hint_stash.valid) {hints_here=true;hint_setup_fallbacks.fetch_add(1,std::memory_order_relaxed);}   // no render took the last ones: this Setup shows its own
                         hint_stash.world=hints;hint_stash.origin=head_origin;hint_stash.anchor=hands.head_anchor;hint_stash.head=hand_centre;
-                        hint_stash.setup_pel=hint_pel;hint_stash.walking=hint_walking;hint_stash.valid=true;
+                        hint_stash.setup_pel=hint_pel;hint_stash.setup_chest=hint_chest;hint_stash.setup_tick=GetTickCount64();
+                        hint_stash.walking=hint_walking;hint_stash.valid=true;
                         // 2026-11-28: the body model's frame as this Setup reads it, with this Setup's mapping (publish_hints: hints from one tick)
                         const std::uintptr_t stash_model=image_skin_slots[2].model.load(std::memory_order_relaxed);
                         hint_stash.root_ok=stash_model && read_self(stash_model+0x1860,hint_stash.root.data(),sizeof hint_stash.root);}
@@ -12818,6 +12897,10 @@ void prepare_head_view(void* view) noexcept {
                             const auto hleft=hint_pel->second,hfwd=d2vr::cross(hleft,hup);
                             const double sgn=h->place==P::hip_right || h->place==P::pouch_right?-1.:1.;
                             h->centre=hint_pel->first+hfwd*off.x+hleft*(sgn*off.y)+hup*off.z;
+                        }
+                        else if(hint_chest && h->place==P::heart_pocket) {
+                            const auto& off=holster_config.places[static_cast<std::size_t>(h->place)].offset;const d2vr::Vec3 hup{0,0,1};
+                            h->centre=(*hint_chest)[0]+(*hint_chest)[1]*off.x+(*hint_chest)[2]*off.y+hup*off.z;
                         }
                         if(const auto xr=d2vr::world_to_xr_controller(h->centre,head_origin,hands.head_anchor,1.0,hand_centre,head_origin.position)) h->centre=*xr;else h.reset();}
                     if(hints_here) game_xr->holster_hints(hints);
@@ -18776,7 +18859,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                      << ",\"native_arm_reach_clamps\":[" << arm_pose_clamps[0].load() << ',' << arm_pose_clamps[1].load() << ']'
                                      << ",\"native_controller_reads\":" << controller_bridge.reads()
                                      << ",\"native_virtual_controller_reads\":" << controller_bridge.virtual_reads()
-                                     << ",\"native_nonzero_controller_reads\":" << controller_bridge.nonzero_reads() << ",\"native_lb_reads\":" << controller_bridge.lb_reads() << ",\"pad_stale_releases\":" << controller_bridge.stale_releases() << ",\"wheel_logic_seq\":[" << [&]{std::string o;const unsigned n=std::min<unsigned>(wheel_logic_n,24);for(unsigned i=0;i<n;++i){if(i)o+=',';o+=std::to_string(wheel_logic_seq[(wheel_logic_n-n+i)%24]);}return o;}() << "]" << ",\"wheel_frames\":" << wheel_frames << ",\"logic_mask\":" << published_logic.load() << ",\"published_move\":[" << published_move_x.load() << ',' << published_move_y.load() << ']' << ",\"hint_layers\":" << (game_xr?game_xr->hint_layers:0) << ',' << overlay_status_json() << ",\"layer_pose_repaired\":[" << (game_xr?game_xr->layer_pose_repaired[0]:0) << ',' << (game_xr?game_xr->layer_pose_repaired[1]:0) << ',' << (game_xr?game_xr->layer_pose_repaired[2]:0) << "],\"layer_pose_dropped\":[" << (game_xr?game_xr->layer_pose_dropped[0]:0) << ',' << (game_xr?game_xr->layer_pose_dropped[1]:0) << ',' << (game_xr?game_xr->layer_pose_dropped[2]:0) << "],\"layer_pose_no_submit\":" << (game_xr?game_xr->layer_pose_no_submit:0) << ",\"subrect_layers\":" << (game_xr?game_xr->subrect_layers:0) << ",\"swapchain_creates_in_frame\":" << (game_xr?game_xr->swapchain_creates_in_frame:0) << ",\"end_frame_rejections\":" << (game_xr?game_xr->end_frame_rejections:0) << ",\"frame_hardening\":{\"empty_frames\":" << (game_xr?game_xr->empty_frames_seen:0) << ",\"resubmit_last_projection\":" << (game_xr?game_xr->empty_fallback_projection:0) << ",\"black_quad\":" << (game_xr?game_xr->empty_fallback_black:0) << ",\"left_empty\":" << (game_xr?game_xr->empty_fallback_none:0) << ",\"chain_creates\":" << (game_xr?game_xr->chain_create_events:0) << ",\"chain_destroys\":" << (game_xr?game_xr->chain_destroy_events:0) << '}' << ",\"layer_pose_last\":\"" << (game_xr?game_xr->layer_pose_last:std::string()) << '"' << ",\"lb_inputs\":" << controller_bridge.lb_inputs() << ",\"lb_published\":" << controller_bridge.lb_published() << ",\"pad_diag\":[" << d2vr::PadComposer::diag[0].load() << ',' << d2vr::PadComposer::diag[1].load() << ',' << d2vr::PadComposer::diag[2].load() << ',' << d2vr::PadComposer::diag[3].load() << "]" << ",\"wheel_logic\":" << wheel_logic << ",\"native_x_reads\":" << controller_bridge.x_reads()
+                                     << ",\"native_nonzero_controller_reads\":" << controller_bridge.nonzero_reads() << ",\"native_lb_reads\":" << controller_bridge.lb_reads() << ",\"pad_stale_releases\":" << controller_bridge.stale_releases() << ",\"wheel_logic_seq\":[" << [&]{std::string o;const unsigned n=std::min<unsigned>(wheel_logic_n,24);for(unsigned i=0;i<n;++i){if(i)o+=',';o+=std::to_string(wheel_logic_seq[(wheel_logic_n-n+i)%24]);}return o;}() << "]" << ",\"wheel_frames\":" << wheel_frames << ",\"logic_mask\":" << published_logic.load() << ",\"published_move\":[" << published_move_x.load() << ',' << published_move_y.load() << ']' << ",\"hint_layers\":" << (game_xr?game_xr->hint_layers:0) << ',' << overlay_status_json() << ",\"layer_pose_repaired\":[" << (game_xr?game_xr->layer_pose_repaired[0]:0) << ',' << (game_xr?game_xr->layer_pose_repaired[1]:0) << ',' << (game_xr?game_xr->layer_pose_repaired[2]:0) << "],\"layer_pose_dropped\":[" << (game_xr?game_xr->layer_pose_dropped[0]:0) << ',' << (game_xr?game_xr->layer_pose_dropped[1]:0) << ',' << (game_xr?game_xr->layer_pose_dropped[2]:0) << "],\"layer_pose_no_submit\":" << (game_xr?game_xr->layer_pose_no_submit:0) << ",\"subrect_layers\":" << (game_xr?game_xr->subrect_layers:0) << ",\"swapchain_creates_in_frame\":" << (game_xr?game_xr->swapchain_creates_in_frame:0) << ",\"end_frame_rejections\":" << (game_xr?game_xr->end_frame_rejections:0) << ",\"frame_hardening\":{\"empty_frames\":" << (game_xr?game_xr->empty_frames_seen:0) << ",\"resubmit_last_projection\":" << (game_xr?game_xr->empty_fallback_projection:0) << ",\"black_quad\":" << (game_xr?game_xr->empty_fallback_black:0) << ",\"left_empty\":" << (game_xr?game_xr->empty_fallback_none:0) << ",\"chain_creates\":" << (game_xr?game_xr->chain_create_events:0) << ",\"chain_destroys\":" << (game_xr?game_xr->chain_destroy_events:0) << '}' << ",\"menu_chains\":" << (game_xr?game_xr->menu_chains_json_():std::string("{}")) << ",\"layer_pose_last\":\"" << (game_xr?game_xr->layer_pose_last:std::string()) << '"' << ",\"lb_inputs\":" << controller_bridge.lb_inputs() << ",\"lb_published\":" << controller_bridge.lb_published() << ",\"pad_diag\":[" << d2vr::PadComposer::diag[0].load() << ',' << d2vr::PadComposer::diag[1].load() << ',' << d2vr::PadComposer::diag[2].load() << ',' << d2vr::PadComposer::diag[3].load() << "]" << ",\"wheel_logic\":" << wheel_logic << ",\"native_x_reads\":" << controller_bridge.x_reads()
                                      << ",\"native_pause_button_reads\":" << controller_bridge.pause_reads()
                                      << ",\"native_joystick_focus_calls\":" << native_pad_focus.calls()
                                      << ",\"native_joystick_focus_overrides\":" << native_pad_focus.overrides()
@@ -18862,7 +18945,7 @@ HRESULT WINAPI present_hook(IDXGISwapChain* chain,UINT interval,UINT flags) {
                                      << ",\"shot_aim\":{\"installed\":" << native_shot_aim_installed << ",\"calls\":" << native_shot_aim.calls()
                                      << ",\"routed\":" << native_shot_aim.routed() << ",\"rejected\":" << native_shot_aim.rejected() << ",\"last_reason\":" << native_shot_aim.last_reason() << '}'
                                      << ",\"blink_aim\":" << native_blink_aim.status_json() << ",\"power_cancel\":" << native_power_cancel.status_json() << ",\"power_grip\":{\"enabled\":" << (power_grip_cancel_enabled?"true":"false") << ",\"cancels\":" << power_grip_cancels.load() << ",\"aim_exempt_frames\":" << power_aim_exempt_frames.load() << ",\"aim_held\":" << (power_cancel_latch.aim_held()?"true":"false") << ",\"choke_power_trigger_frames\":" << choke_power_trigger_frames.load() << ",\"choke_lt\":[" << choke_lt[0].load() << ',' << choke_lt[1].load() << ',' << choke_lt[2].load() << ',' << choke_lt[3].load() << ',' << choke_lt_kills.load() << "],\"offer_lt\":[" << offer_lt[0].load() << ',' << offer_lt[1].load() << ',' << offer_lt_kills.load() << ',' << offer_lt_kinds.load() << ',' << offer_lt_free.load() << "]}" << ",\"powers\":" << d2vr::NativePowerObserver::status_json() << ",\"guard_target\":" << [&]{const auto npc=last_guard_target.load();unsigned char st{};
-                                         return std::string("{\"set\":")+(npc?"true":"false")+",\"state\":"+std::to_string(npc && read_self(npc+0xd1,&st,1)?static_cast<int>(st):-1)+"}";}() << ",\"void_strike_test\":" << d2vr::VoidStrikeTest::json() << ",\"possession\":" << native_turning.possession_json() << ",\"possession_host_camera_frames\":" << possession_host_camera_frames.load() << ",\"belt\":" << d2vr::NativeWeaponHands::belt_json() << ",\"belt_loot_undone\":" << belt_loot_undone.load() << ",\"belt_use_blocked\":" << belt_use_blocked.load() << ",\"belt_never_offered\":" << d2vr::NativeInteractionAim::never_offered_.load() << ",\"belt_why\":[" << belt_why[0].load() << "," << belt_why[1].load() << "," << belt_why[2].load() << "," << belt_why[3].load() << "," << belt_why[4].load() << "," << belt_why[5].load() << "," << belt_why[6].load() << "]" << ",\"belt_svc_why\":[" << d2vr::NativeWeaponHands::belt_svc_why[0].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[1].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[2].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[3].load() << "]" << ",\"belt_count\":[" << pouch_count[0].load() << "," << pouch_count[1].load() << "]" << ",\"put_back\":{\"left\":" << put_back_left.load() << ",\"stuck\":" << put_back_stuck.load() << "}" << ",\"gadget_hide\":[" << d2vr::NativeWeaponHands::gadget_hides.load() << "," << d2vr::NativeWeaponHands::gadget_shows.load() << "]" << ",\"voltaic_ammo\":" << d2vr::NativeWeaponHands::voltaic_ammo_json() << ",\"voltaic_place\":{\"exact_native\":[" << voltaic_exact_native[0].load() << "," << voltaic_exact_native[1].load() << "],\"copy_lead\":[" << voltaic_copy_lead[0].load() << "," << voltaic_copy_lead[1].load() << "],\"copy_child\":[" << voltaic_copy_child[0].load() << "," << voltaic_copy_child[1].load() << "],\"bolt_kids\":[" << voltaic_bolt_kids[0].load() << "," << voltaic_bolt_kids[1].load() << "],\"bolt_why\":[[" << voltaic_bolt_why[0][0].load() << "," << voltaic_bolt_why[0][1].load() << "," << voltaic_bolt_why[0][2].load() << "," << voltaic_bolt_why[0][3].load() << "," << voltaic_bolt_why[0][4].load() << "," << voltaic_bolt_why[0][5].load() << "],[" << voltaic_bolt_why[1][0].load() << "," << voltaic_bolt_why[1][1].load() << "," << voltaic_bolt_why[1][2].load() << "," << voltaic_bolt_why[1][3].load() << "," << voltaic_bolt_why[1][4].load() << "," << voltaic_bolt_why[1][5].load() << "]],\"native_gun_kids\":" << voltaic_native_gun_kids.load() << ",\"native_bolt\":[" << voltaic_native_bolt_n[0].load() << "," << voltaic_native_bolt_n[1].load() << "," << voltaic_native_bolt_n[2].load() << "," << voltaic_native_bolt_n[3].load() << "," << voltaic_native_bolt_n[4].load() << "],\"gun_kicks\":[" << gun_kicks[0].load() << "," << gun_kicks[1].load() << "],\"copy_child_by\":[[" << voltaic_child[0][0].load() << "," << voltaic_child[0][1].load() << "],[" << voltaic_child[1][0].load() << "," << voltaic_child[1][1].load() << "]],\"reload_resets\":" << voltaic_reload_resets.load() << ",\"reload_kept\":" << voltaic_reload_gate.kept << ",\"empty_pose\":[" << voltaic_empty_pose_n[0].load() << "," << voltaic_empty_pose_n[1].load() << "," << voltaic_empty_pose_n[2].load() << "],\"first_mount\":" << voltaic_first_mount_n.load() << ",\"exact_refused\":[" << voltaic_exact_refused[0].load() << "," << voltaic_exact_refused[1].load() << "],\"child_targeted\":[" << voltaic_child_targeted[0].load() << "," << voltaic_child_targeted[1].load() << "],\"right_tag\":" << voltaic_right_json() << ",\"bolt_draw\":[" << voltaic_bolt_draw[0].load() << "," << voltaic_bolt_draw[1].load() << "," << voltaic_bolt_draw[2].load() << "," << voltaic_bolt_draw[3].load() << "]}" << ",\"foresight_card_frames\":" << foresight_card_frames.load() << ",\"displace_despawns\":" << displace_despawns.load() << ",\"flight_smooth_frames\":" << flight_smooth_frames.load() << ",\"foresight_buttons\":[" << foresight_marks.load() << "," << foresight_displaces.load() << "]" << ",\"voltaic_barrel_frames\":" << voltaic_barrel_frames.load() << ",\"voltaic_barrel\":{\"to_aim_deg10\":[" << voltaic_barrel_aim_deg[0].load() << "," << voltaic_barrel_aim_deg[1].load() << "],\"barrel_up_deg10\":[" << voltaic_barrel_up_deg[0].load() << "," << voltaic_barrel_up_deg[1].load() << "],\"aim_up_deg10\":[" << voltaic_aim_up_deg[0].load() << "," << voltaic_aim_up_deg[1].load() << "],\"axis_dot\":[[" << voltaic_axis_dot[0][0].load() << "," << voltaic_axis_dot[0][1].load() << "," << voltaic_axis_dot[0][2].load() << "],[" << voltaic_axis_dot[1][0].load() << "," << voltaic_axis_dot[1][1].load() << "," << voltaic_axis_dot[1][2].load() << "]]}" << ",\"calm_contacts_ungated\":" << calm_contacts_ungated.load() << ",\"copy_hip\":{\"parks\":" << copy_parks.load() << ",\"placed\":" << d2vr::NativeWeaponHands::parks_placed.load() << ",\"kept\":" << hip_kept_parks.load() << "}" << ",\"hip_draw\":{\"placed\":" << hip_draw_placed.load() << ",\"refused\":" << hip_draw_refused.load() << ",\"children\":" << body_draw_children.load() << "}" << ",\"holster_hint_layers\":" << (game_xr?game_xr->holster_hint_layers:0) << ",\"hint_chest_rebuilt\":" << hint_chest_rebuilt.load() << ",\"sw_weapon_why\":[" << sw_weapon_why[0].load() << "," << sw_weapon_why[1].load() << "," << sw_weapon_why[2].load() << "," << sw_weapon_why[3].load() << "," << sw_weapon_why[4].load() << "," << sw_weapon_why[5].load() << "," << sw_weapon_why[6].load() << "]" << ",\"hint_root\":[" << hint_root_shifts.load() << "," << hint_root_shift_max_mm.load() << "]" << hint_drawn_json() <<",\"weapon_steady\":{\"enabled\":" << (weapon_steady_enabled?"true":"false") << ",\"frames\":" << weapon_steady_frames.load() << ",\"resets\":[" << weapon_steady[0].resets() << "," << weapon_steady[1].resets() << "]}" << ",\"teleport_fade\":{\"enabled\":" << (teleport_fade_enabled?"true":"false") << ",\"fades\":" << [&]{std::lock_guard<std::mutex> l(teleport_fade_mutex);return teleport_fade.fades();}() << ",\"last_ms\":" << teleport_fade_last_ms.load() << ",\"alpha_now\":" << teleport_fade_alpha_now.load() << "}"
+                                         return std::string("{\"set\":")+(npc?"true":"false")+",\"state\":"+std::to_string(npc && read_self(npc+0xd1,&st,1)?static_cast<int>(st):-1)+"}";}() << ",\"void_strike_test\":" << d2vr::VoidStrikeTest::json() << ",\"possession\":" << native_turning.possession_json() << ",\"possession_host_camera_frames\":" << possession_host_camera_frames.load() << ",\"belt\":" << d2vr::NativeWeaponHands::belt_json() << ",\"belt_loot_undone\":" << belt_loot_undone.load() << ",\"belt_use_blocked\":" << belt_use_blocked.load() << ",\"belt_never_offered\":" << d2vr::NativeInteractionAim::never_offered_.load() << ",\"belt_why\":[" << belt_why[0].load() << "," << belt_why[1].load() << "," << belt_why[2].load() << "," << belt_why[3].load() << "," << belt_why[4].load() << "," << belt_why[5].load() << "," << belt_why[6].load() << "]" << ",\"belt_svc_why\":[" << d2vr::NativeWeaponHands::belt_svc_why[0].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[1].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[2].load() << "," << d2vr::NativeWeaponHands::belt_svc_why[3].load() << "]" << ",\"belt_count\":[" << pouch_count[0].load() << "," << pouch_count[1].load() << "]" << ",\"put_back\":{\"left\":" << put_back_left.load() << ",\"stuck\":" << put_back_stuck.load() << "}" << ",\"gadget_hide\":[" << d2vr::NativeWeaponHands::gadget_hides.load() << "," << d2vr::NativeWeaponHands::gadget_shows.load() << "]" << ",\"voltaic_ammo\":" << d2vr::NativeWeaponHands::voltaic_ammo_json() << ",\"voltaic_place\":{\"exact_native\":[" << voltaic_exact_native[0].load() << "," << voltaic_exact_native[1].load() << "],\"copy_lead\":[" << voltaic_copy_lead[0].load() << "," << voltaic_copy_lead[1].load() << "],\"copy_child\":[" << voltaic_copy_child[0].load() << "," << voltaic_copy_child[1].load() << "],\"bolt_kids\":[" << voltaic_bolt_kids[0].load() << "," << voltaic_bolt_kids[1].load() << "],\"bolt_why\":[[" << voltaic_bolt_why[0][0].load() << "," << voltaic_bolt_why[0][1].load() << "," << voltaic_bolt_why[0][2].load() << "," << voltaic_bolt_why[0][3].load() << "," << voltaic_bolt_why[0][4].load() << "," << voltaic_bolt_why[0][5].load() << "],[" << voltaic_bolt_why[1][0].load() << "," << voltaic_bolt_why[1][1].load() << "," << voltaic_bolt_why[1][2].load() << "," << voltaic_bolt_why[1][3].load() << "," << voltaic_bolt_why[1][4].load() << "," << voltaic_bolt_why[1][5].load() << "]],\"native_gun_kids\":" << voltaic_native_gun_kids.load() << ",\"native_bolt\":[" << voltaic_native_bolt_n[0].load() << "," << voltaic_native_bolt_n[1].load() << "," << voltaic_native_bolt_n[2].load() << "," << voltaic_native_bolt_n[3].load() << "," << voltaic_native_bolt_n[4].load() << "],\"gun_kicks\":[" << gun_kicks[0].load() << "," << gun_kicks[1].load() << "],\"copy_child_by\":[[" << voltaic_child[0][0].load() << "," << voltaic_child[0][1].load() << "],[" << voltaic_child[1][0].load() << "," << voltaic_child[1][1].load() << "]],\"reload_resets\":" << voltaic_reload_resets.load() << ",\"reload_kept\":" << voltaic_reload_gate.kept << ",\"empty_pose\":[" << voltaic_empty_pose_n[0].load() << "," << voltaic_empty_pose_n[1].load() << "," << voltaic_empty_pose_n[2].load() << "],\"first_mount\":" << voltaic_first_mount_n.load() << ",\"exact_refused\":[" << voltaic_exact_refused[0].load() << "," << voltaic_exact_refused[1].load() << "],\"child_targeted\":[" << voltaic_child_targeted[0].load() << "," << voltaic_child_targeted[1].load() << "],\"right_tag\":" << voltaic_right_json() << ",\"bolt_draw\":[" << voltaic_bolt_draw[0].load() << "," << voltaic_bolt_draw[1].load() << "," << voltaic_bolt_draw[2].load() << "," << voltaic_bolt_draw[3].load() << "]}" << ",\"foresight_card_frames\":" << foresight_card_frames.load() << ",\"displace_despawns\":" << displace_despawns.load() << ",\"flight_smooth_frames\":" << flight_smooth_frames.load() << ",\"foresight_buttons\":[" << foresight_marks.load() << "," << foresight_displaces.load() << "]" << ",\"voltaic_barrel_frames\":" << voltaic_barrel_frames.load() << ",\"voltaic_barrel\":{\"to_aim_deg10\":[" << voltaic_barrel_aim_deg[0].load() << "," << voltaic_barrel_aim_deg[1].load() << "],\"barrel_up_deg10\":[" << voltaic_barrel_up_deg[0].load() << "," << voltaic_barrel_up_deg[1].load() << "],\"aim_up_deg10\":[" << voltaic_aim_up_deg[0].load() << "," << voltaic_aim_up_deg[1].load() << "],\"axis_dot\":[[" << voltaic_axis_dot[0][0].load() << "," << voltaic_axis_dot[0][1].load() << "," << voltaic_axis_dot[0][2].load() << "],[" << voltaic_axis_dot[1][0].load() << "," << voltaic_axis_dot[1][1].load() << "," << voltaic_axis_dot[1][2].load() << "]]}" << ",\"calm_contacts_ungated\":" << calm_contacts_ungated.load() << ",\"copy_hip\":{\"parks\":" << copy_parks.load() << ",\"placed\":" << d2vr::NativeWeaponHands::parks_placed.load() << ",\"kept\":" << hip_kept_parks.load() << "}" << ",\"hip_draw\":{\"placed\":" << hip_draw_placed.load() << ",\"refused\":" << hip_draw_refused.load() << ",\"children\":" << body_draw_children.load() << "}" << ",\"holster_hint_layers\":" << (game_xr?game_xr->holster_hint_layers:0) << ",\"holster_hint_rejected\":" << (game_xr?game_xr->holster_hint_rejected:0) << ",\"holster_hint_closest_mm\":" << (game_xr && game_xr->holster_hint_closest_m<1e8 ? game_xr->holster_hint_closest_m*1000.0 : -1.0) << ",\"holster_hint_zone_rejected\":" << (game_xr?game_xr->holster_hint_zone_rejected:0) << ",\"holster_hint_hand_rejected\":" << (game_xr?game_xr->holster_hint_hand_rejected:0) << ",\"holster_hint_untracked_rejected\":" << (game_xr?game_xr->holster_hint_untracked_rejected:0) << ",\"holster_hint_stale_rejected\":" << (game_xr?game_xr->holster_hint_stale_rejected:0) << ",\"holster_hint_epoch_rejected\":" << (game_xr?game_xr->holster_hint_epoch_rejected:0) << ",\"holster_hint_missing_rejected\":" << (game_xr?game_xr->holster_hint_missing_rejected:0) << ",\"slot_art_rejected\":" << (game_xr?game_xr->slot_art_rejected:0) << ",\"slot_compose_rejected\":" << (game_xr?game_xr->slot_compose_rejected:0) << ",\"holster_hint_trace\":" << (game_xr?game_xr->holster_hint_trace_json():std::string("[]")) << ",\"hint_chest_rebuilt\":" << hint_chest_rebuilt.load() << ",\"sw_weapon_why\":[" << sw_weapon_why[0].load() << "," << sw_weapon_why[1].load() << "," << sw_weapon_why[2].load() << "," << sw_weapon_why[3].load() << "," << sw_weapon_why[4].load() << "," << sw_weapon_why[5].load() << "," << sw_weapon_why[6].load() << "]" << ",\"hint_root\":[" << hint_root_shifts.load() << "," << hint_root_shift_max_mm.load() << "]" << ",\"hint_root_rejected\":" << hint_root_shift_rejected.load() << ",\"hint_root_real\":[" << hint_root_real_n.load() << "," << hint_root_real_max_mm.load() << "]" << ",\"hint_unstable_dropped\":" << hint_unstable_dropped.load() << ",\"hint_setup_stale\":" << hint_setup_stale.load() << hint_drawn_json() <<",\"weapon_steady\":{\"enabled\":" << (weapon_steady_enabled?"true":"false") << ",\"frames\":" << weapon_steady_frames.load() << ",\"resets\":[" << weapon_steady[0].resets() << "," << weapon_steady[1].resets() << "]}" << ",\"teleport_fade\":{\"enabled\":" << (teleport_fade_enabled?"true":"false") << ",\"fades\":" << [&]{std::lock_guard<std::mutex> l(teleport_fade_mutex);return teleport_fade.fades();}() << ",\"last_ms\":" << teleport_fade_last_ms.load() << ",\"alpha_now\":" << teleport_fade_alpha_now.load() << "}"
                                      << ",\"native_left_aim\":{\"requested\":" << native_left_aim_requested << ",\"calls\":" << native_left_aim.calls()
                                      << ",\"candidates\":" << native_left_aim.candidates() << ",\"applied\":" << native_left_aim.applied()
                                      << ",\"rejected\":" << native_left_aim.rejected() << ",\"overlaps\":" << native_left_aim.overlap()
@@ -22395,7 +22478,18 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
                     d2vr::GameXr::steamvr_vsync_lead_us=lead;
                 }
                 d2vr::GameXr::steamvr_game_thread_end=fs::exists(root/L"build"/L"steamvr-game-thread-end");   /* 2026-12-09 experiment, off by default: the game thread runs the real frame's Begin/End (also menu Frame delivery E) */
-                slot_pacing_knob=!fs::exists(root/L"build"/L"no-slot-pacing");   /* 2026-12-08 v1674 headset candidate: ON (only the one-thread own-device path takes it: never Virtual Desktop); build/no-slot-pacing = the old pacer */slot_replace_knob=fs::exists(root/L"build"/L"slot-replace");   /* v1692: off by default (layer pose = render pose, as the Virtual Desktop path); build/slot-replace = v1689 */slot_priority_knob=fs::exists(root/L"build"/L"slot-high-priority");d2vr::GameXr::slot_lazy_copies=!fs::exists(root/L"build"/L"slot-eager-copies");d2vr::XrOwnDevice::gpu_priority=!fs::exists(root/L"build"/L"no-own-gpu-priority");d2vr::GameXr::slot_far_first=fs::exists(root/L"build"/L"slot-far-first");d2vr::GameXr::slot_gen_chains=fs::exists(root/L"build"/L"slot-gen-chains");d2vr::GameXr::slot_retarget=fs::exists(root/L"build"/L"slot-retarget");   /* v1707: off like the Virtual Desktop path (a full pass per real frame; headset v1706: the GPU was saturated); build/slot-retarget = on */d2vr::GameXr::slot_fresh_repeats=!fs::exists(root/L"build"/L"slot-old-repeats");d2vr::GameXr::slot_legacy_send=fs::exists(root/L"build"/L"slot-legacy-send");   /* v1698: the pre-v1698 in-slot wait + spacing sleep (menu B too) */   // 2026-12-08 reserved slots, off by default until the headset A/B
+                slot_pacing_knob=!fs::exists(root/L"build"/L"no-slot-pacing");   /* 2026-12-08 v1674 headset candidate: ON (only the one-thread own-device path takes it: never Virtual Desktop); build/no-slot-pacing = the old pacer */slot_replace_knob=fs::exists(root/L"build"/L"slot-replace");   /* v1692: off by default (layer pose = render pose, as the Virtual Desktop path); build/slot-replace = v1689 */slot_priority_knob=fs::exists(root/L"build"/L"slot-high-priority");d2vr::GameXr::slot_lazy_copies=!fs::exists(root/L"build"/L"slot-eager-copies");
+                // v1690's +7 priority puts the mod's copies and the runtime's End ahead of the game's GPU work. It helps the
+                // half-rate Spacewarp/performance presenters, but in native stereo (both eyes at full rate) it can preempt the
+                // game itself: the game misses a refresh, SteamVR Motion Smoothing/reprojection synthesizes the frame, and the
+                // user sees a one-frame smeared/ghosted image plus a hitch. Keep it for frame generation only.
+                // build/own-gpu-priority forces it on, build/no-own-gpu-priority forces it off.
+                const bool frame_generation=spacewarp_knob || fs::exists(root/L"build"/L"alternate-eye") || renderer_preference>=1 || fs::exists(root/L"build"/L"renderer-live");
+                d2vr::XrOwnDevice::gpu_priority=!fs::exists(root/L"build"/L"no-own-gpu-priority") &&
+                    (frame_generation || fs::exists(root/L"build"/L"own-gpu-priority"));
+                d2vr::GameXr::slot_far_first=fs::exists(root/L"build"/L"slot-far-first");d2vr::GameXr::slot_gen_chains=fs::exists(root/L"build"/L"slot-gen-chains");d2vr::GameXr::slot_retarget=fs::exists(root/L"build"/L"slot-retarget");   /* v1707: off like the Virtual Desktop path (a full pass per real frame; headset v1706: the GPU was saturated); build/slot-retarget = on */d2vr::GameXr::slot_fresh_repeats=!fs::exists(root/L"build"/L"slot-old-repeats");d2vr::GameXr::slot_legacy_send=fs::exists(root/L"build"/L"slot-legacy-send");   /* v1698: the pre-v1698 in-slot wait + spacing sleep (menu B too) */   // 2026-12-08 reserved slots, off by default until the headset A/B
+                d2vr::GameXr::menu_chain_sleep=fs::exists(root/L"build"/L"menu-sleep");   // v1784: restore the v1693 3 s timer for A/B/pool modes; default keeps menu chains live (fixes the post-1739 wheel freeze)
+                d2vr::GameXr::legacy_holster_icon=fs::exists(root/L"build"/L"legacy-holster");   // v1784 A/B reproduction only: pre-v1784 distance-only holster guard + unchecked slot content
                 {std::ifstream g(root/L"build"/L"slot-guard");int v=0;slot_guard_knob=(g>>v && v>=50 && v<=100)?v:97;   /* v1696: 97 (lab: 99 cost 7 % real fps GPU-bound) (headset v1695: guard at its 1 ms floor, 2.3 % of slots a real frame 0-6 ms late) */std::ifstream c(root/L"build"/L"slot-cutoff");int w=0;slot_cutoff_knob=(c>>w && w>=20 && w<=80)?w:50;}
                 {std::ifstream own_knob(root/L"build"/L"xr-own-device");std::string own_mode;  // v1457: ON by default (headset 2026-11-21: SteamVR steady, its spacewarp on time); "off" turns it off
                  if(own_knob) {own_knob>>own_mode;xr_own_device_knob=own_mode=="all"?2:own_mode=="off"?0:own_mode=="steamvr"?3:1;} else xr_own_device_knob=1;}   /* 2026-12-08 slot pacing stage 9: no file = every runtime but Virtual Desktop (reserved slots need it); "steamvr" = the v1457 default */
@@ -22415,7 +22509,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI StartProbe(void*) {
                     static std::once_flag warm;
                     std::call_once(warm,[&] {
                         d2vr::shader_cache::dir()=(root/L"shader-cache").wstring();
-                        try {std::thread([] {SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);d2vr::StaleEyeWarp::warm_cache();d2vr::SpacewarpPass::warm_cache();d2vr::Afw2Pass::warm_cache();d2vr::afw::warm_cache();if(spacewarp_knob && spacewarp_v2_knob.load()) d2vr::SpacewarpV2::warm_cache();}).detach();} catch(...) {}
+                        try {std::thread([] {SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);d2vr::StaleEyeWarp::warm_cache();d2vr::SpacewarpPass::warm_cache();d2vr::Afw2Pass::warm_cache();d2vr::afw::warm_cache();if(spacewarp_knob && spacewarp_v2_knob.load()) d2vr::SpacewarpV2::warm_cache();
+                            // These two are first used in gameplay (the HUD prompt, objective art, the reticle and the hand wheel's
+                            // ring) and were the remaining cold compiles around a wheel choice. Warm them during the menus too.
+                            d2vr::NativeEyeArt::warm_cache();d2vr::NoteEyeArt::warm_cache();}).detach();} catch(...) {}
                     });
                 }
                 spacewarp_no_thread_knob=fs::exists(root/L"build"/L"spacewarp-no-thread");steamvr_pin_k1_knob=fs::exists(root/L"build"/L"steamvr-pin-k1");{std::ifstream pk(root/L"build"/L"steamvr-pin-k");int v=0;steamvr_pin_k_knob=(pk>>v && (v==2||v==3))?v:0;}pin_cost_v2_knob=fs::exists(root/L"build"/L"pin-cost-v2");spacewarp_per_slot_knob=fs::exists(root/L"build"/L"spacewarp-per-slot");vd_pin_k3_knob=fs::exists(root/L"build"/L"vd-pin-k3");spacewarp_no_one_thread_knob=fs::exists(root/L"build"/L"no-xr-frame-thread");steamvr_finished_frame_knob=fs::exists(root/L"build"/L"steamvr-finished-frame");steamvr_no_queued_real_knob=fs::exists(root/L"build"/L"no-steamvr-queued-real");steamvr_queue_half_knob=fs::exists(root/L"build"/L"steamvr-queue-half");steamvr_legacy_pacing_knob=fs::exists(root/L"build"/L"legacy-steamvr-pacing");steamvr_flow_knob=fs::exists(root/L"build"/L"steamvr-flow");steamvr_auto_rate_knob=fs::exists(root/L"build"/L"steamvr-auto-rate");steamvr_legacy_resize_knob=fs::exists(root/L"build"/L"legacy-resize-pacing");steamvr_no_queue_half_horizon_knob=fs::exists(root/L"build"/L"no-steamvr-queue-half-horizon");

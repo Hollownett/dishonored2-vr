@@ -65,6 +65,25 @@ LogCleanupTests.Run(Check); // v1047: the Tools page's "Delete logs" (no build f
     var d = NewBuild(); Features.Apply(d, list);
     Check("fresh_install_spacewarp_auto", Has(d, "spacewarp") && File.ReadAllText(Path.Combine(d, "spacewarp")) == "" && F("spacewarp").Default);
 }
+{   // v1786 (tester on v1785: the holster hint icon still obstructs, and build/no-holster-hint is the working workaround):
+    // hide holster hint icons by default in the launcher (COMFORT tab), and keep the hand-made knob / opt-out working.
+    var f = F("no-holster-hint");
+    Check("holster_hint_hidden_by_default", f.File == "no-holster-hint" && f.Kind == "enable" && f.Default && f.Group == "comfort" && f.Label.Contains("holster") && f.Help.Contains("Turn this off"));
+    var d = NewBuild(); Features.Apply(d, list);
+    Check("fresh_home_hides_holster_hint", Has(d, "no-holster-hint") && Features.State(d, list)["no-holster-hint"].On);
+    Features.Set(d, f, false);
+    Check("uncheck_no_holster_hint_removes_knob", !Has(d, "no-holster-hint") && !Features.State(d, list)["no-holster-hint"].On);
+    Features.Set(d, f, true);
+    Check("check_no_holster_hint_writes_knob", Has(d, "no-holster-hint") && Features.State(d, list)["no-holster-hint"].On);
+    var old = NewBuild(); Features.Apply(old, list.Where(x => x.Id != "no-holster-hint").ToList());
+    Check("old_home_has_no_hint_knob_before_upgrade", !Has(old, "no-holster-hint"));
+    Features.Apply(old, list);
+    Check("old_home_takes_no_holster_hint_default", Has(old, "no-holster-hint") && Features.State(old, list)["no-holster-hint"].On && Ids(old, "seeded").Contains("no-holster-hint"));
+    Features.Set(old, f, false); Features.Apply(old, list);
+    Check("no_holster_hint_off_survives_apply", !Has(old, "no-holster-hint") && !Features.State(old, list)["no-holster-hint"].On);
+    var hand = NewBuild(); File.WriteAllText(Path.Combine(hand, "no-holster-hint"), ""); Features.Apply(hand, list);
+    Check("handmade_no_holster_hint_is_adopted", Has(hand, "no-holster-hint") && Features.State(hand, list)["no-holster-hint"].On);
+}
 {   // v1046: the old frame-diagnostics row (no-diagnostics) is gone; the one master "diagnostics" switch (build\diagnostics) is off by default.
     var old = new Feature("frame-diagnostics", "no-diagnostics", "disable", "x", "x", true);
     var d = NewBuild(); Features.Apply(d, new[] { old });                        // a home that seeded the old row

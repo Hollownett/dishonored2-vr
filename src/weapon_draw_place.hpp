@@ -2100,7 +2100,7 @@ private:
     struct Staged {unsigned kind{},extras{};std::array<Mat,Side::cap> extra{};std::array<std::uintptr_t,Side::cap> extra_id{};unsigned bucket{};std::array<Mat,2> src{};unsigned nsrc{};double rig_mm{-1},rig_deg{-1};bool provisional{},mark_only{};
         std::array<Mat,Side::cap> extra_target{};std::array<bool,Side::cap> extra_has_target{};};   // v1258: motion bucket, source poses; v145817: a child's own target
     static std::array<Staged,Sides::all> staged_;
-    struct BodyStage {bool valid{};Mat model{};};inline static BodyStage body_staged_{};   // publisher thread (stage_body -> publish_bound)
+    struct BodyStage {bool valid{};Mat model{};};static BodyStage body_staged_;   // publisher thread (stage_body -> publish_bound)
     struct KidK {std::uintptr_t id{};Mat k{},e{},l0{},l1{};bool ok{},have_e{},have_l{};};   // v1304 (publisher thread): a part's place on the weapon (v1317: + its two candidates last publish)
     static std::array<std::array<KidK,16>,Sides::all> kidk_;inline static std::array<std::uintptr_t,Sides::all> kid_owner_{};
     inline static std::atomic<std::uint64_t> kid_lagged_{},kid_current_{},kid_unlearned_{};inline static std::array<std::atomic<std::uint64_t>,3> kid_learn_{};   // v1317: learned [at rest, in motion lagged, in motion current]
@@ -2135,7 +2135,7 @@ private:
     inline static std::array<std::array<std::atomic<std::uint64_t>,5>,kinds> draws_{};     // [placed, with_prev, child, near_like, near_other]
     inline static std::atomic<std::uint64_t> children_{},child_targets_{};   // v145817: children placed at their own target
     struct TgtPrev {std::uintptr_t id{};Mat t{};std::uint64_t stamp{};std::uint32_t frame{};};   // v145818: a targeted child's last target, per side (publisher thread)
-    inline static std::array<std::array<TgtPrev,Side::cap>,Sides::all> tgt_prev_{};inline static std::uint64_t tgt_clock_{};
+    static std::array<std::array<TgtPrev,Side::cap>,Sides::all> tgt_prev_;inline static std::uint64_t tgt_clock_{};
     inline static std::array<std::array<std::atomic<std::uint64_t>,m_slots>,kinds> match_{};   // v1239
     inline static std::array<std::atomic<std::uint64_t>,9> pred_mm_{},pred_deg_{};
     // v1258 one-pose certificate. Per held kind and motion bucket, per render: shown = where the thing was drawn against the placed B (0 when a draw
@@ -2261,6 +2261,8 @@ inline std::array<Place::Last,Sides::all> Place::older_{};
 inline std::array<Place::Last,Sides::all> Place::older2_{};
 inline std::array<Place::Read,Sides::all> Place::reads_{};
 inline std::array<Place::Last,Sides::all> Place::last_{};
+inline Place::BodyStage Place::body_staged_{};
+inline std::array<std::array<Place::TgtPrev,Side::cap>,Sides::all> Place::tgt_prev_{};
 // v1243 (user v1239: held props "not stable in movement", double image, still is fine; weapons fine): the decisive number for a hand-locked
 // thing. The arm's palette is the image (FullBodyDriver::begin_image, the same solve B is built from) re-expressed at the GPU skin copy in the
 // arm model's LIVE frame f (image_skin_commit), but the arm draw's cb2 carries the model frame M the engine composed for that draw, so the

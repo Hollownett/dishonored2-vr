@@ -25,6 +25,59 @@ inline HintIcon icon_for(HolsterPlace p,HeldKind held) noexcept {
         default: return p==HolsterPlace::hip_left || p==HolsterPlace::hip_right?HintIcon::gun:p==HolsterPlace::heart_pocket?HintIcon::heart:HintIcon::gadget;
     }
 }
+// The hint is a 7-8 cm quad at a body place. A bad body/pelvis frame or a stale mapping can put that place in
+// the headset's near field; drawing the slot icon there would cover the view with one huge bitmap for a frame.
+// A real hip/pouch/chest hint is always tens of centimetres from the eye, so keep a conservative near/far band.
+inline constexpr double hint_min_eye_m=0.30,hint_max_eye_m=2.0;
+inline bool hint_in_view_range(const Vec3& centre,const Vec3& eye) noexcept {
+    if(!finite(centre) || !finite(eye)) return false;
+    const double d=length(centre-eye);
+    return std::isfinite(d) && d>=hint_min_eye_m && d<=hint_max_eye_m;
+}
+// Where a body place may appear in XR local space (OpenXR: +Y up, -Z forward). The eye/head midpoint and the hand are the
+// current tracked poses at draw time, so this is independent of headset resolution/FOV and body calibration. A hint that
+// is not near the hand that is using the place, or that is at eye level/in front of the face, is not at its place: do not
+// draw it there. Bounds are generous for physical lean/crouch and the approach ring; a hip is ~0.7 m below the eyes.
+struct HintPlaceBand {double min_drop{},max_drop{},min_horizontal{},max_horizontal{},max_hand{},max_vertical{},
+    max_hand_inside{},max_vertical_inside{};};
+inline HintPlaceBand hint_place_band(HolsterPlace p) noexcept {
+    switch(p) {
+        // v1784b: the old bands allowed a yellow (inside) hip icon lifted ~0.36 m above the hand (the v1783 root-step
+        // magnitude) to pass: 0.48 m hand radius, 0.40 m hand height, 0.12 m minimum drop, 0.20 m minimum range. A raised
+        // hip/chest hint at 0.43 m from the eye was still drawn (hand 0.36 m away, drop 0.29 m). A real hip/pouch is well
+        // below the eyes (~0.6 m); an inside hint's hand is within the place's radius (~0.17 m hip, 0.13 m pouch/Heart).
+        // Bound the inside case tightly (to the place radius plus a small re-placement margin) and the approach case to
+        // the 2.2x approach ring plus a margin, and keep a real hip/pouch below the eyes.
+        case HolsterPlace::hip_left: case HolsterPlace::hip_right: return {.40,1.15,0.,.95,.42,.32,.22,.19};
+        case HolsterPlace::pouch_left: case HolsterPlace::pouch_right: return {.35,1.15,0.,.95,.32,.28,.17,.15};
+        case HolsterPlace::heart_pocket: return {.12,.75,0.,.75,.32,.28,.17,.15};
+        default: return {.40,1.30,0.,1.10,.50,.40,.25,.20};
+    }
+}
+// Place band around the current head: a hip/pouch hint sits below the eyes (drop = eye.y - centre.y on +Y up), and near the
+// body laterally/forward; the Heart pocket sits lower on the chest. A point in front of the face at eye level fails.
+inline bool hint_in_body_zone(const HolsterHint& h,const Vec3& eye) noexcept {
+    if(!finite(h.centre) || !finite(eye)) return false;
+    const auto band=hint_place_band(h.place);
+    const double drop=eye.y-h.centre.y;
+    const double horizontal=std::hypot(h.centre.x-eye.x,h.centre.z-eye.z);
+    return std::isfinite(drop) && std::isfinite(horizontal) &&
+           drop>=band.min_drop && drop<=band.max_drop &&
+           horizontal>=band.min_horizontal && horizontal<=band.max_horizontal;
+}
+// A hint is shown while the hand is within the place's approach ring (hip 0.374 m, pouch/Heart 0.286 m), and the hand is
+// inside the place's radius (hip 0.17 m, pouch/Heart 0.13 m) for the gold "inside" icon. At draw time it must still be
+// near that hand in XR: a stale/mis-mapped centre (e.g. 0.7 m in front while the hand is at the hip, or a 0.36 m root step
+// lifting a gold inside hint to chest height) fails.
+inline bool hint_near_hand(const HolsterHint& h,const Vec3& hand) noexcept {
+    if(!finite(h.centre) || !finite(hand)) return false;
+    const auto band=hint_place_band(h.place);
+    const double d=length(h.centre-hand);
+    const double vertical=std::fabs(h.centre.y-hand.y);
+    const double max_d=h.inside?band.max_hand_inside:band.max_hand;
+    const double max_v=h.inside?band.max_vertical_inside:band.max_vertical;
+    return std::isfinite(d) && std::isfinite(vertical) && d<=max_d && vertical<=max_v;
+}
 // Which places a hand holding `held` can use: the same table as HolsterRig::classify (sword: shoulders, gun: hips, gadget / Heart: any,
 // empty: pouches and the pocket), narrowed by what is switched on. Swords get no hint (the shoulder is behind the head).
 // gun_hip: the hip a gun goes to (0 left, 1 right: the gun hand's own side, dxgi_probe active_hip_side).

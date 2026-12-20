@@ -82,7 +82,11 @@ public static class ModHome
                 var build = Path.Combine(dir, "build");
                 var mark = Path.Combine(build, "launcher-defaults-revision");
                 if (File.Exists(mark) && File.ReadAllText(mark).Trim() == DefaultsRevision)
-                    log?.Invoke($"Features: {Features.Apply(build, list, known)} seeded");
+                {   // Apply outside the null-conditional call: with no log callback (normal start-up) log?.Invoke(...) would
+                    // skip its arguments and never seed new default-on rows (v1786: existing homes did not get no-holster-hint).
+                    var seeded = Features.Apply(build, list, known);
+                    log?.Invoke($"Features: {seeded} seeded");
+                }
                 else
                 {   // a launcher with new defaults resets every feature once; the player's later switches are kept until the next bump
                     Features.RestoreDefaults(build, list, known, log);

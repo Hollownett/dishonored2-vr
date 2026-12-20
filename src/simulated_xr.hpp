@@ -56,6 +56,9 @@ struct Control {
     bool strict=false;XrTime now_ns{};double late_fraction=.5;unsigned skip_waits{};
 
     bool throttle_report{};unsigned fail_chains_after{};unsigned chains_created{};   // > 0: every swapchain after that many is refused (a runtime that will not create more; headset v1680)
+    // v1784 lab: a LIVE swapchain limit (the runtime's real limit): a create is refused while this many chains exist, and a
+    // destroy frees a slot so the retry after menu-chain give-way succeeds. 0 = off (existing tests unchanged).
+    unsigned live_chain_limit{};unsigned chain_limit_refusals{};
 };
 struct Summary {
     std::uint64_t waits{},begins{},ends{},layers{},protocol_errors{},chain_ops_in_frame{},subrect_layers{},call_order_errors{},late_ends{},injected_skips{},slots_skipped{},blocked_ends{}; // chain_ops_in_frame: create/destroy swapchain between begin and end (SteamVR rejects the frame)
@@ -259,7 +262,8 @@ inline XrResult XRAPI_CALL formats(XrSession,uint32_t capacity,uint32_t* count,i
 }
 inline XrResult XRAPI_CALL create_chain(XrSession,const XrSwapchainCreateInfo* info,XrSwapchain* out) {
     if(begun) ++summary.chain_ops_in_frame;
-    if(control.fail_chains_after && control.chains_created>=control.fail_chains_after) return XR_ERROR_LIMIT_REACHED;
+    if((control.fail_chains_after && control.chains_created>=control.fail_chains_after) ||
+       (control.live_chain_limit && chains.size()>=control.live_chain_limit)) {++control.chain_limit_refusals;return XR_ERROR_LIMIT_REACHED;}
     if(!info->width || !info->height || info->width>16384 || info->height>16384 || info->sampleCount!=1) return XR_ERROR_VALIDATION_FAILURE;
     auto chain=std::make_unique<Chain>();chain->info=*info;
     D3D11_TEXTURE2D_DESC desc{};desc.Width=info->width;desc.Height=info->height;desc.MipLevels=desc.ArraySize=1;

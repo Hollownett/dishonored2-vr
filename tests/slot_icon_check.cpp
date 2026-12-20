@@ -25,9 +25,11 @@ int main() {
         const auto at=[&](unsigned x,unsigned y){return &gun.rgba[(static_cast<std::size_t>(y)*gun.width+x)*4];};
         EXPECT(at(0,0)[3]==0);                       // the corner stays empty
         const unsigned c=slot_icon::side/2;EXPECT(at(c,c)[3]==255 && at(c,c)[0]>150);   // pale fill in the middle
-        unsigned y=c;while(y>0 && at(c,y)[3]>0) --y; // walk up to the edge: the last covered texels are ink
-        EXPECT(at(c,y+2)[0]<80);
+        unsigned edge_y=c;while(edge_y>0 && at(c,edge_y)[3]>0) --edge_y; // walk up to the edge: the last covered texels are ink
+        EXPECT(at(c,edge_y+2)[0]<80);
         EXPECT(slot_icon::pistol_from_blueprint(blank(16,16)).rgba.empty());   // nothing solid: no pistol
+        auto opaque=blank(64,64);for(unsigned y=0;y<64;++y) for(unsigned x=0;x<64;++x) put(opaque,x,y,220,220,210,255);
+        EXPECT(slot_icon::pistol_from_blueprint(opaque).rgba.empty());          // a full/opaque frame is not a pistol cutout
     }
     {   // the slot from art: a dark disc, a white ring recoloured cream on the approach and gold inside, a white icon turning warm inside
         auto plate=blank(32,32),ring=blank(32,32),icon=blank(16,16);
@@ -48,6 +50,12 @@ int main() {
         // v1531 (user: only the detailed game icons): any piece of art missing, no icon
         EXPECT(!slot_icon::compose(*img,HintIcon::gun,false,{&plate,&ring,nullptr}) && (*img)[c*4*slot_icon::side+c*4+3]==0);
         EXPECT(!slot_icon::compose(*img,HintIcon::heart,true,{nullptr,&ring,&icon}) && !slot_icon::compose(*img,HintIcon::gadget,true,{&plate,nullptr,&icon}));
+        // v1784 content guard: expected extraction sizes/transparent background; opaque corners reject the composition
+        EXPECT(slot_icon::art_expected(&icon,16,16,.0) && !slot_icon::art_expected(&icon,32,32,.0) && !slot_icon::art_expected(&icon,16,16,.5));
+        EXPECT(!slot_icon::art_expected(&plate,32,32,.5));   // a disc is mostly opaque; an opaque frame would fail a background test
+        auto full=blank(32,32);for(unsigned y=0;y<32;++y) for(unsigned x=0;x<32;++x) put(full,x,y,20,20,24,255);
+        EXPECT(!slot_icon::art_expected(&full,32,32,.12) && !slot_icon::art_expected(&full,32,32,.25));   // an opaque plate/ring is rejected before compose
+        EXPECT(!slot_icon::compose(*img,HintIcon::gadget,false,{&plate,&full,&icon}) && (*img)[3]==0);   // an opaque ring would fill the quad's corners: no square over the view
     }
     if(failures) return 1;
     std::printf("slot_icon_check: ok\n");return 0;

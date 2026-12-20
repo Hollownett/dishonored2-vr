@@ -941,7 +941,7 @@ public:
     // fed every render frame: 0 left hip, 1 right hip (the hip copy's frame: a parked gun), 2 left pouch, 3 right pouch (upright: the belt gadget).
     // Everything placed there by teleport is moved as the player is since (body_place: the root's motion plus this tick's predicted step and turn).
     struct Park {std::array<float,3> pos{},root{};std::array<float,9> axis{};bool root_valid{};std::uint64_t tick{};};
-    inline static std::array<Park,4> park_pose_{};inline static std::atomic<std::uint64_t> parks_placed{},parks{};   // under m_
+    static std::array<Park,4> park_pose_;inline static std::atomic<std::uint64_t> parks_placed{},parks{};   // under m_
     static void park_pose(unsigned s,const std::array<float,3>& p,const std::array<float,9>& a,const std::array<float,3>& root,bool rv) {
         std::lock_guard<std::mutex> l(m_);park_pose_[s&3u]={p,root,a,rv,GetTickCount64()};}
     // 2026-11-27 (user: "holstered weapons, mines and grenades follow the body smoothly while walking and running, never falling back and
@@ -949,7 +949,7 @@ public:
     // the body by teleport (parked copies, the belt gadget): service_hip's own prediction (held_copy::root_step / yaw_step / carry, v776-v816).
     // A parked copy placed without it sat one physics step behind the drawn body while moving (~10 cm running) and caught up at each stop.
     struct BodyCarry {std::optional<Vec3> root{};Vec3 step{};double turn{};};
-    inline static BodyCarry body_carry_{};inline static std::optional<Vec3> body_root_seen_{};inline static std::chrono::steady_clock::time_point body_root_seen_at_{};
+    static BodyCarry body_carry_;inline static std::optional<Vec3> body_root_seen_{};inline static std::chrono::steady_clock::time_point body_root_seen_at_{};
     inline static double body_yaw_seen_{},body_dt_seen_{};
     template<class Read> static void body_carry_tick(std::uintptr_t base,Read& read) {
         double yaw{};const auto now_root=player_root(base,read,&yaw);const auto at=std::chrono::steady_clock::now();const double dt=step_dt(base,read);
@@ -983,7 +983,7 @@ public:
     // it rests on the body (held_copy::rest_on_body: thin axis out of the body, face on the pouch point; the pouch pose's rows are out / along / up)
     struct Belt {const char* def{};int place{-1};std::uintptr_t ent{};std::uint32_t id{};bool shown{};std::uintptr_t game{};};
     static constexpr const char* belt_stand_in_def="models/weapons/gadgets/regular_grenade_attachment.def";   // class idEntity, both games
-    inline static std::array<Belt,2> belts_{};inline static std::array<const char*,2> belt_want_def_{};inline static std::array<std::uint64_t,2> belt_want_tick_{};   // want: under m_
+    static std::array<Belt,2> belts_;inline static std::array<const char*,2> belt_want_def_{};inline static std::array<std::uint64_t,2> belt_want_tick_{};   // want: under m_
     inline static std::array<const std::array<float,6>*,2> belt_want_bounds_{};   // under m_
     inline static std::array<std::atomic<std::uint64_t>,4> belt_svc_why{};   // v1515: service ticks (both pouches): 0 wanted, 1 no want, 2 want stale, 3 pouch pose stale
     inline static std::atomic<std::uint64_t> belt_spawns{},belt_places{},belt_faults{},belt_model_refused{};inline static std::atomic<bool> clear_belt_req_{false};
@@ -991,7 +991,7 @@ public:
         std::lock_guard<std::mutex> l(m_);belt_want_def_[side&1u]=def;belt_want_bounds_[side&1u]=bounds;belt_want_tick_[side&1u]=GetTickCount64();}
     // Each belt item as the render thread places it at its draws (entity, id, place 2/3; 0 = none) and whether it vanished on its own (looted).
     struct BeltDraw {std::uintptr_t entity{};std::uint32_t id{};int place{-1};const std::array<float,6>* bounds{};};   // bounds: v1530, as service_belt rests it
-    inline static std::array<BeltDraw,2> belt_draw_{};   // under m_
+    static std::array<BeltDraw,2> belt_draw_;   // under m_
     inline static std::array<std::atomic<bool>,2> belt_lost{};
     // v1514: each pouch's stand-in while it exists (any thread): never the game's Use target nor a claim on a draw (it never left the inventory)
     inline static std::array<std::atomic<std::uintptr_t>,2> belt_entity{};
@@ -1004,7 +1004,7 @@ public:
     static void hide_gadget(std::uintptr_t entity) noexcept {std::lock_guard<std::mutex> l(m_);gadget_hide_={entity,GetTickCount64()};}
     static void show_gadget(std::uintptr_t entity) noexcept {std::lock_guard<std::mutex> l(m_);gadget_show_=entity;gadget_hide_={};}
     inline static std::atomic<std::uint64_t> gadget_hides{},gadget_shows{};
-    struct GadgetHide {std::uintptr_t entity{};std::uint64_t tick{};};inline static GadgetHide gadget_hide_{};inline static std::uintptr_t gadget_show_{};   // under m_
+    struct GadgetHide {std::uintptr_t entity{};std::uint64_t tick{};};static GadgetHide gadget_hide_;inline static std::uintptr_t gadget_show_{};   // under m_
     inline static std::uintptr_t gadget_hidden_{};inline static std::uint32_t gadget_hidden_id_{};   // game thread
     template<class Read> static void service_gadget_hide(std::uintptr_t base,Read& read) {
         GadgetHide h{};std::uintptr_t show{};{std::lock_guard<std::mutex> l(m_);h=gadget_hide_;show=gadget_show_;gadget_show_=0;}
@@ -1027,7 +1027,7 @@ public:
     }
     // 2026-11-27: the hip copy the render thread re-places at its draws (dxgi_probe publish_weapon_draw): entity, its +0xa8 id, the last teleport tick
     struct HipDraw {std::uintptr_t entity{};std::uint32_t id{};std::uint64_t tick{};};
-    inline static HipDraw hip_draw_{};   // under m_
+    static HipDraw hip_draw_;   // under m_
     static HipDraw hip_draw() {std::lock_guard<std::mutex> l(m_);return hip_draw_;}
 private:
     static Hip hip_req_; // defined after the class: clang-cl needs Hip's member initializers complete
@@ -2460,16 +2460,16 @@ private:
     // copy_ammo), else the engine gun's current ammo. The render thread keeps it on the drawn gun (voltaic_ammo_draw). build/no-voltaic-ammo-show.
     struct VoltaicAmmo {std::uintptr_t copy{},ammo{},def{};std::uint32_t copy_id{},ammo_id{};held_copy::Pose place{};};   // place: where it was bound
     struct VoltaicAmmoDraw {std::uintptr_t ammo{};std::uint32_t id{};held_copy::Pose place{};bool valid{};};
-    inline static std::array<VoltaicAmmo,2> voltaic_ammo_{};
+    static std::array<VoltaicAmmo,2> voltaic_ammo_;
     // v1549 (user, DOTO headset v145853: "when I chose the incendiary bolt for the right hand it did not appear"): a copy showed no bolt until the
     // engine gun had been seen and measured. The engine binds every bolt at one joint of the gun: sim m5 and the headset session measured the same
     // place to 0.01 mm (gun model frame), so it is the start value; a live measurement still replaces it
     inline static std::optional<held_copy::Pose> voltaic_ammo_place_=game_traits::ranged_player_weapon_is_voltaic?std::optional<held_copy::Pose>(held_copy::Pose{
         {.0541108,-.0402974,-.0320103},{Vec3{-.0800051,.996082,.0376864},Vec3{.953428,.0875001,-.288649},Vec3{-.290816,.0128378,-.956693}}}):std::nullopt;
-    inline static std::array<VoltaicAmmoDraw,2> voltaic_ammo_draw_{};   // under m_
+    static std::array<VoltaicAmmoDraw,2> voltaic_ammo_draw_;   // under m_
     inline static std::atomic<std::uint64_t> voltaic_ammo_spawns{},voltaic_ammo_hides{},voltaic_ammo_measures{},voltaic_ammo_drops{},voltaic_ammo_faults{};
     inline static std::atomic<int> voltaic_ammo_source{};   // 0 none, 1 the engine gun, 2 the copy's own default
-    struct VoltaicVote {held_copy::Pose place{};unsigned n{};int source{};};inline static std::array<VoltaicVote,4> voltaic_votes_{};   // game thread
+    struct VoltaicVote {held_copy::Pose place{};unsigned n{};int source{};};static std::array<VoltaicVote,4> voltaic_votes_;   // game thread
     // v1519 diagnostics (status voltaic_ammo.steady; sim e4: 1764 engine samples, not one vote): how steady the engine gun's bolt place is from one
     // game tick to the next, measured three ways: [0] ammo entity frame on the gun's entity frame (the place used), [1] ammo entity frame on the gun's
     // render model frame (+0x1860), [2] ammo render model frame on the gun's render model frame. Per way: pairs, pairs within 3 mm / 2 deg, mean and
@@ -2483,7 +2483,7 @@ private:
                 ++n;sum_mm+=mm;max_mm=std::max(max_mm,mm);max_deg=std::max(max_deg,deg);if(mm<3. && deg<2.) ++steady;
             }
             prev=p;}};
-    inline static std::array<PlaceSteady,3> voltaic_place_steady_{};inline static std::array<Vec3,6> voltaic_place_last_{};inline static unsigned voltaic_place_last_n_{};
+    static std::array<PlaceSteady,3> voltaic_place_steady_;inline static std::array<Vec3,6> voltaic_place_last_{};inline static unsigned voltaic_place_last_n_{};
     inline static std::array<std::atomic<int>,2> voltaic_ammo_src_{};inline static std::atomic<std::uint64_t> voltaic_ammo_rebinds{};
 public:
     inline static std::atomic<bool> voltaic_ammo_on{true};
@@ -2498,7 +2498,7 @@ public:
     // v1560 (user, DOTO headset v145867: "the bolt leaves the rail when I pick up a glass or a bottle" on the LEFT hand; bolt-probe: the left forearm
     // carried the ENGINE's own gun, the hand's lead was the glass, the gun's loaded bolt drew 225-248 mm from the gun and turned): the engine gun's
     // loaded bolt, read once a game tick, so the render thread stages it on the gun as drawn (dxgi_probe voltaic_native_bolt_kid)
-    inline static VoltaicAmmoDraw voltaic_native_ammo_{};   // under m_
+    static VoltaicAmmoDraw voltaic_native_ammo_;   // under m_
     static VoltaicAmmoDraw voltaic_native_ammo() {std::lock_guard<std::mutex> l(m_);return voltaic_native_ammo_;}
     template<class Read> static void publish_native_voltaic_ammo(std::uintptr_t base,Read& read) {
         VoltaicAmmoDraw d{};
@@ -3378,7 +3378,7 @@ private:
     // What the engine did with the held copy since the last placement: the distance from its entity origin (and its model's) to this tick's
     // target, every placement (follow) and at the first one after a pause of the service (an authored window, the slide: 5-7 m before v1593).
     struct HeldGap {std::uintptr_t ent{};std::uint64_t ms{};};
-    inline static std::array<HeldGap,2> held_gap_{};
+    static std::array<HeldGap,2> held_gap_;
     inline static std::array<std::atomic<float>,2> held_follow_mm{},window_entity_mm{},window_model_mm{},window_entity_max_mm{};
     inline static std::array<std::atomic<std::uint32_t>,2> window_ms{},windows{};
     template<class Read> static void held_gap_note(Read& read,unsigned side,std::uintptr_t ent,const Vec3& target) {
@@ -3792,4 +3792,16 @@ inline NativeWeaponHands::Copy NativeWeaponHands::published_{};
 inline NativeWeaponHands::PropFlight NativeWeaponHands::prop_{};
 inline NativeWeaponHands::Hip NativeWeaponHands::hip_req_{};
 inline NativeWeaponHands::HipExchange NativeWeaponHands::hip_exchange_{};
+inline std::array<NativeWeaponHands::Park,4> NativeWeaponHands::park_pose_{};
+inline NativeWeaponHands::BodyCarry NativeWeaponHands::body_carry_{};
+inline std::array<NativeWeaponHands::Belt,2> NativeWeaponHands::belts_{};
+inline std::array<NativeWeaponHands::BeltDraw,2> NativeWeaponHands::belt_draw_{};
+inline NativeWeaponHands::GadgetHide NativeWeaponHands::gadget_hide_{};
+inline NativeWeaponHands::HipDraw NativeWeaponHands::hip_draw_{};
+inline std::array<NativeWeaponHands::VoltaicAmmo,2> NativeWeaponHands::voltaic_ammo_{};
+inline std::array<NativeWeaponHands::VoltaicAmmoDraw,2> NativeWeaponHands::voltaic_ammo_draw_{};
+inline std::array<NativeWeaponHands::VoltaicVote,4> NativeWeaponHands::voltaic_votes_{};
+inline std::array<NativeWeaponHands::PlaceSteady,3> NativeWeaponHands::voltaic_place_steady_{};
+inline NativeWeaponHands::VoltaicAmmoDraw NativeWeaponHands::voltaic_native_ammo_{};
+inline std::array<NativeWeaponHands::HeldGap,2> NativeWeaponHands::held_gap_{};
 } // namespace d2vr

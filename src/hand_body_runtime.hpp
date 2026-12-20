@@ -274,7 +274,7 @@ private:
     inline static std::atomic<bool> active_{},stop_requested_{},legacy_stuck_{},compound_{},compound_fallen_{},legacy_compound_servo_{};inline static std::atomic<unsigned> compound_create_failures_{};
     inline static std::atomic<unsigned char> compound_quality_{hand_compound::quality_critical};
     inline static std::mutex held_mutex_;inline static std::array<hand_compound::Children,2> held_want_{};inline static std::array<std::uint64_t,2> held_version_{};   // render -> dispatcher
-    struct HeldApplied {std::uint32_t handle{0xffffffffu};std::uint64_t version{};};inline static std::array<HeldApplied,2> held_applied_{};   // dispatcher thread
+    struct HeldApplied {std::uint32_t handle{0xffffffffu};std::uint64_t version{};};static std::array<HeldApplied,2> held_applied_;   // dispatcher thread
     inline static std::atomic<unsigned> dispatch_inflight_{};
     inline static std::uintptr_t base_{};inline static Read read_{};inline static Logic logic_{};inline static Camera camera_{};
     inline static std::filesystem::path output_;
@@ -621,5 +621,6 @@ private:
         if(writer_.joinable()) writer_.join();
     }
 };
+inline std::array<HandBodyRuntime::HeldApplied,2> HandBodyRuntime::held_applied_{};
 
 } // namespace d2vr

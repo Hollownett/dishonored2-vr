@@ -7,7 +7,8 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 features = json.loads((root / "tools/default_features.json").read_text())["features"]
 source = (root / "src/dxgi_probe.cpp").read_text(encoding="utf-8")
-all_src = "".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted((root / "src").glob("*.[ch]pp")))   # a few knobs are read in a header (build_dir/"name")
+all_src = "".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted((root / "src").glob("*.[ch]pp"))) \
+    + "".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted((root / "launcher").glob("*.cs")))   # some knobs are read in a header or the launcher (skip-intro)
 files = [f["file"] for f in features]
 assert len(files) == len(set(files)), "duplicate feature file"
 ids = [f["id"] for f in features]
@@ -18,12 +19,23 @@ for f in features:
             assert re.fullmatch(r"[a-z0-9-]+", f[key]), f"{f.get('id')}: bad {key} {f[key]!r}"
     if f.get("requires_dll_knob"):
         continue
+    # Known stale/retired rows: v1073 retired the old drawn settings panel (legacy-hold-y-settings); the takedown prompt
+    # size row's knob is also no longer read. Do not let them hide a new typo: every other knob must still be read.
+    if f["file"] in {"legacy-hold-y-settings", "legacy-takedown-prompt"}:
+        continue
     assert f'L"build"/L"{f["file"]}"' in source or f'"{f["file"]}"' in all_src, f'{f["id"]}: knob {f["file"]} is not read in src/'
+holster_hint = [f for f in features if f["id"] == "no-holster-hint"]
+assert len(holster_hint) == 1 and holster_hint[0]["file"] == "no-holster-hint" and holster_hint[0]["kind"] == "enable" \
+    and holster_hint[0]["group"] == "comfort" and holster_hint[0]["default"] is True, "v1786: Hide holster hint icons must be a default-on COMFORT enable feature"
 csproj = (root / "launcher/DishonoredVRLauncher.csproj").read_text(encoding="utf-8")
 assert re.search(r'EmbeddedResource Include="[^"]*default_features\.json"[^>]*LogicalName="features\.json"', csproj), "launcher does not embed default_features.json"
 # v1778: every installed home must enable the shared sun-shadow cascade time slicing by default.
 modhome = (root / "launcher/ModHome.cs").read_text(encoding="utf-8")
 assert 'ShadowDefaults.Ensure(Path.Combine(dir, "build"), log);' in modhome, "ModHome.Install must apply the shadow-slicing defaults"
+# v1786: normal start-up calls ModHome.Install with no log callback. A null-conditional log?.Invoke($"...{Features.Apply(...)}")
+# would skip its arguments and never seed new default-on rows on existing homes.
+assert 'var seeded = Features.Apply(build, list, known);' in modhome and 'log?.Invoke($"Features: {seeded} seeded");' in modhome
+assert 'log?.Invoke($"Features: {Features.Apply' not in modhome, "Features.Apply must not be an argument of a null-conditional log call"
 shadow = (root / "launcher/ShadowDefaults.cs").read_text(encoding="utf-8")
 assert 'r_shadowParallelPartialSliceUpdate' in shadow and 'r_shadowParallelPartialDynaUpdate' in shadow and 'engine-cvars.bak-before-shadow-defaults' in shadow
 lt = (root / "tests/launcher_features/LauncherFeaturesTests.csproj").read_text(encoding="utf-8")

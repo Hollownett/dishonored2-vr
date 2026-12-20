@@ -107,12 +107,20 @@ GameArt styled(std::uint32_t n,Sdf sdf,Detail detail,double ink_width=2.4) {
     return out;
 }
 // The pistol of a blueprint drawing in the wheel style, n x n (empty when the drawing has no solid part).
-inline GameArt pistol_from_blueprint(const GameArt& bp,std::uint32_t n=side) {
+inline GameArt pistol_from_blueprint(const GameArt& bp,std::uint32_t n=side,bool legacy=false) {
     const auto m=blueprint_mask(bp);if(m.empty()) return {};
     const int w=static_cast<int>(bp.width),h=static_cast<int>(bp.height);
     int x0=w,x1=-1,y0=h,y1=-1;
     for(int y=0;y<h;++y) for(int x=0;x<w;++x) if(m[static_cast<std::size_t>(y)*w+x]) {x0=std::min(x0,x);x1=std::max(x1,x);y0=std::min(y0,y);y1=std::max(y1,y);}
     if(x1<x0 || x1-x0<8 || y1-y0<8) return {};
+    // A real blueprint has a transparent background: the pistol is a solid body in a partly empty drawing. An opaque/wrong
+    // bitmap (or an image whose alpha was lost) makes the mask the whole frame; drawing that would fill the slot with a pale
+    // square instead of a pistol. Reject it rather than showing foreign content.
+    if(!legacy) {
+        std::size_t solid{};for(const auto v:m) solid+=v?1u:0u;
+        if(!solid || solid>static_cast<std::size_t>(w)*static_cast<std::size_t>(h)*3/5) return {};
+        if(x1-x0+1>w*9/10 || y1-y0+1>h*9/10) return {};
+    }
     const auto dist=inside_distance(m,w,h);
     const double span=std::max(x1-x0+1,y1-y0+1)*1.04,scale=span/n,cx=(x0+x1+1)/2.,cy=(y0+y1+1)/2.;   // texels of the drawing per output texel
     const auto src=[&](double x,double y,int& X,int& Y) {X=static_cast<int>(std::floor(cx+(x-n/2.)*scale));Y=static_cast<int>(std::floor(cy+(y-n/2.)*scale));return X>=0 && Y>=0 && X<w && Y<h;};
@@ -151,9 +159,17 @@ inline void over(std::vector<double>& dst,std::uint32_t n,const GameArt& art,dou
 constexpr Rgb ring_cream{237,227,209},ring_gold{255,204,92};
 struct Art {const GameArt* plate{};const GameArt* ring{};const GameArt* icon{};};
 inline bool complete(const GameArt* a) noexcept {return a && a->width && a->height && a->rgba.size()>=static_cast<std::size_t>(a->width)*a->height*4;}
+// Extracted slot art must be the expected key (size) and have a transparent background. A wrong/mis-extracted bitmap (a
+// full-screen UI frame or an opaque square) would otherwise be shown as the icon's content.
+inline bool art_expected(const GameArt* a,std::uint32_t w,std::uint32_t h,double min_transparent) noexcept {
+    if(!complete(a) || a->width!=w || a->height!=h) return false;
+    std::size_t clear{};const std::size_t count=static_cast<std::size_t>(w)*h;
+    for(std::size_t i=0;i<count;++i) if(a->rgba[i*4+3]<64) ++clear;
+    return std::isfinite(min_transparent) && static_cast<double>(clear)/static_cast<double>(count)>=min_transparent;
+}
 // The slot image at full strength (game_xr scales its alpha by the hint's strength on the approach). inside: the gold ring and a warm icon.
 // Written into out (64 KB: keep it off small thread stacks). False (and out empty) without all three pieces of art: no icon.
-inline bool compose(Image& out,HintIcon icon,bool inside,const Art& art) {
+inline bool compose(Image& out,HintIcon icon,bool inside,const Art& art,bool legacy=false) {
     out.fill(0);
     if(!complete(art.plate) || !complete(art.ring) || !complete(art.icon)) return false;
     constexpr std::uint32_t n=side;std::vector<double> c(static_cast<std::size_t>(n)*n*4);
@@ -166,6 +182,14 @@ inline bool compose(Image& out,HintIcon icon,bool inside,const Art& art) {
         const double a=c[i*4+3];if(a<=1e-6) continue;
         for(int k=0;k<3;++k) out[i*4+k]=static_cast<std::uint8_t>(std::lround(std::clamp(c[i*4+k]/a,0.,1.)*255));
         out[i*4+3]=static_cast<std::uint8_t>(std::lround(std::clamp(a,0.,1.)*255));
+    }
+    // The wheel's slot is a disc with transparent corners. Opaque corners mean the plate/icon art is not the expected
+    // cutout (e.g. a full-screen or opaque-background image); draw nothing rather than a solid rectangle over the view.
+    if(!legacy) {
+        const auto corner_alpha=[&](std::uint32_t x,std::uint32_t y) {return out[(static_cast<std::size_t>(y)*n+x)*4+3];};
+        if(corner_alpha(0,0)>32 || corner_alpha(n-1,0)>32 || corner_alpha(0,n-1)>32 || corner_alpha(n-1,n-1)>32) {
+            out.fill(0);return false;
+        }
     }
     return true;
 }

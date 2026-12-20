@@ -42,7 +42,7 @@ class Case(unittest.TestCase):
         self.home = modhome.mod_home_dir(self.f.prefix)
 
     def make_zip(self, backslash=True, tamper=False, blocked=False, game_sha=None, name="rel.zip"):
-        dll = b"MZ mod dll v999" + ("\0no-run-root-gate\0prompt-target-anchor\0no-alternate-upscalers\0world-hand-depth\0").encode("utf-16le")
+        dll = b"MZ mod dll v999" + ("\0note-tablet\0spacewarp\0no-run-root-gate\0prompt-target-anchor\0no-alternate-upscalers\0world-hand-depth\0").encode("utf-16le")
         manifest = {"dll_name": "d2vr_render_probe_arm_v999.dll", "sha256": sha(dll),
                     "game_sha256": game_sha or self.f.exe_sha256}
         if blocked:

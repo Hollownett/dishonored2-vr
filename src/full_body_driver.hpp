@@ -183,6 +183,10 @@ struct Diagnostic {
     double root_gap_m{};      // horizontal distance at publish between the render-thread anchor root and the last arm-upload root (diagnostic only)
     bool root_gap_valid{};    // the gap above was measured: both the anchor root and an arm-upload root were known at publish
     std::uint64_t root_gap_publishes{};   // publishes with root_gap_m > 1e-6 (cumulative since the driver was built; clear() keeps it)
+    // The solve's published root vs the root the body upload drew with. The hip/pouch hint used to move its solve-frame pelvis
+    // by the wrong pair (anchor_root - uploaded root, always 0) and miss this real step; it is now exposed for the root guard
+    // and diagnostics. Translation only; the drawn pelvis itself comes from upload_pelvis_in().
+    Vec3 solve_to_upload_root{};bool solve_to_upload_root_valid{};double solve_to_upload_root_gap_m{};
     double root_turn{},follow_delta{};    // rad about +Z, solve -> the last arm upload: how far the player root turned, and how much of that NativeTurning's head-follow did (the carry leaves that part out)
     Tracking tracking{};
     std::uint64_t revision{},solved_revision{},fit_revision{},callback_serial{},body_callback{},arm_callback[2]{};
@@ -768,6 +772,11 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);auto d=diag_;d.root_gap_publishes=root_gap_publishes_;
         if(have_root_last_)d.current_root={root_last_.p,{rotated(root_last_.q,{1,0,0}),rotated(root_last_.q,{0,1,0}),rotated(root_last_.q,{0,0,1})}};
         d.current_root_valid=have_root_last_;
+        if(have_root_solved_ && have_root_last_) {
+            d.solve_to_upload_root=root_last_.p-root_solved_.p;
+            d.solve_to_upload_root_gap_m=length(d.solve_to_upload_root);
+            d.solve_to_upload_root_valid=std::isfinite(d.solve_to_upload_root_gap_m);
+        }
         d.tracking=track_;d.revision=revision_;d.solved_revision=solved_revision_;d.fit_revision=fit_revision_;d.fit=fit_;
         d.output_age_seconds=have_out_?std::chrono::duration<double>(std::chrono::steady_clock::now()-last_).count():0;
         d.scale=solver_.scale();d.arm_scale=solver_.arm_scale();

@@ -6,6 +6,7 @@
 #include <d3dcompiler.h>
 #include <optional>
 #include <array>
+#include <cstring>
 
 namespace d2vr {
 struct NativeArtRect {float left{},top{},right{},bottom{};};
@@ -98,9 +99,7 @@ class NativeEyeArt {
     Ptr<ID3D11BlendState> premultiplied_,straight_;
     static void checked(HRESULT value){if(FAILED(value))throw std::runtime_error("Native eye artwork graphics operation failed");}
 public:
-    explicit NativeEyeArt(ID3D11Device* device):device_(device),state_(device){
-        device_->GetImmediateContext(&context_);
-        constexpr char source[]=R"HLSL(
+    static const char* shader_source() noexcept {return R"HLSL(
 Texture2D nativeArt:register(t0);SamplerState artSampler:register(s0);
 cbuffer Layout:register(b0){float4 rect;float4 crop;}
 struct V{float4 pos:SV_POSITION;float2 uv:TEXCOORD0;};
@@ -132,15 +131,18 @@ float4 PSWhite(V v):SV_TARGET{float4 c=PS(v);const float3 s=c.rgb/max(c.a,1e-3);
 float4 PSUnback(V v):SV_TARGET{float4 c=PS(v);const float edge=smoothstep(.85,1.38,length((v.uv-.5)*2));
     const float bgA=.502+.498*edge,a=saturate((c.a-bgA)/max(1-bgA,1e-3));
     return Unframe(v.uv,float4(min(max(c.rgb-float3(.046,.050,.056)*lerp(1.,.6,edge)*(1-a),0),a),a));}
-)HLSL";
-        Ptr<ID3DBlob> vs,ps,errors;checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors));
-        checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors));
+)HLSL";}
+    explicit NativeEyeArt(ID3D11Device* device):device_(device),state_(device){
+        device_->GetImmediateContext(&context_);
+        const char* source=shader_source();const auto source_size=std::strlen(source);
+        Ptr<ID3DBlob> vs,ps,errors;checked(::d2vr::shader_cache::d3d_compile(source,source_size,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors));
+        checked(::d2vr::shader_cache::d3d_compile(source,source_size,nullptr,nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors));
         checked(device_->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&vs_));checked(device_->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&ps_));
-        Ptr<ID3DBlob> key;checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PSKey","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&key,&errors));
+        Ptr<ID3DBlob> key;checked(::d2vr::shader_cache::d3d_compile(source,source_size,nullptr,nullptr,nullptr,"PSKey","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&key,&errors));
         checked(device_->CreatePixelShader(key->GetBufferPointer(),key->GetBufferSize(),nullptr,&ps_key_));
-        Ptr<ID3DBlob> unback;checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PSUnback","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&unback,&errors));
+        Ptr<ID3DBlob> unback;checked(::d2vr::shader_cache::d3d_compile(source,source_size,nullptr,nullptr,nullptr,"PSUnback","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&unback,&errors));
         checked(device_->CreatePixelShader(unback->GetBufferPointer(),unback->GetBufferSize(),nullptr,&ps_unback_));
-        Ptr<ID3DBlob> white;checked(::d2vr::shader_cache::d3d_compile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"PSWhite","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&white,&errors));
+        Ptr<ID3DBlob> white;checked(::d2vr::shader_cache::d3d_compile(source,source_size,nullptr,nullptr,nullptr,"PSWhite","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&white,&errors));
         checked(device_->CreatePixelShader(white->GetBufferPointer(),white->GetBufferSize(),nullptr,&ps_white_));
         D3D11_BUFFER_DESC b{};b.ByteWidth=32;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;b.Usage=D3D11_USAGE_DEFAULT;checked(device_->CreateBuffer(&b,nullptr,&constants_));
         D3D11_SAMPLER_DESC s{};s.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;s.MaxLOD=D3D11_FLOAT32_MAX;checked(device_->CreateSamplerState(&s,&sampler_));
@@ -149,6 +151,18 @@ float4 PSUnback(V v):SV_TARGET{float4 c=PS(v);const float edge=smoothstep(.85,1.
         D3D11_BLEND_DESC blend{};auto& target=blend.RenderTarget[0];target.BlendEnable=TRUE;target.SrcBlend=D3D11_BLEND_ONE;target.DestBlend=D3D11_BLEND_INV_SRC_ALPHA;target.BlendOp=D3D11_BLEND_OP_ADD;
         target.SrcBlendAlpha=D3D11_BLEND_ONE;target.DestBlendAlpha=D3D11_BLEND_INV_SRC_ALPHA;target.BlendOpAlpha=D3D11_BLEND_OP_ADD;target.RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL;
         checked(device_->CreateBlendState(&blend,&premultiplied_));target.SrcBlend=D3D11_BLEND_SRC_ALPHA;checked(device_->CreateBlendState(&blend,&straight_));
+    }
+    // Compile every entry point into the disk cache without a device: the first prompt, marker or crosshair
+    // in gameplay used to create this object and compile its shaders on the render thread.
+    static void warm_cache() noexcept {
+        try {
+            const char* source=shader_source();const auto source_size=std::strlen(source);
+            for(const char* entry:{"VS","PS","PSKey","PSUnback","PSWhite"}) {
+                Microsoft::WRL::ComPtr<ID3DBlob> blob,errors;
+                (void)::d2vr::shader_cache::d3d_compile(source,source_size,nullptr,nullptr,nullptr,entry,
+                    entry[0]=='V'?"vs_5_0":"ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&blob,&errors);
+            }
+        } catch(...) {}
     }
     NativeEyeArtResult draw(ID3D11Texture2D* eye,ID3D11Texture2D* art,const D3D11_BOX& crop,NativeArtRect rect,DXGI_FORMAT format,bool premultiplied=true,DXGI_FORMAT source_format=DXGI_FORMAT_UNKNOWN,bool keyed_replace=false,bool unback=false,bool whiten=false){ // whiten: premultiplied art lit toward white (the game crosshair); unback: with keyed_replace, the wheel layer un-composited
         NativeEyeArtResult out{};

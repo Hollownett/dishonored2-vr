@@ -39,7 +39,7 @@ class SamplerLodBias {
     struct CacheEntry {ID3D11SamplerState* sampler{};ID3D11SamplerState* resolved{};std::uint32_t generation{};float bias{};};
     struct CacheSet {std::array<CacheEntry,2> entries{};unsigned next{};};
     static constexpr std::size_t cache_sets=256;
-    inline static thread_local std::array<CacheSet,cache_sets> cache_{};
+    static thread_local std::array<CacheSet,cache_sets> cache_;
     inline static std::atomic<std::uint32_t> generation_{1};
     inline static std::shared_mutex mutex_;
     inline static std::unordered_map<ID3D11SamplerState*,Entry> map_;
@@ -161,4 +161,5 @@ public:
     }
     static std::size_t cached() {std::shared_lock<std::shared_mutex> read(mutex_);return map_.size();}
 };
+inline thread_local std::array<SamplerLodBias::CacheSet,SamplerLodBias::cache_sets> SamplerLodBias::cache_{};
 } // namespace d2vr

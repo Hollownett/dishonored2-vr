@@ -43,7 +43,7 @@ public:
         rebuild_mass_rva=0xc90a90,capsule_vtable_rva=0x1ec1c98,box_vtable_rva=0x1ec1ba8,compound_vtable_rva=0x1ec1328;
     struct Counters {std::atomic<std::uint64_t> shape_builds{},capsules{},boxes{},box_reuses{},children{},compound_builds{},set_shapes{},set_shape_refused{},
                                               creates{},held_sets{},held_refused{},build_failures{},mass_rebuild_skipped{},box_cache_full{};std::atomic<unsigned> last_children{};};
-    inline static Counters counters{};
+    static Counters counters;
 
     static bool verify(std::uintptr_t base,HandBodyNative::Read read,std::string& why) {
         for(const auto& pin:pins) {
@@ -239,5 +239,6 @@ private:
         return reinterpret_cast<std::uintptr_t>(shape);
     }
 };
+inline HandCompoundNative::Counters HandCompoundNative::counters{};
 
 } // namespace d2vr

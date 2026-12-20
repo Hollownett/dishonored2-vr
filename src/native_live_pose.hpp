@@ -130,7 +130,7 @@ private:
     using Apply=std::uintptr_t(__fastcall*)(void*,unsigned);
     using Adder=void(__fastcall*)(void*,unsigned,short,unsigned,char,const float*,const float*);
     inline static void* target_{};inline static Apply original_{};inline static Adder adder_{};
-    inline static std::mutex m_;inline static std::array<Slot,2> slots_{};inline static Head head_{};
+    inline static std::mutex m_;static std::array<Slot,2> slots_;static Head head_;
     inline static std::array<std::atomic<std::uintptr_t>,2> comp_{};inline static std::atomic<std::uintptr_t> head_comp_{};
     inline static std::atomic<bool> latched_{};inline static std::atomic<unsigned> last_start_refusal_{refusals};
     static void start_refused(Refusal r) {refused_[r].fetch_add(1,std::memory_order_relaxed);last_start_refusal_.store(r,std::memory_order_relaxed);}
@@ -363,4 +363,6 @@ private:
         }
     }
 };
+inline std::array<NativeLivePose::Slot,2> NativeLivePose::slots_{};
+inline NativeLivePose::Head NativeLivePose::head_{};
 }

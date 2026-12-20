@@ -392,14 +392,14 @@ private:
     inline static std::vector<Tracked> tracked_;   // game thread only
     inline static std::vector<Flying> flights_;    // game thread only (flights())
     static constexpr double settle_watch_s=3.,probe_after_s=1.,path_dt=.02,path_hide_m=.5;static constexpr unsigned path_steps=100;   // v1514: the throw's prediction
-    inline static ThrowPrediction prediction_{};   // under m_
+    static ThrowPrediction prediction_;   // under m_
     // v1522: the predicted landing of the last throw (game thread only): where, the frame, what it met (an NPC: its entity, id and origin then)
     struct Landing {std::uint64_t seq{};bool landed{},npc{};std::array<float,3> at{};std::array<float,9> rows{};Vec3 dir{};std::optional<WorldTraceHit> hit;
         std::uintptr_t entity{};std::uint32_t id{};std::array<float,3> origin{};std::array<float,3> launch{};};   // launch: the hand at the release (find_placed)
-    inline static Landing landing_{};
-    inline static std::atomic<std::uint64_t> ghost_seq_{0};inline static GhostLatch ghost_{};inline static RestickResult restick_result_{};   // ghost_, restick_result_ under m_
+    static Landing landing_;
+    inline static std::atomic<std::uint64_t> ghost_seq_{0};static GhostLatch ghost_;static RestickResult restick_result_;   // ghost_, restick_result_ under m_
     struct RestickCheck {std::uint64_t seq{};std::uintptr_t entity{},comp{};std::uint32_t id{};std::array<float,3> at{};unsigned frames{};};
-    inline static RestickCheck restick_check_{};   // game thread: after_m two services later
+    static RestickCheck restick_check_;   // game thread: after_m two services later
     static constexpr std::uintptr_t game_rva=0x39a5290,game_vtable=0x1c940a8,player_vtable=0x1c5e428,fsm_vtable=0x1c73d58,inventory_vtable=0x1b9a878,
         throwable_vtable=0x1b9d8b8,placeable_vtable=0x1b54538,pickable_vtable=0x1c5a3b8,loot_vtable=0x1c55bb8,body_vtable=0x1c745c8,throwable_body_vtable=0x1b64b68,
         mine_vtable=0x1b50df8,stun_mine_vtable=0x1b537e8,heart_vtable=0x1b99c68, // arkCpntMine (spring razor), arkCpntStunMine, arkCpntHeart (rtti.pkl)
@@ -1128,4 +1128,9 @@ private:
     }
 };
 inline NativeGadgetDrop::TakeResult NativeGadgetDrop::take_result_{};
+inline NativeGadgetDrop::ThrowPrediction NativeGadgetDrop::prediction_{};
+inline NativeGadgetDrop::Landing NativeGadgetDrop::landing_{};
+inline NativeGadgetDrop::GhostLatch NativeGadgetDrop::ghost_{};
+inline NativeGadgetDrop::RestickResult NativeGadgetDrop::restick_result_{};
+inline NativeGadgetDrop::RestickCheck NativeGadgetDrop::restick_check_{};
 } // namespace d2vr

@@ -666,6 +666,15 @@
    "default": true
   },
   {
+   "id": "no-holster-hint",
+   "file": "no-holster-hint",
+   "kind": "enable",
+   "group": "comfort",
+   "label": "Hide holster hint icons",
+   "help": "The small gun, gadget and Heart hint icons at the holster, belt and chest are hidden. Holstering, drawing and stowing items still work. Turn this off to show the icons again.",
+   "default": true
+  },
+  {
    "id": "diagnostics",
    "file": "diagnostics",
    "kind": "enable",

@@ -4,6 +4,7 @@
 #include "note_reading.hpp"
 #include <vector>
 #include <memory>
+#include <cstring>
 
 namespace d2vr {
 // Actual skinned triangles from the accepted native palette, in XR space.
@@ -47,9 +48,7 @@ class NoteEyeArt {
         auto* buffer=vertices_.Get();const UINT stride=sizeof(Vertex),offset=0;context_->IASetVertexBuffers(0,1,&buffer,&stride,&offset);
     }
 public:
-    explicit NoteEyeArt(ID3D11Device* device):device_(device),state_(device) {
-        device_->GetImmediateContext(&context_);
-        constexpr char shader[]=R"HLSL(
+    static const char* shader_source() noexcept {return R"HLSL(
 Texture2D art:register(t0);SamplerState linearClamp:register(s0);
 struct V{float4 p:SV_POSITION;float2 uv:TEXCOORD0;};
 V VS(float4 p:POSITION,float2 uv:TEXCOORD0){V v;v.p=p;v.uv=uv;return v;}
@@ -72,16 +71,19 @@ float4 Ring(V v){float2 dx=ddx(v.uv),dy=ddy(v.uv);float4 c=0;
 float3 Lin(float3 c){return lerp(c/12.92,pow(max((c+.055)/1.055,0),2.4),step(.04045,c));}
 float4 PSRing(V v):SV_TARGET{return Ring(v);}
 float4 PSRingSrgb(V v):SV_TARGET{const float4 c=Ring(v);return float4(Lin(c.rgb),c.a);}
-)HLSL";
+)HLSL";}
+    explicit NoteEyeArt(ID3D11Device* device):device_(device),state_(device) {
+        device_->GetImmediateContext(&context_);
+        const char* shader=shader_source();const auto shader_size=std::strlen(shader);
         Ptr<ID3DBlob> vs,ps,errors;
-        checked(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors));
-        checked(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors));
+        checked(::d2vr::shader_cache::d3d_compile(shader,shader_size,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&vs,&errors));
+        checked(::d2vr::shader_cache::d3d_compile(shader,shader_size,nullptr,nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ps,&errors));
         checked(device_->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&vs_));
         checked(device_->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&ps_));
         try { // the ring is optional: shaders that fail to build leave the note page as it was, and a ring draw then throws (the wheel falls back to its quad)
             for(const bool srgb:{false,true}) {
                 Ptr<ID3DBlob> ring,ring_errors;
-                checked(::d2vr::shader_cache::d3d_compile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,srgb?"PSRingSrgb":"PSRing","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ring,&ring_errors));
+                checked(::d2vr::shader_cache::d3d_compile(shader,shader_size,nullptr,nullptr,nullptr,srgb?"PSRingSrgb":"PSRing","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&ring,&ring_errors));
                 checked(device_->CreatePixelShader(ring->GetBufferPointer(),ring->GetBufferSize(),nullptr,srgb?&ps_ring_srgb_:&ps_ring_));
             }
         } catch(const std::runtime_error&) {ps_ring_.Reset();ps_ring_srgb_.Reset();}
@@ -96,6 +98,18 @@ float4 PSRingSrgb(V v):SV_TARGET{const float4 c=Ring(v);return float4(Lin(c.rgb)
         checked(device_->CreateBlendState(&b,&blend_));
         D3D11_SAMPLER_DESC s{};s.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;s.MaxLOD=D3D11_FLOAT32_MAX;
         checked(device_->CreateSamplerState(&s,&sampler_));
+    }
+    // Compile the note and hand-wheel ring entries into the disk cache during the menus (no device needed).
+    // The hand wheel's ring is first used in gameplay and triggered a cold compile when the wheel opened.
+    static void warm_cache() noexcept {
+        try {
+            const char* shader=shader_source();const auto shader_size=std::strlen(shader);
+            for(const char* entry:{"VS","PS","PSRing","PSRingSrgb"}) {
+                Microsoft::WRL::ComPtr<ID3DBlob> blob,errors;
+                (void)::d2vr::shader_cache::d3d_compile(shader,shader_size,nullptr,nullptr,nullptr,entry,
+                    entry[0]=='V'?"vs_5_0":"ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&blob,&errors);
+            }
+        } catch(...) {}
     }
     void draw(ID3D11Texture2D* eye,ID3D11Texture2D* art,DXGI_FORMAT format,const D3D11_BOX& crop,
             const XrView& view,const NotePanelReceipt& panel,const std::array<NoteHandReceipt,2>& hands,bool ring=false) {

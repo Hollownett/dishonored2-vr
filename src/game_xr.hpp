@@ -9,6 +9,7 @@
 #include <functional>
 #include "holster_hint.hpp"
 #include "slot_icon.hpp"
+#include "menu_chain_policy.hpp"
 #include "game_profile.hpp"
 #include "alternate_eye.hpp"
 #include "frame_pacer.hpp"
@@ -287,6 +288,7 @@ private:
     XrSwapchain pointer_chain_{};
     std::array<XrSwapchain,2> holster_chain_{};std::array<std::vector<XrSwapchainImageD3D11KHR>,2> holster_images_;   // 2026-11-27 holster / pouch hint per hand
     std::array<std::optional<HolsterHint>,2> holster_hint_{};UINT64 holster_hint_tick_{};
+    std::uint64_t holster_hint_pose_epoch_{},holster_hint_reference_epoch_{};
     // 2026-11-28 the slot icons (slot_icon.hpp): 3 icons x (approach, inside), composed once per art generation in prepare_overlays (~50 ms)
     std::unique_ptr<std::array<slot_icon::Image,6>> slot_icons_;std::unique_ptr<slot_icon::Image> slot_frame_;std::uint64_t slot_icons_gen_{};
     std::array<bool,3> slot_ready_{};   // per HintIcon: its art was imported (v1531: no art, no icon)
@@ -1230,12 +1232,27 @@ private:
         const auto [utc,local]=wall_stamps_();
         observe_xr_event(format_chain_event(create,name,width,height,frame_open_,reinterpret_cast<std::uintptr_t>(chain),utc,local,decision.suppressed_before).c_str());
     }
+    void pool_give_way_for_create_(const char* name) noexcept {
+        // v1692 (headset v1691: the weapon wheel's world UI surface refused, -10, every frame): a generated-frame pool gives way.
+        if(std::string_view(name).rfind("Create spacewarp",0)!=0 && !gen_stores_on_() && sl_pools_>2) {sl_pool_cap_=std::min(sl_pool_cap_,sl_pools_-1);++sl_pool_yields_;}
+    }
     void create_overlay_chain(const XrSwapchainCreateInfo& info,XrSwapchain& chain,const char* name) {
         count_chain_op();
-        try {checked(api<PFN_xrCreateSwapchain>("xrCreateSwapchain",instance_)(session_,&info,&chain),name);}
-        catch(const XrOperationError& e) {   // v1692 (headset v1691: the weapon wheel's world UI surface refused, -10, every frame): a generated-frame pool gives way
-            if(e.result==XR_ERROR_LIMIT_REACHED && std::string_view(name).rfind("Create spacewarp",0)!=0 && !gen_stores_on_() && sl_pools_>2) {sl_pool_cap_=std::min(sl_pool_cap_,sl_pools_-1);++sl_pool_yields_;}
-            throw;}chain_sizes_[chain]={info.width,info.height};chain_generations_[chain]=++chain_generation_counter_;
+        const auto attempt=[&] {checked(api<PFN_xrCreateSwapchain>("xrCreateSwapchain",instance_)(session_,&info,&chain),name);};
+        try {attempt();}
+        catch(const XrOperationError& e) {
+            // v1784: only real limit pressure retires one idle menu surface; the retire runs on the Present thread, where the
+            // menu chains are managed (never from the presenter/reserved-slot thread). No timer.
+            if(e.result==XR_ERROR_LIMIT_REACHED && present_thread_id_set_ && std::this_thread::get_id()==present_thread_id_ && !frame_open_ && give_way_idle_menu_chain_(chain,name)) {
+                try {attempt();}
+                catch(const XrOperationError& e2) {++menu_give_way_retry_failures_;pool_give_way_for_create_(name);throw;}
+                chain_sizes_[chain]={info.width,info.height};chain_generations_[chain]=++chain_generation_counter_;
+                log_chain_event_(true,name,info.width,info.height,chain);return;
+            }
+            pool_give_way_for_create_(name);   // v1692: a generated-frame pool gives way
+            throw;
+        }
+        chain_sizes_[chain]={info.width,info.height};chain_generations_[chain]=++chain_generation_counter_;
         log_chain_event_(true,name,info.width,info.height,chain);
     }
     void destroy_overlay_chain(XrSwapchain chain,const char* name) {
@@ -1444,11 +1461,38 @@ private:
     std::optional<XrCompositionLayerQuad> holster_layer(unsigned h) {
         const auto& hint=holster_hint_[h&1u];
         const unsigned icon=hint?std::min(static_cast<unsigned>(hint->icon),2u):0u;
-        if(!hint || !views_valid_ || !holster_chain_[h&1u] || !slot_icons_ || !slot_frame_ || !slot_ready_[icon] || GetTickCount64()-holster_hint_tick_>150 || !finite(hint->centre)) return {};
+        if(!hint) return {};
+        const Vec3 hint_centre{hint->centre.x,hint->centre.y,hint->centre.z};
+        Vec3 head{};if(views_valid_) head={0.5*(views_[0].pose.position.x+views_[1].pose.position.x),
+            0.5*(views_[0].pose.position.y+views_[1].pose.position.y),
+            0.5*(views_[0].pose.position.z+views_[1].pose.position.z)};
+        // The hand the icon is for, in the same XR local space as the mapped hint. A hint is only drawn when the hand using
+        // the place is tracked and still beside it: the icon must be at the body place the hand is using, never in front of
+        // the face when the view does not look at the hip/pouch/chest.
+        const unsigned side=h&1u;Vec3 hand{};bool have_hand=false;
+        constexpr XrSpaceLocationFlags pose_flags=XR_SPACE_LOCATION_ORIENTATION_VALID_BIT|XR_SPACE_LOCATION_POSITION_VALID_BIT;
+        if((grip_tracked_hands&(1u<<side)) && (grip_locations[side].locationFlags&pose_flags)==pose_flags) {
+            hand={grip_locations[side].pose.position.x,grip_locations[side].pose.position.y,grip_locations[side].pose.position.z};
+            have_hand=finite(hand);
+        }
+        const auto reject=[&](const char* why){note_hint_trace_(*hint,head,hand,have_hand,false,why);++holster_hint_rejected;return std::optional<XrCompositionLayerQuad>{};};
+        if(GetTickCount64()-holster_hint_tick_>150) {++holster_hint_stale_rejected;return reject("stale");}
+        if(!views_valid_ || !holster_chain_[h&1u] || !slot_icons_ || !slot_frame_ || !slot_ready_[icon] || !finite(hint->centre)) {++holster_hint_missing_rejected;return reject("missing");}
+        if(!legacy_holster_icon && (holster_hint_pose_epoch_!=pose_epoch() || holster_hint_reference_epoch_!=reference_epoch())) {++holster_hint_epoch_rejected;return reject("epoch");} // stale recenter/calibration: the mapped point is in another space
+        // The hint quad is only 7-8 cm. A bad pelvis/root frame, a stale world-to-XR mapping or a stale icon left from
+        // before the head moved can put it in front of the view for one frame. Do not draw that frame.
+        if(!legacy_holster_icon && !holster_hint::hint_in_view_range(hint_centre,head)) return reject("range");
+        const double dd=length(hint_centre-head);if(dd<holster_hint_closest_m) holster_hint_closest_m=dd;
+        if(!legacy_holster_icon) {   // build/legacy-holster restores the pre-v1739 unguarded layer (near-eye, 0.72 m front, stale, bad art)
+            if(!have_hand) {++holster_hint_untracked_rejected;return reject("untracked");}
+            if(!holster_hint::hint_near_hand(*hint,hand)) {++holster_hint_hand_rejected;return reject("hand");}
+            if(!holster_hint::hint_in_body_zone(*hint,head)) {++holster_hint_zone_rejected;return reject("zone");}
+        }
         const auto& o=views_[0].pose.orientation;
         const TrackedPose p{hint->centre,{o.x,o.y,o.z,o.w}};
         *slot_frame_=(*slot_icons_)[icon*2+(hint->inside?1u:0u)];
         slot_icon::with_strength(*slot_frame_,hint->inside?1.f:hint->strength);
+        note_hint_trace_(*hint,head,hand,true,true,"ok");
         ++holster_hint_layers;
         return small_quad(holster_chain_[h&1u],holster_images_[h&1u],slot_frame_->data(),slot_icon::side,p,hint->inside?.08f:.07f);
     }
@@ -1457,12 +1501,29 @@ private:
         if(slot_icons_ && slot_icons_gen_==gen) return;
         auto icons=std::make_unique<std::array<slot_icon::Image,6>>();auto& art=game_art();
         const auto plate=art.get("slot_plate"),ring=art.get("slot_ring"),heart=art.get("slot_heart"),gadget=art.get("slot_gadget"),bp=art.get("slot_gun_blueprint");
-        const GameArt gun=bp?slot_icon::pistol_from_blueprint(*bp):GameArt{};   // the user's imported art; a missing key: that slot shows nothing
+        // The imported art is the user's game files: a wrong/mis-extracted key or an opaque source would put foreign content
+        // (a full-screen UI frame, or the whole blueprint as a pale square) inside the mod-only slot icon. Require the known
+        // extraction size and a transparent background; an invalid piece shows no icon at its place instead of bad content.
+        const bool legacy=legacy_holster_icon;
+        const bool plate_ok=legacy?slot_icon::complete(plate.get()):slot_icon::art_expected(plate.get(),132,132,.12);
+        const bool ring_ok=legacy?slot_icon::complete(ring.get()):slot_icon::art_expected(ring.get(),136,136,.25);
+        const bool heart_ok=legacy?slot_icon::complete(heart.get()):slot_icon::art_expected(heart.get(),80,100,.05);
+        const bool gadget_ok=legacy?slot_icon::complete(gadget.get()):slot_icon::art_expected(gadget.get(),114,114,.05);
+        const bool blueprint_ok=legacy?slot_icon::complete(bp.get()):slot_icon::art_expected(bp.get(),256,256,.15);
+        if(!legacy) {
+            if(!plate_ok) ++slot_art_rejected;
+            if(!ring_ok) ++slot_art_rejected;
+            if(!heart_ok) ++slot_art_rejected;
+            if(!gadget_ok) ++slot_art_rejected;
+            if(!blueprint_ok) ++slot_art_rejected;
+        }
+        const GameArt gun=blueprint_ok?slot_icon::pistol_from_blueprint(*bp,slot_icon::side,legacy):GameArt{};   // the user's imported art; a missing key: that slot shows nothing
         for(unsigned i=0;i<3;++i) {
             const auto k=static_cast<HintIcon>(i);
-            const GameArt* icon=k==HintIcon::gun?(gun.rgba.empty()?nullptr:&gun):k==HintIcon::heart?heart.get():gadget.get();
-            slot_ready_[i]=true;
-            for(unsigned in=0;in<2;++in) slot_ready_[i]=slot_icon::compose((*icons)[i*2+in],k,in!=0,{plate.get(),ring.get(),icon}) && slot_ready_[i];
+            const GameArt* icon=k==HintIcon::gun?(gun.rgba.empty()?nullptr:&gun):k==HintIcon::heart?(heart_ok?heart.get():nullptr):(gadget_ok?gadget.get():nullptr);
+            bool ready=plate_ok && ring_ok && icon!=nullptr;
+            if(ready) for(unsigned in=0;in<2;++in) if(!slot_icon::compose((*icons)[i*2+in],k,in!=0,{plate.get(),ring.get(),icon},legacy)) {ready=false;++slot_compose_rejected;}
+            slot_ready_[i]=ready;
         }
         slot_icons_=std::move(icons);if(!slot_frame_) slot_frame_=std::make_unique<slot_icon::Image>();slot_icons_gen_=gen;
     }
@@ -1806,22 +1867,64 @@ private:
     // Everything that creates or destroys a swapchain after the session starts runs here, outside xrBeginFrame..xrEndFrame:
     // fixed-size panels once, size-dependent panels (world UI, HUD window, wrist) when their size changed or a retirement fence passed.
     // v1693 (headset v1692: SteamVR allows ~16-18 swapchains; 4 generated-frame pools + every overlay did not fit, the weapon wheel's
-    // surface was refused and pools gave way for good: holes 17 %): the menu-only surfaces sleep (destroyed) in plain gameplay after 3 s
-    // unused and are made again, between frames, as soon as a menu shows; a pool asked to give way goes here too (not only while generating).
-    struct DormantChain {XrSwapchain* chain;const char* name;std::uint64_t used{},woke{};bool asleep{};};
-    std::array<DormantChain,3> dormant_{{{&settings_chain_,"settings panel"},{&hint_chain_,"controls card"},{&menu_band_chain_,"menu panel surface"}}};
-    std::uint64_t dormant_sleeps_{},pool_trims_{};
+    // surface was refused and pools gave way for good: holes 17 %): the menu-only surfaces slept (destroyed) in plain gameplay after 3 s
+    // unused and were made again, between frames, as soon as a menu showed; a pool asked to give way goes here too (not only while generating).
+    // v1784: that 3 s timer was the post-1739 freeze (a wheel open woke all three chains without using them; the first gameplay frame
+    // 3 s later destroyed them, ~790 ms of drain-after-destroy). Default: no timer; chains stay live and are only retired ON DEMAND
+    // when xrCreateSwapchain returns XR_ERROR_LIMIT_REACHED. build/menu-sleep restores the old timer for A/B / pool modes.
+    struct DormantChain {XrSwapchain* chain;const char* name;d2vr::menu_chain::Kind kind;std::uint64_t used{},woke{};bool asleep{};};
+    std::array<DormantChain,3> dormant_{{{&settings_chain_,"settings panel",d2vr::menu_chain::Kind::settings},
+        {&hint_chain_,"controls card",d2vr::menu_chain::Kind::controls},{&menu_band_chain_,"menu panel surface",d2vr::menu_chain::Kind::menu_band}}};
+    bool world_scene_live_{};   // this Present's world_scene, set before prepare_overlays (menu band is drawn only when false)
+    std::thread::id present_thread_id_{};bool present_thread_id_set_{};   // v1784: on-demand give-way runs only on the Present thread (menu-chain owner)
+    std::uint64_t dormant_sleeps_{},dormant_sleep_failures_{},dormant_sleep_ms_max_{},pool_trims_{};
+    std::uint64_t menu_give_ways_{},menu_give_way_failures_{},menu_give_way_retry_failures_{},menu_give_way_ms_max_{};
+    d2vr::menu_chain::Need menu_chain_need_() noexcept {
+        return {settings_.open(),settings_.gameplay_panel_open(),guide_open_.load(),world_scene_live_,legacy_hold_y_settings,settings_enabled_};
+    }
     bool chain_in_flight_(XrSwapchain c) {   // a queued or repeated frame still names it
         std::lock_guard<std::mutex> l(sw_job_mutex_);
         const auto names=[c](const std::vector<SwQItem>& v) {for(const auto& it:v) if(it.kind!=0 && (it.layer.is_cylinder?it.layer.cylinder.subImage.swapchain:it.layer.quad.subImage.swapchain)==c) return true;return false;};
         if(names(sl_last_.items) || names(sl_pending_.items)) return true;for(const auto& g:sl_gen_) if(g.on && names(g.items)) return true;return false;}
+    // v1784: retire ONE idle menu-only surface to make room for a create the runtime just refused (-10 LIMIT_REACHED). Only a
+    // surface this frame does not need, not in flight, not asleep, not the target chain and not acquired in the last 500 ms.
+    bool give_way_idle_menu_chain_(const XrSwapchain& creating,const char* for_name) {
+        const auto now=GetTickCount64();
+        const auto need=menu_chain_need_();
+        for(auto& d:dormant_) {
+            if(!*d.chain || d.asleep || d.chain==&creating) continue;
+            if(!d2vr::menu_chain::give_way_allowed(d.kind,need,d.chain==&creating,now,d.used,chain_in_flight_(*d.chain),d.asleep)) continue;
+            const auto t0=cpu_time_ns();
+            try {
+                if(d.used) drain_gpu_for_surface();   // never acquired: the runtime never held one of our images on it (v1784: no drain wait)
+                destroy_overlay_chain(*d.chain,(std::string("Destroy idle ")+d.name+" (swapchain room)").c_str());
+                *d.chain=XR_NULL_HANDLE;d.asleep=true;d.woke=now;++menu_give_ways_;
+                if(!gen_stores_on_()) sl_pool_cap_=kChainPools;
+                const auto ms=static_cast<double>(cpu_time_ns()-t0)/1e6;if(ms>menu_give_way_ms_max_) menu_give_way_ms_max_=ms;
+                try {if(observe_xr_event) observe_xr_event((std::string("swapchain give-way: retired ")+d.name+" for "+for_name).c_str());} catch(...) {}
+                return true;
+            } catch(...) {++menu_give_way_failures_;return false;}   // drain/destroy failed: leave the handle and state intact
+        }
+        return false;
+    }
     void sleep_menu_chains_(bool menus_idle) {
         const auto now=GetTickCount64();
+        const auto need=menu_chain_need_();
         for(auto& d:dormant_) {
-            if(!menus_idle) {if(d.asleep) {d.asleep=false;d.woke=now;}continue;}
-            if(!*d.chain || d.asleep || now-std::max(d.used,d.woke)<3000 || chain_in_flight_(*d.chain)) continue;
-            try {drain_gpu_for_surface();destroy_overlay_chain(*d.chain,(std::string("Destroy idle ")+d.name).c_str());} catch(...) {}
-            *d.chain=XR_NULL_HANDLE;d.asleep=true;++dormant_sleeps_;if(!gen_stores_on_()) sl_pool_cap_=kChainPools;
+            if(d.asleep) {
+                if(!d2vr::menu_chain::wake_on_frame(menu_chain_sleep,menus_idle,d.kind,need)) continue;
+                d.asleep=false;d.woke=now;
+            }
+            if(!menu_chain_sleep) continue;   // v1784 default: no pre-emptive timer; on-demand give-way handles a real limit
+            if(!*d.chain || !d2vr::menu_chain::timer_sleep_due(menu_chain_sleep,menus_idle,now,d.used,d.woke,chain_in_flight_(*d.chain))) continue;
+            const auto t0=cpu_time_ns();
+            try {
+                drain_gpu_for_surface();
+                destroy_overlay_chain(*d.chain,(std::string("Destroy idle ")+d.name).c_str());
+                *d.chain=XR_NULL_HANDLE;d.asleep=true;++dormant_sleeps_;   // only after a successful destroy (v1784: a throw leaves it live)
+                if(!gen_stores_on_()) sl_pool_cap_=kChainPools;
+                const auto ms=static_cast<double>(cpu_time_ns()-t0)/1e6;if(ms>dormant_sleep_ms_max_) dormant_sleep_ms_max_=ms;
+            } catch(...) {++dormant_sleep_failures_;}
         }
         if(!gen_stores_on_() && sl_pool_cap_<sl_pools_ && sl_pools_>2) {   // the last pool gives way once idle (the frame thread neither shows nor holds it)
             const int q=sl_pools_-1;bool busy=false;
@@ -2415,6 +2518,21 @@ public:
     UINT64 empty_frames_seen{},empty_fallback_projection{},empty_fallback_black{},empty_fallback_none{};
     std::array<UINT64,static_cast<unsigned>(EmptyFrameReason::count)> empty_frames_by_reason{};
     UINT64 chain_create_events{},chain_destroy_events{};
+    inline static bool menu_chain_sleep=false;   // v1784 build/menu-sleep: the old v1693 3 s timer (A/B / pool modes only; default off)
+    // Always-on, lightweight menu-chain ledger (the old menu_sleeps only lived in slot_json_): default timer state, wake/sleep,
+    // on-demand give-way counts and timings, live chains and pool/store state. Read by dxgi_probe's status JSON.
+    std::string menu_chains_json_() {
+        const auto now=GetTickCount64();
+        const auto age=[&](const DormantChain& d)->long long {return !d.used?-1:(now>=d.used?static_cast<long long>(now-d.used):-1);};
+        std::ostringstream o;o<<"{\"timer_sleep\":"<<(menu_chain_sleep?1:0)<<",\"build_knob\":\"build/menu-sleep\""
+         <<",\"sleeps\":"<<dormant_sleeps_<<",\"sleep_failures\":"<<dormant_sleep_failures_<<",\"sleep_ms_max\":"<<dormant_sleep_ms_max_
+         <<",\"give_ways\":"<<menu_give_ways_<<",\"give_way_failures\":"<<menu_give_way_failures_<<",\"give_way_retry_failures\":"<<menu_give_way_retry_failures_<<",\"give_way_ms_max\":"<<menu_give_way_ms_max_
+         <<",\"asleep\":["<<(dormant_[0].asleep?1:0)<<','<<(dormant_[1].asleep?1:0)<<','<<(dormant_[2].asleep?1:0)<<']'
+         <<",\"used_age_ms\":["<<age(dormant_[0])<<','<<age(dormant_[1])<<','<<age(dormant_[2])<<']'
+         <<",\"overlay_chains\":"<<chain_sizes_.size()<<",\"eye_chains\":2,\"total_chains\":"<<(chain_sizes_.size()+2)
+         <<",\"gen_stores\":"<<(gen_stores_on_()?1:0)<<",\"pools\":"<<sl_pools_<<",\"pool_cap\":"<<sl_pool_cap_<<",\"pool_trims\":"<<pool_trims_<<"}";
+        return o.str();
+    }
     void (*observe_xr_event)(const char*){}; // timestamped swapchain / empty-frame lines for xr-recoveries.log (already rate limited here)
     std::array<UINT64,2> wrist_layers{};
     UINT64 wrist_failures{},wrist_timeouts{},wrist_target_creations{},wrist_retirement_waits{};
@@ -3553,8 +3671,44 @@ public:
     // Wheel pointer dot (local space point, or none): drawn for the next submitted frame only; re-set each frame.
     void wheel_cursor(std::optional<Vec3> point) {wheel_cursor_=point;}
     // Render thread, each gameplay frame: the hint of each hand in XR local space (holster_hint::pick), or none.
-    void holster_hints(const std::array<std::optional<HolsterHint>,2>& hints) {holster_hint_=hints;holster_hint_tick_=GetTickCount64();}
-    UINT64 holster_hint_layers{};
+    void holster_hints(const std::array<std::optional<HolsterHint>,2>& hints) {holster_hint_=hints;holster_hint_tick_=GetTickCount64();holster_hint_pose_epoch_=pose_epoch();holster_hint_reference_epoch_=reference_epoch();}
+    UINT64 holster_hint_layers{},holster_hint_rejected{};double holster_hint_closest_m{1e9};
+    inline static bool legacy_holster_icon=false;   // v1784 build/legacy-holster: pre-v1739 unguarded hint behavior (no range/epoch/hand/zone/content guards), A/B only
+    // Draw-time place guards (v1784): every hint must be near the hand using its place and inside the body-place zone, so a
+    // stale body/root/mapping frame cannot draw the hip icon in front of the face for one frame. Reasons are counted separately.
+    UINT64 holster_hint_zone_rejected{},holster_hint_hand_rejected{},holster_hint_untracked_rejected{},
+           holster_hint_stale_rejected{},holster_hint_epoch_rejected{},holster_hint_missing_rejected{};
+    UINT64 slot_art_rejected{},slot_compose_rejected{};
+    struct HintTrace {
+        UINT64 tick{};unsigned char place{},icon{},inside{},drawn{};float strength{};
+        float dist_mm{},drop_mm{},horiz_mm{},hand_mm{};const char* why{"none"};
+    };
+    static constexpr unsigned hint_trace_capacity=8;
+    std::array<HintTrace,hint_trace_capacity> hint_trace_{};unsigned hint_trace_n_{};
+    void note_hint_trace_(const HolsterHint& h,const Vec3& head,const Vec3& hand,bool have_hand,bool drawn,const char* why) noexcept {
+        try {
+            const auto fin=[](double v){return std::isfinite(v)?static_cast<float>(v):0.f;};
+            const Vec3 c{h.centre.x,h.centre.y,h.centre.z};
+            HintTrace t{};t.tick=GetTickCount64();t.place=static_cast<unsigned char>(h.place);t.icon=static_cast<unsigned char>(h.icon);
+            t.inside=h.inside?1u:0u;t.drawn=drawn?1u:0u;t.strength=fin(h.strength);t.why=why?why:"?";
+            t.dist_mm=fin(length(c-head)*1000);t.drop_mm=fin((head.y-c.y)*1000);
+            t.horiz_mm=fin(std::hypot(c.x-head.x,c.z-head.z)*1000);t.hand_mm=have_hand?fin(length(c-hand)*1000):-1.f;
+            hint_trace_[hint_trace_n_++%hint_trace_capacity]=t;
+        } catch(...) {}
+    }
+    std::string holster_hint_trace_json() const {
+        std::ostringstream o;o<<'[';
+        const unsigned n=hint_trace_n_<hint_trace_capacity?hint_trace_n_:hint_trace_capacity;
+        for(unsigned i=0;i<n;++i) {
+            const auto& t=hint_trace_[(hint_trace_n_-n+i)%hint_trace_capacity];
+            if(i) o<<',';
+            o<<"{\"tick\":"<<t.tick<<",\"place\":"<<static_cast<unsigned>(t.place)<<",\"icon\":"<<static_cast<unsigned>(t.icon)
+             <<",\"inside\":"<<static_cast<unsigned>(t.inside)<<",\"strength\":"<<t.strength<<",\"drawn\":"<<static_cast<unsigned>(t.drawn)
+             <<",\"dist_mm\":"<<t.dist_mm<<",\"drop_mm\":"<<t.drop_mm<<",\"horiz_mm\":"<<t.horiz_mm<<",\"hand_mm\":"<<t.hand_mm
+             <<",\"why\":\""<<(t.why?t.why:"?")<<"\"}";
+        }
+        o<<']';return o.str();
+    }
     bool test_unlock_requested=false; // VR settings "Test: unlock all"; dxgi applies and clears it
     bool cylinder_layers() const noexcept {return cylinder_supported_;} // curved HUD screen in use
     int menu_pointer_hand=1; // native Iggy pointer hand: right, or the wheel cursor hand while the wheel is open
@@ -3622,6 +3776,7 @@ public:
         TurnControl::Config turning={},std::filesystem::path preferences_file={},bool native_pointer=false,PFN_xrGetInstanceProcAddr simulated_dispatch=nullptr,
         MirrorMode mirror=MirrorMode::right_eye,double sharpness=.5,int temporal_aa=2,int hud_percent=65,bool controls_hint=true,AvatarPlayerMeasurements player_measurements={},bool aa_chosen=false,bool crosshair=true,bool scripted_recenter=true,CutsceneMode cutscene_mode=CutsceneMode::vr_comfort,int upscale_percent=0)
         :graphics_state_(device),settings_enabled_(settings),native_pointer_enabled_(native_pointer),controller_enabled_(controllers),tracked_gameplay_required_(tracked_gameplay) {
+        present_thread_id_=std::this_thread::get_id();present_thread_id_set_=true;   // v1784: owning/Present thread; on-demand menu-chain give-way is limited to it
         ContextState::Scope graphics_scope(graphics_state_);
         try {
             if(edge_antialiasing) antialiasing_=std::make_unique<EyeAntialiasing>(device);
@@ -7441,11 +7596,13 @@ loco_clock=loco_clock.power_at(std::clamp(game_ahead/game_span,0.,2.),S.t);}
     void present(ID3D11Texture2D* left,ID3D11Texture2D* right,float hfov,float vfov,bool gameplay=true,bool authored_camera=false,bool settings_available=false,
         ID3D11Texture2D* desktop=nullptr,std::array<UINT,2> desktop_view={},bool cinematic=false,bool authored_scene_render=false) {
         struct InPresent {bool& f;explicit InPresent(bool& v):f(v) {f=true;} ~InPresent() {f=false;}} in_present(sw_in_present_);  // v1422: no safe-point submit inside
+        present_thread_id_=std::this_thread::get_id();present_thread_id_set_=true;   // v1784: menu-chain give-way is Present-thread only
         if(!alternate_enabled && (alt_kept_[0] || alt_kept_[1])) {alt_kept_[0].Reset();alt_kept_[1].Reset();alt_records_={};alt_processing_={};} // fallen back: release the kept copies
         authored_scene_render=authored_scene_render && authored_camera && !gameplay;
         const auto scene_hold_now=scene_hold;const auto hold_scene=scene_id;scene_hold=SceneHold::none; // one frame only
         const bool scene_render=gameplay || authored_scene_render;
         const bool world_scene=scene_render || world_ui_kind_!=0;
+        world_scene_live_=world_scene;   // v1784: menu-chain need/wake/give-way policy reads the current frame's surfaces, not the logic mask
         last_world_ui_layer=false;
         // v840: one frame in flight. GPU-bound, the render thread ran up to three frames ahead and then blocked in the desktop Present
         // after the next frame's views were located (v832 headset: 12-15 ms on every third frame), so images showed stale poses and the

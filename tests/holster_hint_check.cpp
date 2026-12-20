@@ -58,6 +58,56 @@ int main() {
         EXPECT(holster_hint::icon_for(P::heart_pocket,K::empty)==I::heart && holster_hint::icon_for(P::pouch_left,K::heart)==I::heart);
         EXPECT(holster_hint::icon_for(P::pouch_right,K::empty)==I::gadget && holster_hint::icon_for(P::hip_left,K::gadget)==I::gadget);
     }
+    {   // A hint place is a body-sized distance from the eye; a bad pelvis/mapping frame must not put the icon on the face.
+        const Vec3 eye{0,0,1.6},hip{0,.2,.95};
+        EXPECT(holster_hint::hint_in_view_range(hip,eye));
+        EXPECT(!holster_hint::hint_in_view_range(eye,eye));
+        EXPECT(!holster_hint::hint_in_view_range(eye+Vec3{0,0,.12},eye));
+        EXPECT(!holster_hint::hint_in_view_range(eye+Vec3{0,0,.25},eye));
+        EXPECT(holster_hint::hint_in_view_range(eye+Vec3{0,0,.30},eye));
+        EXPECT(!holster_hint::hint_in_view_range(eye+Vec3{0,0,3},eye));
+        EXPECT(!holster_hint::hint_in_view_range(Vec3{NAN,0,1},eye));
+        EXPECT(!holster_hint::hint_in_view_range(hip,Vec3{NAN,0,0}));
+    }
+    {   // XR-local place guard: +Y up. The eye-level 0.72 m-forward point passes the old distance-only band (0.722 m), so the old
+        // guard would draw an icon in the middle of the view while the hand is down at the hip; the place/hand checks reject it.
+        const Vec3 eye{0,1.6,0},hip_place{0.20,0.95,0.05},hand{0.24,0.98,0.08};
+        HolsterHint h{};h.place=HolsterPlace::hip_left;h.icon=HintIcon::gun;h.centre=hip_place;
+        EXPECT(holster_hint::hint_in_view_range(h.centre,eye) && holster_hint::hint_in_body_zone(h,eye) && holster_hint::hint_near_hand(h,hand));
+        auto front=h;front.centre={0,1.58,-0.72};
+        EXPECT(holster_hint::hint_in_view_range(front.centre,eye));   // old guard: 0.722 m, accepted
+        EXPECT(!holster_hint::hint_in_body_zone(front,eye));
+        EXPECT(!holster_hint::hint_near_hand(front,hand));
+        auto lifted=h;lifted.centre={0.20,1.60,0.05};   // a stale body frame lifting the hip to eye level fails both checks
+        EXPECT(!holster_hint::hint_in_body_zone(lifted,eye) && !holster_hint::hint_near_hand(lifted,hand));
+        HolsterHint heart{};heart.place=HolsterPlace::heart_pocket;heart.icon=HintIcon::heart;heart.centre={0.07,1.24,-0.12};
+        const Vec3 chest_hand{0.05,1.22,-0.10};
+        EXPECT(holster_hint::hint_in_body_zone(heart,eye) && holster_hint::hint_near_hand(heart,chest_hand));
+        auto heart_front=heart;heart_front.centre={0,1.58,-0.72};
+        EXPECT(!holster_hint::hint_in_body_zone(heart_front,eye));
+    }
+    {   // v1784b residual: a gold "inside" hip icon lifted 0.36 m off the hand/hip (the v1783 root-step magnitude) passed the
+        // old loose bands (hand radius .48, hand height .40, hip min drop .12) and was drawn at chest height (0.43 m from the eye).
+        const Vec3 eye{0,1.65,0},hand{0.20,1.00,-0.25};
+        HolsterHint h{};h.place=HolsterPlace::hip_left;h.icon=HintIcon::gun;h.inside=true;h.strength=1.f;h.centre={0.20,1.00,-0.25};
+        EXPECT(holster_hint::hint_in_view_range(h.centre,eye) && holster_hint::hint_in_body_zone(h,eye) && holster_hint::hint_near_hand(h,hand));   // real inside hip icon
+        HolsterHint raised=h;raised.centre={0.20,1.36,-0.25};
+        EXPECT(holster_hint::hint_in_view_range(raised.centre,eye));      // 0.43 m from the eye: the old range band accepted it
+        EXPECT(!holster_hint::hint_in_body_zone(raised,eye));            // 0.29 m below the eye is chest height, not a hip
+        EXPECT(!holster_hint::hint_near_hand(raised,hand));              // 0.36 m above the hand; inside bound is 0.19 m
+        HolsterHint approach=h;approach.inside=false;approach.strength=.5f;
+        EXPECT(holster_hint::hint_near_hand(approach,{0.54,1.00,-0.25}));   // 0.34 m sideways: within the hip approach ring
+        EXPECT(!holster_hint::hint_near_hand(approach,{0.63,1.00,-0.25}));  // 0.43 m sideways: beyond ring + margin
+        EXPECT(holster_hint::hint_near_hand(approach,{0.20,1.30,-0.25}));   // 0.30 m above the hip: inside approach margin
+        EXPECT(!holster_hint::hint_near_hand(approach,{0.20,1.36,-0.25}));  // 0.36 m above the hip: rejected
+        HolsterHint pouch{};pouch.place=HolsterPlace::pouch_left;pouch.icon=HintIcon::gadget;pouch.inside=true;pouch.strength=1.f;pouch.centre={0.20,1.00,-0.25};
+        EXPECT(holster_hint::hint_in_body_zone(pouch,eye) && holster_hint::hint_near_hand(pouch,hand));   // real inside pouch icon
+        HolsterHint pouch_raised=pouch;pouch_raised.centre={0.20,1.36,-0.25};
+        EXPECT(!holster_hint::hint_in_body_zone(pouch_raised,eye) && !holster_hint::hint_near_hand(pouch_raised,hand));
+        HolsterHint heart{};heart.place=HolsterPlace::heart_pocket;heart.icon=HintIcon::heart;heart.inside=true;heart.strength=1.f;heart.centre={0.07,1.32,-0.12};
+        const Vec3 heart_hand{0.07,1.32,-0.12};
+        EXPECT(holster_hint::hint_in_view_range(heart.centre,eye) && holster_hint::hint_in_body_zone(heart,eye) && holster_hint::hint_near_hand(heart,heart_hand));   // real inside Heart icon
+    }
     if(failures) return 1;
     std::printf("holster_hint_check: ok\n");return 0;
 }

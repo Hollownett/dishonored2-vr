@@ -37,7 +37,7 @@ class CrashObserver {
     // not hold the bodies, so the pair 0x1a6c / 0x7de could not be named): the physics world, its body pool (world+0x28, 0xb0 a body,
     // count world+0x30), the motions (world+0x120) and each body's owner (+0x90, 0x200 bytes, the first 4096) go into the dump too.
     struct Range {std::uint64_t at{};std::uint32_t size{};};
-    inline static std::array<Range,4100> ranges_{};inline static std::atomic<unsigned> range_count_{0},range_next_{0};
+    static std::array<Range,4100> ranges_;inline static std::atomic<unsigned> range_count_{0},range_next_{0};
     static bool peek_(std::uintptr_t at,void* out,std::size_t n) noexcept {SIZE_T got{};return at && ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(at),out,n,&got) && got==n;}
     // v1697: a range goes in only if its first and last bytes are readable (headset v1696: the crash's stale owner pointers made the whole dump fail, 0 bytes)
     static bool readable_(std::uint64_t at,std::uint64_t size) noexcept {char b{};return size && peek_(static_cast<std::uintptr_t>(at),&b,1) && peek_(static_cast<std::uintptr_t>(at+size-1),&b,1);}
@@ -324,4 +324,6 @@ public:
     unsigned records() const noexcept {return records_.load(std::memory_order_acquire);}
     ~CrashObserver() {remove();}
 };
+// Defined after the class: clang-cl cannot default-construct the nested Range inside the still-incomplete CrashObserver.
+inline std::array<CrashObserver::Range,4100> CrashObserver::ranges_{};
 } // namespace d2vr
