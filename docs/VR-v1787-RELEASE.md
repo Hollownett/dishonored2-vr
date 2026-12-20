@@ -1,5 +1,9 @@
 # VR v1787: holster hip hint inside-only fix
 
+> **Superseded by v1788:** per developer feedback the hip hint now uses the same general
+> approach/inside guard as the other hints; the hip inside-only special case was removed. See
+> [`VR-v1788-RELEASE.md`](VR-v1788-RELEASE.md).
+
 Dishonored 2 **v1787** test release (D2 only) · Death of the Outsider **v145976** unchanged ·
 launcher **v1787**
 

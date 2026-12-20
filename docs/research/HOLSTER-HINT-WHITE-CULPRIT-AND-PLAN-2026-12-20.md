@@ -13,16 +13,15 @@ The user's clarification: **this is only the gun hip holster icon, not a grenade
 (`build/no-holster-hint`) and its D2 DLL was unchanged from v1785; the white/Addemire frame itself
 was not captured, so the exact placement path is still split between the code-consistent hypotheses
 below (H1/H2/H3); the trace needed to decide is specified in §6, and §9 covers why a clean PC may
-not reproduce it. The v1787 candidate then makes the gun hip hint inside-only (see the Update
-below).
+not reproduce it. The v1788 candidate then guards the hip with the same general approach/inside
+band as the other hints (see the Update below).
 
-**Update (fix implemented):** hip-place hints are now **inside-only** — `holster_hint::pick` only
-selects a hip when the hand is inside the 0.17 m place, `holster_layer` rejects any hip hint with
-`inside=false` (`why:"approach"`), and the hip draw band is tightened to 0.20 m hand / 0.18 m
-vertical / 0.55 m horizontal. The pale approach hip icon (reported on the gun hip; a gadget
-stowed at a hip uses the same place) can no longer render in the normal build; belt-pouch and
-Heart approach hints are unchanged. Implementation, tests and sim output are in
-[`HOLSTER-HINT-INSIDE-ONLY-FIX-2026-12-20.md`](HOLSTER-HINT-INSIDE-ONLY-FIX-2026-12-20.md).
+**Update (fix implemented):** the hip now uses the **same general guard as the other hint
+places** — no hip special case. `pick` uses the normal 2.2× approach ring for all places; hip and
+pouch share the pelvis band (0.32 m / 0.28 m approach, 0.17 m / 0.15 m inside, 0.95 m horizontal,
+0.35 m min drop), while the Heart keeps its chest height band. The v1787 inside-only experiment
+was superseded after developer feedback; implementation, tests and sim output are in
+[`HOLSTER-HINT-UNIFIED-GUARD-2026-12-20.md`](HOLSTER-HINT-UNIFIED-GUARD-2026-12-20.md).
 
 ## 0. Bottom line
 

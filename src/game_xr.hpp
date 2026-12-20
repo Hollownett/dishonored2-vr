@@ -1457,8 +1457,7 @@ private:
         return {width,width*rows/desc.Width,y,rows,static_cast<double>(y)/desc.Height,static_cast<double>(rows)/desc.Height};
     }
     // The holster / pouch hint of one hand: the slot's icon (slot_icon.hpp: a gun at a hip, the Heart at the pocket, a grenade at a pouch) at the
-    // place's centre, facing the head, 8 cm inside (7 cm on the pouch/Heart approach). Hip-place hints are inside-only (v1786b): an approach
-    // hip hint is rejected, so a hip icon is always anchored at the hip the hand is on. Stale after 150 ms.
+    // place's centre, facing the head, 7 cm on the approach and 8 cm inside. Stale after 150 ms.
     std::optional<XrCompositionLayerQuad> holster_layer(unsigned h) {
         const auto& hint=holster_hint_[h&1u];
         const unsigned icon=hint?std::min(static_cast<unsigned>(hint->icon),2u):0u;
@@ -1484,11 +1483,6 @@ private:
         // before the head moved can put it in front of the view for one frame. Do not draw that frame.
         if(!legacy_holster_icon && !holster_hint::hint_in_view_range(hint_centre,head)) return reject("range");
         const double dd=length(hint_centre-head);if(dd<holster_hint_closest_m) holster_hint_closest_m=dd;
-        // v1786b (tester's white gun-hip icon): hip-place hints are inside-only. Never draw a pale approach hip quad:
-        // the approach ring is 0.374 m and its wider guard allowed a shifted body/pelvis or resting hand to put a white
-        // icon in the foreground (a gadget stowed at a hip uses the same place). Pouch/Heart keep their approach hints;
-        // a stale/externally supplied hip approach hint is dropped here as the last line.
-        if(!legacy_holster_icon && !hint->inside && holster_hint::hip_place(hint->place)) {++holster_hint_approach_rejected;return reject("approach");}
         if(!legacy_holster_icon) {   // build/legacy-holster restores the pre-v1739 unguarded layer (near-eye, 0.72 m front, stale, bad art)
             if(!have_hand) {++holster_hint_untracked_rejected;return reject("untracked");}
             if(!holster_hint::hint_near_hand(*hint,hand)) {++holster_hint_hand_rejected;return reject("hand");}
@@ -3683,7 +3677,7 @@ public:
     // Draw-time place guards (v1784): every hint must be near the hand using its place and inside the body-place zone, so a
     // stale body/root/mapping frame cannot draw the hip icon in front of the face for one frame. Reasons are counted separately.
     UINT64 holster_hint_zone_rejected{},holster_hint_hand_rejected{},holster_hint_untracked_rejected{},
-           holster_hint_stale_rejected{},holster_hint_epoch_rejected{},holster_hint_missing_rejected{},holster_hint_approach_rejected{};
+           holster_hint_stale_rejected{},holster_hint_epoch_rejected{},holster_hint_missing_rejected{};
     UINT64 slot_art_rejected{},slot_compose_rejected{};
     struct HintTrace {
         UINT64 tick{};unsigned char place{},icon{},inside{},drawn{};float strength{};

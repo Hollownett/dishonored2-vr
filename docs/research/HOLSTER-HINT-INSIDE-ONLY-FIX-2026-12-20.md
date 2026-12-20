@@ -1,5 +1,9 @@
 # Hip-place holster hint: inside-only fix (v1786b, 2026-12-20)
 
+> **Superseded by v1788:** per developer feedback the hip hint was returned to the general
+> approach/inside guard shared with the other hint places; the inside-only special case was
+> removed. See [`HOLSTER-HINT-UNIFIED-GUARD-2026-12-20.md`](HOLSTER-HINT-UNIFIED-GUARD-2026-12-20.md).
+
 Follow-up to [`HOLSTER-HINT-WHITE-CULPRIT-AND-PLAN-2026-12-20.md`](HOLSTER-HINT-WHITE-CULPRIT-AND-PLAN-2026-12-20.md).
 The v1786 launcher hid the hint icons by default; this change fixes the icon itself so that when the
 hint is enabled, a hip-place icon (reported on the gun hip; a gadget stowed at a hip uses the same
