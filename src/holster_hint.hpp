@@ -94,6 +94,10 @@ inline bool usable(HeldKind held,HolsterPlace p,bool stow_on,bool heart_on,bool 
         default: (void)shoulder;return false;
     }
 }
+// v1789 (hip trigger): the empty-hand loaded-hip draw hint now waits for the same Settle discipline as the Heart pocket
+// (hand inside the hip radius, slow, 150 ms), so a resting empty hand beside the holstered gun no longer shows the icon by
+// itself. The gun-in-hand stow hint is unaffected (it is an intentional action, like holding a gadget at the belt).
+inline bool empty_hip_draw_ready(bool own_full,bool hip_settled) noexcept {return own_full && hip_settled;}
 // The nearest usable place within its approach radius, or nothing. centre(p) returns the place's world centre (nullopt = unavailable),
 // radius(p) its radius. strength: .35 at the approach edge rising to .7 at the place's edge, 1 inside.
 template<class Centre,class Radius,class Usable>

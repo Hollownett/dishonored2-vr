@@ -7860,7 +7860,8 @@ static bool belt_gadget_enabled=true;static std::atomic<UINT64> belt_loot_undone
 static std::array<std::atomic<UINT64>,7> belt_why{};static std::array<std::atomic<int>,2> pouch_count{};static std::atomic<UINT64> put_back_stuck{},put_back_left{};   // pouch_count: -1 none, per pouch (v1516)
 static void holster_frame_update(bool gameplay) {
     const auto now=GetTickCount64();
-    {static UINT64 seen{};if(const auto e=holster_forget_epoch.load(std::memory_order_relaxed);e!=seen) {seen=e;holster_rig=d2vr::HolsterRig{holster_config};holster_was={};pouch_clear_all();}}
+    static std::array<d2vr::holster_hint::Settle,2> pocket_settle{},hip_settle{};
+    {static UINT64 seen{};if(const auto e=holster_forget_epoch.load(std::memory_order_relaxed);e!=seen) {seen=e;holster_rig=d2vr::HolsterRig{holster_config};holster_was={};pouch_clear_all();pocket_settle={};hip_settle={};}}
     {std::lock_guard<std::mutex> lock(hand_state_mutex);
      if(holster_body_tick) {const auto keep_head=holster_frames;holster_frames=holster_body_frames;holster_frames.head=keep_head.head;holster_frames.head_forward=keep_head.head_forward;
          holster_frames_tick=holster_body_tick;}}
@@ -7925,15 +7926,19 @@ static void holster_frame_update(bool gameplay) {
         if(holster_hint_enabled && fresh) {
             using P=d2vr::HolsterPlace;
             // v1548 (user, D2 headset v1547: "the Heart icon sometimes appears by itself"): an empty hand gets the pocket's hint only once settled in it
-            static std::array<d2vr::holster_hint::Settle,2> pocket_settle{};
+            // v1789: the empty-hand loaded-hip draw hint now uses the same Settle discipline (hand inside the hip radius, slow, 150 ms)
+            // instead of the un-settled v1533 direct clause; the hip settle is reset on a load/death like the hint rig.
+            const unsigned own=own_hip(h);const bool own_full=hip_full(own);const P own_hip_place=own?P::hip_right:P::hip_left;
             const bool pocket_settled=pocket_settle[h].update(pos[h],holster_rig.centre(P::heart_pocket,holster_frames),
                 holster_config.places[static_cast<std::size_t>(P::heart_pocket)].radius,now);
+            const bool hip_settled=hip_settle[h].update(pos[h],holster_rig.centre(own_hip_place,holster_frames),
+                holster_config.places[static_cast<std::size_t>(own_hip_place)].radius,now);
             hint=d2vr::holster_hint::pick(pos[h],[&](P p){return holster_rig.centre(p,holster_frames);},
                 [&](P p){return holster_config.places[static_cast<std::size_t>(p)].radius;},
-                [&](P p){const unsigned own=own_hip(h);const bool full=hip_full(own);   // v1533: a gun may go to its full hip (the swap)
+                [&](P p){
                     if(kind==K::empty && p==P::heart_pocket && !pocket_settled) return false;   // v1548
-                    return d2vr::holster_hint::usable(kind,p,gadget_stow_enabled,heart_pocket_enabled,holster_draw_enabled,pouch_key_at(p)!=nullptr,own) ||
-                        (kind==K::empty && full && p==(own?P::hip_right:P::hip_left));});   // an empty hand at its loaded hip: draw it
+                    if(kind==K::empty && p==own_hip_place) return d2vr::holster_hint::empty_hip_draw_ready(own_full,hip_settled);
+                    return d2vr::holster_hint::usable(kind,p,gadget_stow_enabled,heart_pocket_enabled,holster_draw_enabled,pouch_key_at(p)!=nullptr,own);});
             if(hint) hint->icon=d2vr::holster_hint::icon_for(hint->place,kind);
         }
         {std::lock_guard<std::mutex> l(hand_state_mutex);holster_hint_world[h]=hint;holster_hint_world_tick=now;}

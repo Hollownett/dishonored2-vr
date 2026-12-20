@@ -1,5 +1,9 @@
 # Holster hip hint: unified guard, no hip special case (v1788, 2026-12-20)
 
+> **v1789 follow-up:** the guard described here is unchanged; the remaining empty-hand loaded-hip
+> *trigger* was moved to the Heart-style `Settle` gate in
+> [`HOLSTER-HINT-EMPTY-HAND-SETTLE-2026-12-20.md`](HOLSTER-HINT-EMPTY-HAND-SETTLE-2026-12-20.md).
+
 Supersedes the v1787 hip inside-only experiment ([`HOLSTER-HINT-INSIDE-ONLY-FIX-2026-12-20.md`](HOLSTER-HINT-INSIDE-ONLY-FIX-2026-12-20.md)).
 Developer feedback: guard the hip hint the same way as the other hint icons; no hip special case.
 

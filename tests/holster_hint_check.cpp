@@ -63,6 +63,21 @@ int main() {
         EXPECT(h && h->place==HolsterPlace::pouch_left && h->inside);
         EXPECT(!holster_hint::pick(pouch_l,centre,radius,[](HolsterPlace p){return holster_hint::usable(HeldKind::gadget,p,false,true,true,true);}));   // stow off
     }
+    {   // v1789: empty-hand loaded-hip draw hint uses the Heart-style Settle gate; gun-in-hand stow is not settle-gated
+        using holster_hint::Settle;
+        Settle hip_settle;bool early=false,late=false;
+        for(int k=0;k<30;++k) {const bool on=hip_settle.update(hip_l+Vec3{.05,0,0},hip_l,.17,4000+10*k);if(k*10<150) early=early||on;else late=late||on;}
+        EXPECT(!early);EXPECT(late);
+        EXPECT(holster_hint::empty_hip_draw_ready(true,true));
+        EXPECT(!holster_hint::empty_hip_draw_ready(false,true));   // hip is not loaded
+        EXPECT(!holster_hint::empty_hip_draw_ready(true,false));   // hand not settled
+        const auto hip_only=[&](bool settled){return [&,settled](HolsterPlace p){return p==HolsterPlace::hip_left && holster_hint::empty_hip_draw_ready(true,settled);};};
+        const auto settled_hint=holster_hint::pick(hip_l+Vec3{.05,0,0},centre,radius,hip_only(true));
+        EXPECT(settled_hint && settled_hint->place==HolsterPlace::hip_left && settled_hint->inside);
+        EXPECT(!holster_hint::pick(hip_l+Vec3{.05,0,0},centre,radius,hip_only(false)));   // resting/approaching empty hand: no hip hint
+        const auto gun_in_hand=holster_hint::pick(hip_l+Vec3{.25,0,0},centre,radius,for_kind(HeldKind::gun));
+        EXPECT(gun_in_hand && gun_in_hand->place==HolsterPlace::hip_left && !gun_in_hand->inside);   // stow cue still approach
+    }
     {   // empty hand: a pouch only when it has something to give; swords never get a hint
         EXPECT(holster_hint::pick(pouch_l,centre,radius,for_kind(HeldKind::empty,true)));
         EXPECT(!holster_hint::pick(pouch_l,centre,radius,for_kind(HeldKind::empty,false)));

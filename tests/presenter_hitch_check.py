@@ -20,6 +20,12 @@ pelvis band (0.32 m / 0.28 m approach, 0.17 m / 0.15 m inside, 0.95 m horizontal
 the Heart keeps its chest height band. The same near-hand/body-zone guards reject a 0.36 m
 root-step/misplacement frame.
 
+v1789: the remaining hip-specific trigger is addressed: the empty-hand loaded-hip draw hint no
+longer fires from the un-settled v1533 direct clause. It now uses the same Settle discipline as
+the Heart pocket (hand inside the hip radius, slow, 150 ms), resets on a load/death with the rig,
+and is gated by empty_hip_draw_ready(own_full,hip_settled). The gun-in-hand stow hint is not
+settle-gated.
+
 The wheel-close hitch had two mod-side candidates: the prompt/hand-wheel art shaders were first
 compiled on the render thread in gameplay, and the own-device GPU priority put the mod's copies
 and runtime End work ahead of the game in native stereo, where a missed refresh lets SteamVR
@@ -58,6 +64,7 @@ assert 'hint_in_body_zone' in hint and 'hint_near_hand' in hint
 assert 'hip_place' not in hint and 'approach_scale_for' not in hint and 'r*approach_scale;' in hint
 assert 'case HolsterPlace::hip_left: case HolsterPlace::hip_right:' in hint
 assert 'case HolsterPlace::pouch_left: case HolsterPlace::pouch_right: return {.35,1.15,0.,.95,.32,.28,.17,.15};' in hint
+assert 'empty_hip_draw_ready(' in hint
 assert 'holster_hint::hint_near_hand(*hint,hand)' in layer
 assert 'holster_hint::hint_in_body_zone(*hint,head)' in layer
 assert 'holster_hint_zone_rejected' in game_xr and 'holster_hint_hand_rejected' in game_xr
@@ -67,6 +74,10 @@ assert 'holster_hint_untracked_rejected' in game_xr and 'holster_hint_trace_json
 assert 'slot_icon::art_expected(' in game_xr and 'slot_compose_rejected' in game_xr
 assert 'hint_pel=full_body.upload_pelvis_in(hint_live)' in probe
 assert 'hint_unstable_dropped' in probe and 'hint_setup_stale' in probe
+assert 'pocket_settle[h].update' in probe and 'hip_settle[h].update' in probe
+assert 'empty_hip_draw_ready(own_full,hip_settled)' in probe
+assert 'pocket_settle={};hip_settle={};' in probe
+assert 'kind==K::empty && full && p==' not in probe   # v1789: no un-settled empty-hand hip direct clause
 
 # v1784 GameXr + simulated-OpenXR check for the holster layer's draw-time guard and slot content validation.
 assert 'holster_icon_xr_check' in build

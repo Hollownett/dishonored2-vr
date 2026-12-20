@@ -1,5 +1,8 @@
 # VR v1788: unified holster hip hint guard (no hip special case)
 
+> **v1789 follow-up:** the guard is unchanged; the remaining empty-hand loaded-hip trigger now
+> uses the Heart-style `Settle` gate. See [`VR-v1789-RELEASE.md`](VR-v1789-RELEASE.md).
+
 Dishonored 2 **v1788** test release (D2 only) · Death of the Outsider **v145976** unchanged ·
 launcher **v1788**
 
