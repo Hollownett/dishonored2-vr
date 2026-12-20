@@ -141,6 +141,12 @@ int main() {
     d2vr::HolsterHint near_eye=hip;near_eye.centre=near_eye_place;
     d2vr::HolsterHint close_in=hip;close_in.centre=close_front;
     d2vr::HolsterHint raised=hip;raised.centre=raised_place;   // yellow inside hint lifted 0.36 m off the hand/hip
+    d2vr::HolsterHint hip_approach=hip;hip_approach.inside=false;hip_approach.strength=.5f;   // white approach hip hint: v1786b rejects it
+    d2vr::HolsterHint forward_inside=hip;forward_inside.centre={0.20,1.00,-0.46};             // +0.21 m forward of the hand
+    d2vr::HolsterHint pouch_approach{};pouch_approach.centre={0.09,1.05,-0.14};pouch_approach.place=d2vr::HolsterPlace::pouch_left;
+    pouch_approach.icon=d2vr::HintIcon::gadget;pouch_approach.inside=false;pouch_approach.strength=.5f;
+    d2vr::HolsterHint heart_approach{};heart_approach.centre={0.07,1.24,-0.12};heart_approach.place=d2vr::HolsterPlace::heart_pocket;
+    heart_approach.icon=d2vr::HintIcon::heart;heart_approach.inside=false;heart_approach.strength=.5f;
 
     // A. FIXED build: the real gun icon at the hip; stale/eye-level-front/foreign-content cases rejected.
     {   sim::configure(device.Get());d2vr::game_art().folder(good_dir);
@@ -186,6 +192,28 @@ int main() {
         xr.holster_hints({front,std::nullopt});frame();
         assert(xr.holster_hint_layers==layers_a+1 && xr.holster_hint_rejected==rej_b+1 && xr.holster_hint_hand_rejected>=1);
         assert(has_text(xr.holster_hint_trace_json(),"\"drawn\":0") && has_text(xr.holster_hint_trace_json(),"\"why\":\"hand\""));
+        // v1786b: the gun hip icon is inside-only. A pale approach hip hint is rejected; a forward-shifted inside hip hint
+        // (0.21 m ahead of the hand) is rejected by the tightened 0.20 m inside hand margin. Pouch/Heart approach hints
+        // still draw at their own places (the same path that keeps grenade/Heart icons near their body positions).
+        const auto layers_extra=xr.holster_hint_layers,rej_approach=xr.holster_hint_rejected;
+        xr.holster_hints({hip_approach,std::nullopt});frame();
+        assert(xr.holster_hint_layers==layers_extra && xr.holster_hint_rejected==rej_approach+1 && xr.holster_hint_approach_rejected>=1);
+        assert(has_text(xr.holster_hint_trace_json(),"\"inside\":0") && has_text(xr.holster_hint_trace_json(),"\"why\":\"approach\""));
+        const auto rej_fwd=xr.holster_hint_rejected;
+        xr.holster_hints({forward_inside,std::nullopt});frame();
+        assert(xr.holster_hint_layers==layers_extra && xr.holster_hint_rejected==rej_fwd+1);
+        assert(has_text(xr.holster_hint_trace_json(),"\"why\":\"hand\""));
+        sim::control.grips[0].position={static_cast<float>(pouch_approach.centre.x),static_cast<float>(pouch_approach.centre.y),static_cast<float>(pouch_approach.centre.z-.20)};
+        xr.holster_hints({pouch_approach,std::nullopt});frame();
+        assert(xr.holster_hint_layers==layers_extra+1 && xr.holster_hint_rejected==rej_fwd+1);
+        {const auto q=holster_quad();assert(q && std::fabs(q->pose.position.x-.09f)<.02f && std::fabs(q->pose.position.y-1.05f)<.02f && std::fabs(q->size.width-.07f)<.005f);}
+        assert(has_text(xr.holster_hint_trace_json(),"\"place\":5") && has_text(xr.holster_hint_trace_json(),"\"inside\":0") && has_text(xr.holster_hint_trace_json(),"\"drawn\":1") && has_text(xr.holster_hint_trace_json(),"\"why\":\"ok\""));
+        sim::control.grips[0].position={static_cast<float>(heart_approach.centre.x),static_cast<float>(heart_approach.centre.y),static_cast<float>(heart_approach.centre.z-.20)};
+        xr.holster_hints({heart_approach,std::nullopt});frame();
+        assert(xr.holster_hint_layers==layers_extra+2 && xr.holster_hint_rejected==rej_fwd+1);
+        {const auto q=holster_quad();assert(q && std::fabs(q->pose.position.x-.07f)<.02f && std::fabs(q->pose.position.y-1.24f)<.02f && std::fabs(q->size.width-.07f)<.005f);}
+        assert(has_text(xr.holster_hint_trace_json(),"\"place\":7") && has_text(xr.holster_hint_trace_json(),"\"inside\":0") && has_text(xr.holster_hint_trace_json(),"\"drawn\":1") && has_text(xr.holster_hint_trace_json(),"\"why\":\"ok\""));
+        sim::control.grips[0].position={static_cast<float>(hip_place.x),static_cast<float>(hip_place.y),static_cast<float>(hip_place.z)};
         // Wrong/corrupt art: invalid pieces rejected; the gun hint is not drawn (no foreign content).
         const auto art0=xr.slot_art_rejected;
         d2vr::game_art().folder(bad_dir);frame();
@@ -194,7 +222,7 @@ int main() {
         xr.holster_hints({hip,std::nullopt});frame();
         assert(xr.holster_hint_layers==layers_c && has_text(xr.holster_hint_trace_json(),"\"why\":\"missing\""));
         assert(sim::summary.chain_ops_in_frame==0 && !sim::summary.protocol_errors);
-        std::cout<<"fixed: hip drawn; stale zone rejected; 0.083 m near-eye range rejected; 0.34 m close front hand rejected; 0.36 m raised yellow inside hint rejected; 0.72 m front hand rejected; bad art slot_art_rejected="<<xr.slot_art_rejected
+        std::cout<<"fixed: hip drawn; stale zone rejected; 0.083 m near-eye range rejected; 0.34 m close front hand rejected; 0.36 m raised yellow inside hint rejected; 0.72 m front hand rejected; white approach hip and +0.21 m forward inside hip rejected; pouch/Heart approach hints drawn; bad art slot_art_rejected="<<xr.slot_art_rejected
                  <<" layers="<<xr.holster_hint_layers<<" rejected="<<xr.holster_hint_rejected<<"\n";
     }
 
@@ -240,6 +268,10 @@ int main() {
             assert(xr.holster_hint_layers==layers_before+1);   // legacy draws the stale icon near eye level
             const auto stale_quad=holster_quad();assert(stale_quad && std::fabs(stale_quad->pose.position.y-1.00f)<.02f);
             sim::control.head.position.y=1.65f;
+            // Legacy A/B: the old unguarded layer still draws a white approach hip hint (v1786b rejects it).
+            xr.holster_hints({hip_approach,std::nullopt});frame();
+            assert(xr.holster_hint_layers==layers_before+2);
+            const auto approach_quad=holster_quad();assert(approach_quad && std::fabs(approach_quad->size.width-.07f)<.005f && std::fabs(approach_quad->pose.position.z+.25f)<.02f);
             // Reproduce the bad real art: the foreign image IS composed into the gun icon and drawn.
             d2vr::game_art().folder(bad_dir);frame();
             assert(xr.slot_art_rejected==0);   // legacy skips the art checks
@@ -256,10 +288,10 @@ int main() {
             write_icon_raw(art_root/"legacy_bad_icon.rgba",bad_icon);
             assert(sim::summary.chain_ops_in_frame==0 && !sim::summary.protocol_errors);
             std::cout<<"legacy: front icon at ("<<bad_quad->pose.position.x<<','<<bad_quad->pose.position.y<<','<<bad_quad->pose.position.z<<") size="<<bad_quad->size.width
-                     <<" -> next frame hip; near-eye icon at (0,1.63,-0.08) ~"<<near_deg<<" deg; close 0.34 m and raised 0.36 m yellow drawn; stale crouch drawn; bad art draw layers="<<xr.holster_hint_layers<<" slot_art_rejected=0; bad icon != good icon\n";
+                     <<" -> next frame hip; near-eye icon at (0,1.63,-0.08) ~"<<near_deg<<" deg; close 0.34 m and raised 0.36 m yellow drawn; stale crouch drawn; white approach hip drawn; bad art draw layers="<<xr.holster_hint_layers<<" slot_art_rejected=0; bad icon != good icon\n";
         }
         d2vr::GameXr::legacy_holster_icon=false;
     }
-    std::cout<<"PASS: holster gun icon reproduced (legacy: near-eye/close/raised/front one-frame/stale/bad content) and fixed (hip only; 0.083 m near-eye, 0.34/0.72 m front, raised inside, stale and corrupt art rejected)\n";
+    std::cout<<"PASS: holster gun icon reproduced (legacy: near-eye/close/raised/front one-frame/stale/white approach/bad content) and fixed (inside hip only; white approach and +0.21 m forward hip rejected; pouch/Heart approach still drawn; 0.083 m near-eye, 0.34/0.72 m front, raised inside, stale and corrupt art rejected)\n";
     return 0;
 }

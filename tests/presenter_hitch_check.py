@@ -14,6 +14,13 @@ inside its body-place band (not eye-level/in front). Slot icons also reject wron
 or a full-frame blueprint instead of showing foreign content. The old root-follow pair compared
 the live root with itself (always 0); the real solve->upload step is now reported.
 
+v1786b: hip-place hints are inside-only (no pale approach hip icon; reported on the gun hip; a
+gadget stowed at a hip uses the same place). A mapped body/pelvis shift
+could put a white approach hip hint up/forward in the view; the hip pick now requires the hand
+inside the 0.17 m place, and holster_layer rejects any hip hint with inside=false (counted as
+holster_hint_approach_rejected) and uses the tightened 0.20 m / 0.18 m inside band and 0.55 m
+horizontal body zone. Pouch/Heart keep their approach rings.
+
 The wheel-close hitch had two mod-side candidates: the prompt/hand-wheel art shaders were first
 compiled on the render thread in gameplay, and the own-device GPU priority put the mod's copies
 and runtime End work ahead of the game in native stereo, where a missed refresh lets SteamVR
@@ -49,9 +56,12 @@ assert 'holster_hint_reference_epoch_!=reference_epoch()' in layer
 assert 'holster_hint_pose_epoch_=pose_epoch()' in game_xr and 'holster_hint_reference_epoch_=reference_epoch()' in game_xr
 assert 'holster_hint_rejected' in probe and 'holster_hint_closest_mm' in probe
 assert 'hint_in_body_zone' in hint and 'hint_near_hand' in hint
+assert 'hip_place(' in hint and 'approach_scale_for(' in hint and 'r*approach_scale_for(p)' in hint
 assert 'holster_hint::hint_near_hand(*hint,hand)' in layer
 assert 'holster_hint::hint_in_body_zone(*hint,head)' in layer
 assert 'holster_hint_zone_rejected' in game_xr and 'holster_hint_hand_rejected' in game_xr
+assert 'holster_hint::hip_place(hint->place)' in layer and 'holster_hint_approach_rejected' in layer
+assert 'holster_hint_approach_rejected' in probe
 assert 'holster_hint_untracked_rejected' in game_xr and 'holster_hint_trace_json' in game_xr
 assert 'slot_icon::art_expected(' in game_xr and 'slot_compose_rejected' in game_xr
 assert 'hint_pel=full_body.upload_pelvis_in(hint_live)' in probe

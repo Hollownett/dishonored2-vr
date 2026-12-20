@@ -1,5 +1,9 @@
 # VR v1786: weapon wheel freeze fix and holster hint icons hidden by default
 
+> **Superseded by v1787:** the gun hip holster hint is now inside-only, so the white approach
+> icon can no longer appear when icons are enabled; see [`VR-v1787-RELEASE.md`](VR-v1787-RELEASE.md).
+> Launcher v1787 keeps v1786's feature set (`Hide holster hint icons` still defaults on).
+
 Dishonored 2 **v1786** · Death of the Outsider **v145976** · launcher **v1786**
 
 ## Changes
