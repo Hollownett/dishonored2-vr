@@ -61,7 +61,8 @@ hint — and only the gun hip hint — could appear passively from mission start
 - Launcher v1789 built with .NET 8.0.426; wine `--check-package` installs the DLL with matching
   sha256. Not headset-tested; not run in the live game.
 - Packaged as the v1789 test release: `artifacts/d2vr-v1789-test-release.zip` (launcher v1789
-  embeds the fixed DLL; `no-holster-hint` still defaults on).
+  embeds the fixed DLL; at v1789 `no-holster-hint` still defaulted on; the v1790 test launcher
+  shows icons by default again).
 
 ## Limits / what was not verified
 
@@ -71,7 +72,8 @@ hint — and only the gun hip hint — could appear passively from mission start
 - A quick pass through the hip no longer shows the hint; a deliberate settle does. The gun-in-hand
   stow hint is still approach-based and can appear while bringing the gun to the hip, as with a
   held gadget at the belt.
-- The launcher still defaults `no-holster-hint` on; uncheck it to see hint icons.
+- At v1789 the launcher still defaulted `no-holster-hint` on; the v1790 test launcher shows the
+  icons by default again (see [`HOLSTER-HINT-LAUNCHER-DEFAULT-SHOW-2026-12-20.md`](HOLSTER-HINT-LAUNCHER-DEFAULT-SHOW-2026-12-20.md)).
 
 ## Files
 

@@ -304,6 +304,37 @@ public static class Features
         Apply(buildDir, list, knownKnobs, log);
     }
 
+    /// <summary>v1790 test launcher: show the holster hint icons by default again. Existing homes that ran the v1786/v1789 defaults
+    /// (defaults revision "2", which hid the icons) have build\no-holster-hint seeded by the launcher; retire that knob once so the new
+    /// default (off = icons shown) takes effect, then keep the player's own Hide holster hint icons choice. A hand-made knob in a home
+    /// that never ran the v1786 defaults is not touched. The marker makes this one-time, so re-checking Hide sticks. Never throws.
+    /// Returns true when the one-time migration ran; false when already done or the knob/marker could not be written.</summary>
+    public static bool ShowHintsByDefaultOnce(string buildDir, bool oldDefaultsHidHints, Action<string>? log = null)
+    {
+        var marker = Path.Combine(buildDir, "no-holster-hint-default-shown");
+        if (File.Exists(marker)) return false;
+        try
+        {
+            Directory.CreateDirectory(buildDir);
+            if (oldDefaultsHidHints)
+            {
+                var knob = Path.Combine(buildDir, "no-holster-hint");
+                if (File.Exists(knob))
+                {
+                    Retire(knob);
+                    log?.Invoke("Holster hint icons: shown by default (old launcher-seeded no-holster-hint retired once)");
+                }
+            }
+            File.WriteAllText(marker, "");
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log?.Invoke("Holster hint default migration skipped: " + ex.Message);
+            return false;
+        }
+    }
+
     /// <summary>Knob names are UTF-16 strings in the DLL (L"no-hand-blink"); returns every [a-z0-9-] run of 3+ characters.</summary>
     public static IReadOnlySet<string> ScanKnobs(byte[] dll)
     {
@@ -383,4 +414,3 @@ public static class DlssProvider
         return $"DLSS: {found.Path} ({found.Source}).{driver}";
     }
 }
-

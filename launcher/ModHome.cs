@@ -72,6 +72,13 @@ public static class ModHome
             if (!Path.GetFileName(old).Equals(dll, StringComparison.OrdinalIgnoreCase))
                 try { File.Delete(old); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         // Default-on feature knobs (tools/default_features.json): seeded once, then the user's choices and hand-made knobs are kept.
+        var buildDir = Path.Combine(dir, "build");
+        bool oldDefaultsHidHints = false;
+        {   // v1790: the v1786/v1789 defaults (revision "2") seeded no-holster-hint; remember that before Apply/RestoreDefaults below.
+            var oldMark = Path.Combine(buildDir, "launcher-defaults-revision");
+            try { oldDefaultsHidHints = File.Exists(oldMark) && File.ReadAllText(oldMark).Trim() == "2"; }
+            catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
         try
         {
             using var fs = asm.GetManifestResourceStream("features.json");
@@ -79,17 +86,16 @@ public static class ModHome
             {
                 var list = Features.Load(fs);
                 var known = list.Any(f => f.RequiresDllKnob != null) ? Features.ScanKnobs(File.ReadAllBytes(dllPath)) : null;
-                var build = Path.Combine(dir, "build");
-                var mark = Path.Combine(build, "launcher-defaults-revision");
+                var mark = Path.Combine(buildDir, "launcher-defaults-revision");
                 if (File.Exists(mark) && File.ReadAllText(mark).Trim() == DefaultsRevision)
                 {   // Apply outside the null-conditional call: with no log callback (normal start-up) log?.Invoke(...) would
                     // skip its arguments and never seed new default-on rows (v1786: existing homes did not get no-holster-hint).
-                    var seeded = Features.Apply(build, list, known);
+                    var seeded = Features.Apply(buildDir, list, known);
                     log?.Invoke($"Features: {seeded} seeded");
                 }
                 else
                 {   // a launcher with new defaults resets every feature once; the player's later switches are kept until the next bump
-                    Features.RestoreDefaults(build, list, known, log);
+                    Features.RestoreDefaults(buildDir, list, known, log);
                     File.WriteAllText(mark, DefaultsRevision);
                     log?.Invoke("Features: reset to this version's defaults");
                 }
@@ -97,6 +103,9 @@ public static class ModHome
         }
         catch (Exception ex)  // a bad list or an unreadable state must not fail an otherwise valid install
         { log?.Invoke("Features not applied: " + ex.Message); }
+        // v1790 test launcher: hint icons are visible by default. On an existing v1786/v1789 home, retire the launcher-seeded
+        // build\no-holster-hint once (so the new default takes effect); afterwards the player's own Hide choice sticks.
+        if (prof.IsD2) Features.ShowHintsByDefaultOnce(buildDir, oldDefaultsHidHints, log);
         // v1778: every home gets the engine's sun-shadow cascade time slicing on by default; a legacy
         // D2 engine-cvars that switched slicing off (2026-11-11 A/B) is backed up and replaced once.
         ShadowDefaults.Ensure(Path.Combine(dir, "build"), log);

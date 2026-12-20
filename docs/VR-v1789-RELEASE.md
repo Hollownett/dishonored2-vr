@@ -1,5 +1,9 @@
 # VR v1789: empty-hand loaded-hip hint waits for Settle
 
+> **v1790 follow-up:** the D2 DLL is unchanged; the v1790 test launcher shows the hint icons by
+> default again (the `Hide holster hint icons` row is now off by default, with a one-time
+> migration for v1786/v1789 homes). See [`VR-v1790-RELEASE.md`](VR-v1790-RELEASE.md).
+
 Dishonored 2 **v1789** test release (D2 only) · Death of the Outsider **v145976** unchanged ·
 launcher **v1789**
 

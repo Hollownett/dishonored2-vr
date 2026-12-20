@@ -82,7 +82,7 @@ in active use during the tester's session.
   it with the matching sha256.
 - Not headset-tested.
 - Packaged as the v1788 test release: `artifacts/d2vr-v1788-test-release.zip` (launcher v1788
-  embeds the fixed DLL; `no-holster-hint` still defaults on).
+  embeds the fixed DLL; at v1788 `no-holster-hint` still defaulted on).
 
 ## Limits
 
@@ -91,7 +91,8 @@ in active use during the tester's session.
   approach hint at the shifted place, as it can for a pouch. No hip-specific hardening remains.
 - Deep crouch/bend can hide the hint via the 0.35 m minimum drop; the Heart's 0.12 m drop band is
   unchanged.
-- The launcher still defaults `no-holster-hint` on (v1786 tester request); uncheck it and remove
+- At v1788 the launcher still defaulted `no-holster-hint` on (v1786 tester request; the v1790
+  test launcher shows icons by default again); uncheck it and remove
   `build/legacy-holster` / `build/legacy-hint-*` to see the hint icons.
 
 ## Files
