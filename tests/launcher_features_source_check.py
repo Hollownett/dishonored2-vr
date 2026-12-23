@@ -26,18 +26,19 @@ for f in features:
     assert f'L"build"/L"{f["file"]}"' in source or f'"{f["file"]}"' in all_src, f'{f["id"]}: knob {f["file"]} is not read in src/'
 holster_hint = [f for f in features if f["id"] == "no-holster-hint"]
 assert len(holster_hint) == 1 and holster_hint[0]["file"] == "no-holster-hint" and holster_hint[0]["kind"] == "enable" \
-    and holster_hint[0]["group"] == "comfort" and holster_hint[0]["default"] is False \
-    and "Leave it unchecked" in holster_hint[0]["help"], "v1790: Hide holster hint icons must be a default-off COMFORT enable feature (icons shown by default)"
+    and holster_hint[0]["group"] == "comfort" and holster_hint[0]["default"] is True \
+    and "on by default" in holster_hint[0]["help"], "v1792: Hide holster hint icons must be a default-on COMFORT enable feature (icons hidden by default)"
 csproj = (root / "launcher/DishonoredVRLauncher.csproj").read_text(encoding="utf-8")
 assert re.search(r'EmbeddedResource Include="[^"]*default_features\.json"[^>]*LogicalName="features\.json"', csproj), "launcher does not embed default_features.json"
 # v1778: every installed home must enable the shared sun-shadow cascade time slicing by default.
 modhome = (root / "launcher/ModHome.cs").read_text(encoding="utf-8")
 assert 'ShadowDefaults.Ensure(Path.Combine(dir, "build"), log);' in modhome, "ModHome.Install must apply the shadow-slicing defaults"
-# v1790: old v1786/v1789 homes seeded no-holster-hint; one-time migration retires it so the new default (icons shown) applies.
+# v1792: release launcher hides the holster hint icons by default; existing v1786-v1791 homes are migrated once.
 features_cs = (root / "launcher/Features.cs").read_text(encoding="utf-8")
-assert 'ShowHintsByDefaultOnce' in features_cs and 'no-holster-hint-default-shown' in features_cs
-assert 'Features.ShowHintsByDefaultOnce(buildDir, oldDefaultsHidHints, log)' in modhome
-assert 'File.ReadAllText(oldMark).Trim() == "2"' in modhome
+assert 'HideHintsByDefaultOnce' in features_cs and 'no-holster-hint-default-hidden' in features_cs
+assert 'hideHintsFeature = list.FirstOrDefault(f => f.Id == "no-holster-hint")' in modhome
+assert 'Features.HideHintsByDefaultOnce(buildDir, hideHintsFeature, log)' in modhome
+assert 'ShowHintsByDefaultOnce' not in modhome and 'oldDefaultsHidHints' not in modhome
 # v1786: normal start-up calls ModHome.Install with no log callback. A null-conditional log?.Invoke($"...{Features.Apply(...)}")
 # would skip its arguments and never seed new default-on rows on existing homes.
 assert 'var seeded = Features.Apply(buildDir, list, known);' in modhome and 'log?.Invoke($"Features: {seeded} seeded");' in modhome

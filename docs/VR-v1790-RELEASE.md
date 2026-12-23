@@ -1,8 +1,8 @@
 # VR v1790: holster hint icons shown by default in the test launcher
 
-> **Superseded by v1791:** the v1791 test launcher embeds the updated **DOTO v145977** (menu-chain
-> freeze fix + current holster hint fixes) with the unchanged D2 v1790 DLL. See
-> [`VR-v1791-RELEASE.md`](VR-v1791-RELEASE.md).
+> **Superseded by v1792 (release):** the release launcher embeds the updated **DOTO v145977**
+> (menu-chain freeze fix + current holster hint fixes) with the unchanged D2 v1790 DLL and hides
+> holster hint icons by default again. See [`VR-v1792-RELEASE.md`](VR-v1792-RELEASE.md).
 
 Dishonored 2 **v1790** test release (launcher-only change; D2 DLL is the v1789 build) ·
 Death of the Outsider **v145976** unchanged · launcher **v1790**

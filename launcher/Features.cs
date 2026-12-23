@@ -304,28 +304,31 @@ public static class Features
         Apply(buildDir, list, knownKnobs, log);
     }
 
-    /// <summary>v1790 test launcher: show the holster hint icons by default again. Existing homes that ran the v1786/v1789 defaults
-    /// (defaults revision "2", which hid the icons) have build\no-holster-hint seeded by the launcher; retire that knob once so the new
-    /// default (off = icons shown) takes effect, then keep the player's own Hide holster hint icons choice. A hand-made knob in a home
-    /// that never ran the v1786 defaults is not touched. The marker makes this one-time, so re-checking Hide sticks. Never throws.
-    /// Returns true when the one-time migration ran; false when already done or the knob/marker could not be written.</summary>
-    public static bool ShowHintsByDefaultOnce(string buildDir, bool oldDefaultsHidHints, Action<string>? log = null)
+    /// <summary>v1792 release launcher: hide the holster hint icons by default. Fresh homes get the default-on knob from Apply/RestoreDefaults;
+    /// existing v1786-v1791 homes may have the v1790 default-show state (build\no-holster-hint absent, id in off), so on the first v1792
+    /// start create the knob once (or keep a hand-made one) and clear the old off entry. The marker makes this one-time: a later explicit
+    /// uncheck removes the knob and sticks. Never throws. Returns true when the one-time migration ran.</summary>
+    public static bool HideHintsByDefaultOnce(string buildDir, Feature f, Action<string>? log = null)
     {
-        var marker = Path.Combine(buildDir, "no-holster-hint-default-shown");
+        var marker = Path.Combine(buildDir, "no-holster-hint-default-hidden");
         if (File.Exists(marker)) return false;
         try
         {
             Directory.CreateDirectory(buildDir);
-            if (oldDefaultsHidHints)
-            {
-                var knob = Path.Combine(buildDir, "no-holster-hint");
-                if (File.Exists(knob))
+            var had = File.Exists(Path.Combine(buildDir, f.File));
+            if (!had) Set(buildDir, f, true);
+            else
+            {   // keep an existing/hand-made knob; make sure an old default-show "off" cannot remove it on the next Apply
+                var s = ReadState(buildDir, log);
+                if (s.Off.Remove(f.Id) || !s.Seeded.Contains(f.Id))
                 {
-                    Retire(knob);
-                    log?.Invoke("Holster hint icons: shown by default (old launcher-seeded no-holster-hint retired once)");
+                    s.Seeded.Add(f.Id);
+                    s.Applied[f.Id] = new Applied(f.File, f.Kind, false);
+                    WriteState(buildDir, s);
                 }
             }
             File.WriteAllText(marker, "");
+            log?.Invoke(had ? "Holster hint icons: hidden by default (existing no-holster-hint kept)" : "Holster hint icons: hidden by default (build/no-holster-hint created once)");
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

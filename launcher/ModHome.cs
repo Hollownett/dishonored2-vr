@@ -73,18 +73,14 @@ public static class ModHome
                 try { File.Delete(old); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         // Default-on feature knobs (tools/default_features.json): seeded once, then the user's choices and hand-made knobs are kept.
         var buildDir = Path.Combine(dir, "build");
-        bool oldDefaultsHidHints = false;
-        {   // v1790: the v1786/v1789 defaults (revision "2") seeded no-holster-hint; remember that before Apply/RestoreDefaults below.
-            var oldMark = Path.Combine(buildDir, "launcher-defaults-revision");
-            try { oldDefaultsHidHints = File.Exists(oldMark) && File.ReadAllText(oldMark).Trim() == "2"; }
-            catch (IOException) { } catch (UnauthorizedAccessException) { }
-        }
+        Feature? hideHintsFeature = null;
         try
         {
             using var fs = asm.GetManifestResourceStream("features.json");
             if (fs != null)
             {
                 var list = Features.Load(fs);
+                hideHintsFeature = list.FirstOrDefault(f => f.Id == "no-holster-hint");
                 var known = list.Any(f => f.RequiresDllKnob != null) ? Features.ScanKnobs(File.ReadAllBytes(dllPath)) : null;
                 var mark = Path.Combine(buildDir, "launcher-defaults-revision");
                 if (File.Exists(mark) && File.ReadAllText(mark).Trim() == DefaultsRevision)
@@ -103,9 +99,10 @@ public static class ModHome
         }
         catch (Exception ex)  // a bad list or an unreadable state must not fail an otherwise valid install
         { log?.Invoke("Features not applied: " + ex.Message); }
-        // v1790 test launcher: hint icons are visible by default. On an existing v1786/v1789 home, retire the launcher-seeded
-        // build\no-holster-hint once (so the new default takes effect); afterwards the player's own Hide choice sticks.
-        if (prof.IsD2) Features.ShowHintsByDefaultOnce(buildDir, oldDefaultsHidHints, log);
+        // v1792 release launcher: hide the holster hint icons by default for both games. On existing v1786-v1791 homes the
+        // old default-show state is replaced once (build\no-holster-hint created/kept, off cleared); afterwards the player's
+        // own uncheck sticks.
+        if (hideHintsFeature != null) Features.HideHintsByDefaultOnce(buildDir, hideHintsFeature, log);
         // v1778: every home gets the engine's sun-shadow cascade time slicing on by default; a legacy
         // D2 engine-cvars that switched slicing off (2026-11-11 A/B) is backed up and replaced once.
         ShadowDefaults.Ensure(Path.Combine(dir, "build"), log);

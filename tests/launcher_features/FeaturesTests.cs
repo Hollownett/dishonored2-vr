@@ -59,41 +59,42 @@ LogCleanupTests.Run(Check); // v1047: the Tools page's "Delete logs" (no build f
     var st = Features.State(d, list);
     var offIds = list.Where(f => !st[f.Id].On).Select(f => f.Id).ToArray();
     var newIds = new[] { "grip-alone-grab", "palm-select", "corpse-slip-release", "living-hold", "finger-surface", "finger-ease", "hand-grenade-throw", "hand-mine-aim", "bink-theater", "cutscene-skip-hold", "letterbox-hide" };
-    Check("fresh_install_enables_sprint_and_selected_aa", offIds.OrderBy(x => x).SequenceEqual(new[] { "performance-mode", "power-gestures", "native-temporal-census", "diagnostics", "diagnostic-capture", "frame-timing", "spacewarp-trace", "no-holster-hint" }.OrderBy(x => x)) && newIds.All(i => st[i].On) && list.Where(f => !f.IsEnable).All(f => !Has(d, f.File)) && !list.Any(f => f.File == "finger-probe-3"));
+    Check("fresh_install_enables_sprint_and_selected_aa", offIds.OrderBy(x => x).SequenceEqual(new[] { "performance-mode", "power-gestures", "native-temporal-census", "diagnostics", "diagnostic-capture", "frame-timing", "spacewarp-trace" }.OrderBy(x => x)) && newIds.All(i => st[i].On) && list.Where(f => !f.IsEnable).All(f => !Has(d, f.File)) && !list.Any(f => f.File == "finger-probe-3"));
 }
 {   // v1439 (user 2026-11-20: spacewarp on by default for all players): a fresh home gets build\spacewarp, empty = Auto
     var d = NewBuild(); Features.Apply(d, list);
     Check("fresh_install_spacewarp_auto", Has(d, "spacewarp") && File.ReadAllText(Path.Combine(d, "spacewarp")) == "" && F("spacewarp").Default);
 }
-{   // v1790 test launcher: show the holster hint icons by default again (COMFORT row stays, now default off), retire the
-    // v1786/v1789 launcher-seeded build\no-holster-hint once, and keep explicit choices / hand-made knobs working after that.
+{   // v1792 release launcher: hide the holster hint icons by default again (COMFORT row on), and replace the
+    // v1790/v1791 default-show state once on existing homes; a later explicit uncheck sticks.
     var f = F("no-holster-hint");
-    Check("holster_hint_shown_by_default", f.File == "no-holster-hint" && f.Kind == "enable" && !f.Default && f.Group == "comfort" && f.Label.Contains("holster") && f.Help.Contains("Leave it unchecked"));
+    Check("holster_hint_hidden_by_default", f.File == "no-holster-hint" && f.Kind == "enable" && f.Default && f.Group == "comfort" && f.Label.Contains("holster") && f.Help.Contains("on by default"));
     var d = NewBuild(); Features.Apply(d, list);
-    Check("fresh_home_shows_holster_hint", !Has(d, "no-holster-hint") && !Features.State(d, list)["no-holster-hint"].On);
-    Features.Set(d, f, true);
-    Check("check_no_holster_hint_writes_knob", Has(d, "no-holster-hint") && Features.State(d, list)["no-holster-hint"].On);
+    Check("fresh_home_hides_holster_hint", Has(d, "no-holster-hint") && Features.State(d, list)["no-holster-hint"].On);
     Features.Set(d, f, false);
     Check("uncheck_no_holster_hint_removes_knob", !Has(d, "no-holster-hint") && !Features.State(d, list)["no-holster-hint"].On);
-    // A v1786/v1789 home seeded the knob on (the old default was true): the one-time ShowHintsByDefaultOnce migration retires it.
-    var oldList = list.Select(x => x.Id == "no-holster-hint" ? x with { Default = true } : x).ToList();
-    var v1786 = NewBuild(); Features.Apply(v1786, oldList);
-    Check("v1786_home_had_holster_hint_hidden", Has(v1786, "no-holster-hint") && Features.State(v1786, oldList)["no-holster-hint"].On);
-    Check("show_hints_migration_retires_old_seeded_knob", Features.ShowHintsByDefaultOnce(v1786, true) && !Has(v1786, "no-holster-hint"));
-    Features.Apply(v1786, list);
-    Check("v1786_home_shows_holster_hint_after_migration", !Has(v1786, "no-holster-hint") && !Features.State(v1786, list)["no-holster-hint"].On);
-    Features.Set(v1786, f, true);
-    Check("check_no_holster_hint_after_migration_writes_knob", Has(v1786, "no-holster-hint") && Features.State(v1786, list)["no-holster-hint"].On);
-    Check("show_hints_migration_is_one_time", !Features.ShowHintsByDefaultOnce(v1786, true) && Has(v1786, "no-holster-hint"));
-    // A v1785 home that never seeded the knob gets the new default (icons shown) without the migration touching anything.
-    var old = NewBuild(); Features.Apply(old, list.Where(x => x.Id != "no-holster-hint").ToList());
-    Check("old_home_has_no_hint_knob_before_upgrade", !Has(old, "no-holster-hint"));
-    Features.Apply(old, list);
-    Check("old_home_takes_show_hints_default", !Has(old, "no-holster-hint") && !Features.State(old, list)["no-holster-hint"].On && Ids(old, "seeded").Contains("no-holster-hint"));
-    // A hand-made knob on a home that never ran the v1786 default is kept (explicit hide still works).
+    Features.Set(d, f, true);
+    Check("check_no_holster_hint_writes_knob", Has(d, "no-holster-hint") && Features.State(d, list)["no-holster-hint"].On);
+    // A v1790/v1791 home had default-off show state (no knob, id in off). On the first v1792 start Apply keeps it off,
+    // then HideHintsByDefaultOnce creates the knob once and clears off; subsequent Apply keeps it hidden.
+    var showList = list.Select(x => x.Id == "no-holster-hint" ? x with { Default = false } : x).ToList();
+    var v1790 = NewBuild(); Features.RestoreDefaults(v1790, showList);   // fresh v1790 home: default-off row recorded in off
+    Check("v1790_home_showed_hints_before_upgrade", !Has(v1790, "no-holster-hint") && !Features.State(v1790, showList)["no-holster-hint"].On && Ids(v1790, "off").Contains("no-holster-hint"));
+    Features.Apply(v1790, list);
+    Check("migration_hides_v1790_home", Features.HideHintsByDefaultOnce(v1790, f) && Has(v1790, "no-holster-hint") && Features.State(v1790, list)["no-holster-hint"].On);
+    Features.Apply(v1790, list);
+    Check("v1790_home_stays_hidden_after_apply", Has(v1790, "no-holster-hint") && Features.State(v1790, list)["no-holster-hint"].On && !Ids(v1790, "off").Contains("no-holster-hint"));
+    Features.Set(v1790, f, false); Features.Apply(v1790, list);
+    Check("uncheck_after_migration_sticks", !Has(v1790, "no-holster-hint") && !Features.State(v1790, list)["no-holster-hint"].On && !Features.HideHintsByDefaultOnce(v1790, f));
+    // A v1786/v1789 home that still has the hide knob (or a hand-made one) keeps it; the migration only writes the marker.
+    var old = NewBuild(); Features.Apply(old, list);
+    Check("old_hide_knob_kept_by_migration", Has(old, "no-holster-hint") && Features.HideHintsByDefaultOnce(old, f) && Has(old, "no-holster-hint") && Features.State(old, list)["no-holster-hint"].On);
+    var old2 = NewBuild(); Features.Apply(old2, list.Where(x => x.Id != "no-holster-hint").ToList());
+    Check("old_home_has_no_hint_knob_before_upgrade", !Has(old2, "no-holster-hint"));
+    Features.Apply(old2, list);
+    Check("old_home_takes_hide_hints_default", Has(old2, "no-holster-hint") && Features.State(old2, list)["no-holster-hint"].On && Ids(old2, "seeded").Contains("no-holster-hint"));
     var hand = NewBuild(); File.WriteAllText(Path.Combine(hand, "no-holster-hint"), ""); Features.Apply(hand, list);
-    Check("handmade_no_holster_hint_is_adopted", Has(hand, "no-holster-hint") && Features.State(hand, list)["no-holster-hint"].On);
-    Check("show_hints_migration_keeps_handmade_knob_on_new_home", Features.ShowHintsByDefaultOnce(hand, false) && Has(hand, "no-holster-hint"));
+    Check("handmade_no_holster_hint_is_adopted", Has(hand, "no-holster-hint") && Features.State(hand, list)["no-holster-hint"].On && Features.HideHintsByDefaultOnce(hand, f) && Has(hand, "no-holster-hint"));
 }
 {   // v1046: the old frame-diagnostics row (no-diagnostics) is gone; the one master "diagnostics" switch (build\diagnostics) is off by default.
     var old = new Feature("frame-diagnostics", "no-diagnostics", "disable", "x", "x", true);

@@ -1,5 +1,9 @@
 # VR v1791: DOTO weapon wheel freeze fix
 
+> **Superseded by v1792 (release):** DOTO v145977 is confirmed fixed; the release launcher hides
+> holster hint icons by default again and migrates existing homes once. D2 v1792 DLL is unchanged.
+> See [`VR-v1792-RELEASE.md`](VR-v1792-RELEASE.md).
+
 Dishonored 2 **v1791** · Death of the Outsider **v145977** · launcher **v1791**
 
 ## Changes
