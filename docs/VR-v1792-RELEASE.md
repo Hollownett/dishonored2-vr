@@ -9,10 +9,6 @@ Dishonored 2 **v1792** · Death of the Outsider **v145977** · launcher **v1792*
   on a real swapchain-limit refusal; `build/menu-sleep` A/B) and the current holster hint fixes
   (unified hip/pouch guard; empty-hand loaded-hip Settle). The reported DOTO freezes are confirmed
   fixed in testing.
-- **Holster hint icons hidden by default.** Comfort → Hide holster hint icons
-  (`build/no-holster-hint`) is on by default again in the release launcher. Existing homes are
-  switched to hidden once on the next launcher start; a later uncheck sticks. Uncheck to show the
-  icons.
 - **D2 v1792 is unchanged from v1790** (same DLL).
 - **Launcher v1792** installs both updated mods.
 
